@@ -3,7 +3,9 @@
 //! newer runtime from `D3D12\` beside it. An executable exports nothing by
 //! itself, so the linker is told to.
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // DATA: they are variables the runtime reads, not functions.
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }

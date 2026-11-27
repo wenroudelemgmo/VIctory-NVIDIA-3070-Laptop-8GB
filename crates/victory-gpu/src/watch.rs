@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
@@ -270,6 +271,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let mut granularity = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        // a clock is read only inside `ask_once`, to split its time.
+        let in_ask = IN_ASK_ONCE.with(|f| f.get()).then(std::time::Instant::now);
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -281,6 +284,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 &mut granularity,
             )
         } != 0;
+        if let Some(at) = in_ask {
+            ASK_ONCE[2].fetch_add(1, Ordering::Relaxed);
+            ASK_ONCE[3].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
@@ -544,9 +551,136 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    // the flag lets `kernel_written` tell its own time from the rest of the
+    // asking (ranges held, the journal's locks, noting the answer).
+    IN_ASK_ONCE.with(|f| f.set(true));
+    let began = std::time::Instant::now();
     ask_once_end();
     ask_ahead(ranges);
     ask_rest(ranges);
+    IN_ASK_ONCE.with(|f| f.set(false));
+    ASK_ONCE[0].fetch_add(1, Ordering::Relaxed);
+    ASK_ONCE[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// `VICTORY_ASK_FIRST=1` (off by default; with [`once`]): a submission's one
+/// asking is begun as soon as the submission has the lock, on a thread kept
+/// for it ([`ask_first`]), beside the planning of the steps done on the card
+/// and the look at the flights in the air; the submission waits for it where
+/// it asked before, and asks for more there if it has to ([`ask_more`]).
+pub(crate) fn first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
+}
+
+/// A submission's one asking, begun by [`ask_first`]: whether it is made.
+pub(crate) struct AskedFirst(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl AskedFirst {
+    /// Until that asking is made (or has given up: [`ask_more`] finds out).
+    pub(crate) fn wait(self) {
+        let done = &*self.0;
+        let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*made {
+            made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// [`ask_once`] of `ranges`, begun on the thread kept for it ([`first`]);
+/// here and now if there is no such thread.
+pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
+    type Job = Box<dyn FnOnce() + Send>;
+    static THREAD: std::sync::OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
+    let done = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let told = done.clone();
+    let job: Job = Box::new(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
+        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        told.1.notify_all();
+    });
+    let thread = THREAD.get_or_init(|| {
+        let (send, jobs) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("victory-ask".into())
+            .spawn(move || {
+                crate::cores::keep_on_fast_cores("victory-ask");
+                let mut priority = crate::cores::Priority::new();
+                jobs.into_iter().for_each(|job| {
+                    priority.keep();
+                    job()
+                })
+            })
+            .ok()
+            .map(|_| std::sync::Mutex::new(send))
+    });
+    match thread {
+        Some(send) => {
+            if let Err(job) = send.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+                (job.0)();
+            }
+        }
+        None => job(),
+    }
+    AskedFirst(done)
+}
+
+/// After [`ask_first`] was waited for: asks about what of `ranges` the
+/// asking that stands does not hold, and it stands on; all of them, as
+/// [`ask_once`] does, if none stands (the first found nothing to hold, or
+/// gave up). Whether anything was asked.
+pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
+    if !once() {
+        return false;
+    }
+    let held = {
+        let j = journal();
+        j.kept.then(|| j.ahead.clone())
+    };
+    let Some(held) = held else {
+        ask_once(ranges);
+        return true;
+    };
+    let all_held = ranges.iter().all(|&(start, end)| {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        start >= end || published(start, end) || held.iter().any(|&(a, b)| a <= first && last <= b)
+    });
+    if all_held {
+        return false;
+    }
+    ask_rest(ranges);
+    true
+}
+
+thread_local! {
+    /// Set while this thread is inside [`ask_once`].
+    static IN_ASK_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Per [`ask_line`]: askings made, their nanoseconds, kernel calls inside
+/// them, and the nanoseconds those took.
+static ASK_ONCE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Logs what [`ask_once`] took over `frames` frames and starts counting
+/// again; says nothing if it was not called.
+pub(crate) fn ask_line(frames: f64) {
+    let calls = ASK_ONCE[0].swap(0, Ordering::Relaxed);
+    let total = ASK_ONCE[1].swap(0, Ordering::Relaxed);
+    let kernel_calls = ASK_ONCE[2].swap(0, Ordering::Relaxed);
+    let kernel = ASK_ONCE[3].swap(0, Ordering::Relaxed);
+    if calls == 0 {
+        return;
+    }
+    let frames = frames.max(1.0);
+    let ms = |ns: u64| ns as f64 / 1e6 / frames;
+    tracing::info!(
+        "asking once per submission, per frame: {:.0} askings in {:.2} ms, of which {:.2} ms in {:.0} kernel calls and {:.2} ms elsewhere (the ranges held, the journal's locks, noting the answer)",
+        calls as f64 / frames,
+        ms(total),
+        ms(kernel),
+        kernel_calls as f64 / frames,
+        ms(total.saturating_sub(kernel)),
+    );
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -621,6 +755,29 @@ pub(crate) fn wrote(at: usize, len: usize) {
             j.note(other / PAGE, WHOLE, now);
         }
     }
+}
+
+/// The pages a write of ours at `[at, at + len)` leaves other than any host
+/// copy took them, as (from, to) title addresses on page lines, unjoined: the
+/// range widened to whole pages, then one page for each address
+/// [`elsewhere`] gives. These are the pages [`wrote`] notes in the journal and
+/// the two must name the same ones. It is not `wrote`'s return value because
+/// `wrote` returns at once when no asking stands, while the caller must take
+/// these pages off its own list either way, and needs them before the copy is
+/// done. Empty for `len == 0`.
+pub(crate) fn written_ranges(at: usize, len: usize) -> Vec<(usize, usize)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let end = at.saturating_add(len);
+    let mut ranges = vec![(at / PAGE * PAGE, end.div_ceil(PAGE) * PAGE)];
+    for (_, others) in elsewhere(at, len) {
+        for other in others {
+            let from = other / PAGE * PAGE;
+            ranges.push((from, from + PAGE));
+        }
+    }
+    ranges
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other
@@ -3279,6 +3436,28 @@ mod tests {
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
+    // no views are registered in these tests, so `elsewhere` adds nothing and
+    // only the widened range of the write itself is left.
+    #[test]
+    fn written_ranges_widen_to_whole_pages() {
+        assert_eq!(written_ranges(0x1_0010, 0x20), vec![(0x1_0000, 0x2_0000)]);
+    }
+
+    #[test]
+    fn written_ranges_cross_a_page_line_as_one_range() {
+        assert_eq!(written_ranges(0x1_fff0, 0x20), vec![(0x1_0000, 0x3_0000)]);
+    }
+
+    #[test]
+    fn written_ranges_of_nothing_are_empty() {
+        assert!(written_ranges(0x1_0010, 0).is_empty());
+    }
+
+    #[test]
+    fn written_ranges_ending_on_a_page_line_do_not_widen() {
+        assert_eq!(written_ranges(0x1_0000, PAGE), vec![(0x1_0000, 0x2_0000)]);
+    }
+
     #[test]
     fn written_pages_are_reported_to_every_asker() {
         // SAFETY: a fresh write-watched allocation, freed at the end.
@@ -5280,5 +5459,36 @@ mod many_askers_tests {
         BITS.clear_all(0, usize::MAX);
         assert!(!BITS.any(0, 1 << 31));
         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
+    }
+
+    #[test]
+    fn an_asking_begun_first_is_made_and_more_is_asked_for() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let fresh = || {
+            // SAFETY: a fresh write-watched allocation, freed at the end.
+            let p = unsafe {
+                VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            } as usize;
+            assert_ne!(p, 0);
+            p
+        };
+        let (p, q) = (fresh(), fresh());
+        // SAFETY: committed pages of ours.
+        unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
+        super::ask_first(vec![(p, p + 4 * PAGE)]).wait();
+        assert!(super::journal().written.contains_key(&(p / PAGE + 1)), "the first asking did not note the page written");
+        // SAFETY: committed pages of ours.
+        unsafe { ((q + 2 * PAGE) as *mut u8).write_volatile(1) };
+        assert!(super::ask_more(&[(p, p + 4 * PAGE), (q, q + 4 * PAGE)]), "a range nobody held was not asked about");
+        assert!(super::journal().written.contains_key(&(q / PAGE + 2)), "the asking for more did not note the page written");
+        super::ask_once_end();
+        super::ask_first(Vec::new()).wait();
+        super::ask_once_end();
+        // SAFETY: our allocations.
+        unsafe {
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+            VirtualFree(q as *mut _, 0, MEM_RELEASE);
+        }
     }
 }

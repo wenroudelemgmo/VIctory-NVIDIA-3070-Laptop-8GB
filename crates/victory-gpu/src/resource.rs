@@ -1471,8 +1471,10 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
 #[cfg(windows)]
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: std::sync::RwLock<std::collections::BTreeMap<u64, usize>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+#[cfg(windows)]
+static TARGETS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1518,9 +1520,29 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
         return None;
     }
-    // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
+    let addr = r.data() as u64;
+    // Fast negative thread-local cache: >99% of placed textures do not alias a render target.
+    // Only negative hits are cached (never raw `This` pointers), invalidated via `TARGETS_EPOCH`.
+    const NEG_LEN: usize = 256;
+    thread_local! {
+        static NO_ALIAS: std::cell::RefCell<[(u64, u64); NEG_LEN]> = const { std::cell::RefCell::new([(0, 0); NEG_LEN]) };
+    }
+    let ep = TARGETS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let slot = ((addr >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & (NEG_LEN - 1);
+    if NO_ALIAS.with(|c| {
+        let e = c.borrow()[slot];
+        e.0 == addr && e.1 == ep
+    }) {
+        return None;
+    }
+    // Under the table's shared read lock: a texture leaves it before it is freed.
+    let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&raw_other) = targets.get(&addr) else {
+        let locked_ep = TARGETS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        NO_ALIAS.with(|c| c.borrow_mut()[slot] = (addr, locked_ep));
+        return None;
+    };
+    let other = raw_other as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
     let same = one(&o.desc)
@@ -1570,7 +1592,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
 #[cfg(windows)]
 fn placed_inside_target(address: u64, this: This) {
     let hit = {
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
         targets.range(..address).next_back().map(|(&start, &other)| (start, other))
     };
     let Some((start, other)) = hit else {
@@ -1827,6 +1849,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
+            // Hard real-VRAM ceiling: never let real DXGI usage cross 92% of budget
+            // (86% with FrameGen active, leaving ~1+ GB for optical flow / swap chain)
+            // into WDDM PCIe spillover, while letting pool_slack fill cleanly up to it.
+            static FG_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let pct: u64 = if *FG_ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")) {
+                86
+            } else {
+                92
+            };
+            if used >= budget.saturating_mul(pct) / 100 {
+                return false;
+            }
             used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
                 < room_line(budget)
         }
@@ -2974,9 +3008,10 @@ fn hand_out_resource(
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             TARGETS_AT
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
+            TARGETS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -3000,10 +3035,11 @@ impl Drop for Resource {
             crate::texback::released(address);
             textures().remove(&address);
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
+                    TARGETS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
             }
         }

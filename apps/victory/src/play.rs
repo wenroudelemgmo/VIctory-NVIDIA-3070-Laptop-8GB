@@ -125,7 +125,7 @@ const KEPT: &[&str] = &[
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 
-const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
+const RESOLUTIONS: [&str; 5] = ["1440", "1080to1440", "4k", "wide", "ultrawide"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
 
 #[derive(clap::Args, Clone, Debug)]
@@ -137,7 +137,10 @@ pub(crate) struct Play {
     #[arg(long)]
     series_s: bool,
     /// 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080
-    /// upscaled by the title; 4k: the stock 3840x2160 output.
+    /// upscaled by the title; 4k: the stock 3840x2160 output; wide: the Series X
+    /// output and scene made for 5120x1440 (32:9), the interface kept 16:9 in the
+    /// middle (VICTORY_DISPLAY_WIDE; another size: --set VICTORY_DISPLAY_WIDE=2560x1080
+    /// with --res 1440); ultrawide: the same at 3440x1440 (21:9).
     #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
     res: String,
     /// DLSS in place of the title's upscaling (needs NVIDIA's files).
@@ -288,6 +291,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         match res {
             "1440" => set("VICTORY_NATIVE_1440P", "1"),
             "1080to1440" => set("VICTORY_RENDER_1080P", "1"),
+            "wide" => {
+                set("VICTORY_NATIVE_1440P", "1");
+                set("VICTORY_DISPLAY_WIDE", "5120x1440");
+            }
+            // 21:9, made the same way as 32:9
+            "ultrawide" => {
+                set("VICTORY_NATIVE_1440P", "1");
+                set("VICTORY_DISPLAY_WIDE", "3440x1440");
+            }
             _ => {}
         }
     }
@@ -991,6 +1003,33 @@ mod tests {
         assert!(older_rtx("NVIDIA GeForce RTX 3080 Ti") && older_rtx("NVIDIA GeForce RTX 2060 SUPER") && older_rtx("NVIDIA GeForce RTX 3050 Laptop GPU"));
         assert!(!older_rtx("NVIDIA GeForce RTX 5070") && !older_rtx("NVIDIA GeForce RTX 4090") && !older_rtx("NVIDIA GeForce GTX 1080"));
         assert!(!older_rtx("NVIDIA RTX A2000") && !older_rtx("AMD Radeon RX 7900 XTX") && !older_rtx(""));
+    }
+
+    #[test]
+    fn the_wide_picture_sets_the_display_size() {
+        let mut o = options();
+        o.res = "wide".to_owned();
+        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_NATIVE_1440P"), get("VICTORY_DISPLAY_WIDE")), (Some("1"), Some("5120x1440")));
+        assert_eq!((get("VICTORY_MENU_RES"), get("VICTORY_RENDER_1080P")), (Some("wide"), None));
+        // the Series S profile has no picture size of its own, wide included
+        o.series_s = true;
+        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        assert_eq!((s.get("VICTORY_DISPLAY_WIDE"), s.get("VICTORY_NATIVE_1440P")), (None, None));
+        // the picture the F1 menu saved is accepted too
+        let menu = parse_menu("VICTORY_MENU_RES=wide\r\n");
+        let (s, _) = settings(&options(), &menu, Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_DISPLAY_WIDE").map(String::as_str), Some("5120x1440"));
+        // and 21:9, from the command line or the menu
+        let mut o = options();
+        o.res = "ultrawide".to_owned();
+        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_NATIVE_1440P"), get("VICTORY_DISPLAY_WIDE")), (Some("1"), Some("3440x1440")));
+        let menu = parse_menu("VICTORY_MENU_RES=ultrawide\r\n");
+        let (s, _) = settings(&options(), &menu, Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_DISPLAY_WIDE").map(String::as_str), Some("3440x1440"));
     }
 
     #[test]

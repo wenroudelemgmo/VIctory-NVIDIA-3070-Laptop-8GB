@@ -1233,6 +1233,7 @@ impl Views {
     }
 
     /// The view of placed memory [`placed_words`] named.
+    #[allow(dead_code)]
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
         let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
@@ -1281,9 +1282,11 @@ impl Views {
         if current != generation || self.index.get(&view) != Some(&i) {
             return;
         }
+        VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
+        VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     fn entry_made(&mut self, view: View) -> [u32; 2] {
@@ -1533,6 +1536,9 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// Bumped whenever `forget()` or `free_ownerless()` retires entries from `VIEWS.list`.
+static VIEWS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -1544,6 +1550,7 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1558,19 +1565,88 @@ pub(crate) fn forget(resource: usize) {
         // `forget` of that resource skips.
         views.free.push(i);
     }
+    VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
+/// Uses lock-free thread-local direct-mapped caches for both immutable placed shapes
+/// (`VIEWS.shapes` is append-only) and epoch-validated table views to eliminate
+/// multi-thread `VIEWS.read()` RwLock contention on recording hot paths.
 fn view_at(i: u32, generation: u32) -> Option<View> {
+    use std::sync::atomic::Ordering::Acquire;
     match generation >> KIND_SHIFT {
         0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            const CACHE_LEN: usize = 512;
+            thread_local! {
+                static VIEW_CACHE: std::cell::RefCell<Vec<(u32, u32, u64, Option<View>)>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let ep = VIEWS_EPOCH.load(Acquire);
+            let slot = ((i.wrapping_mul(0x9E37_79B1) ^ generation.wrapping_mul(0x85EB_CA6B)) as usize) & (CACHE_LEN - 1);
+            if let Some(hit) = VIEW_CACHE.with(|c| {
+                let c = c.borrow();
+                c.get(slot).and_then(|e| (e.0 == i && e.1 == generation && e.2 == ep).then(|| e.3.clone()))
+            }) {
+                return hit;
+            }
+            let (found, locked_ep) = {
+                let views = views_read();
+                let locked_ep = VIEWS_EPOCH.load(Acquire);
+                let found = views
+                    .list
+                    .get(i as usize)
+                    .and_then(|(view, current)| (*current == generation).then(|| view.clone()));
+                (found, locked_ep)
+            };
+            VIEW_CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.is_empty() {
+                    c.resize_with(CACHE_LEN, || (u32::MAX, 0, 0, None));
+                }
+                c[slot] = (i, generation, locked_ep, found.clone());
+            });
+            found
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => {
+            const SHAPE_CACHE_LEN: usize = 256;
+            type CachedShape = (u32, bool, [u32; 14], [u32; 14]);
+            thread_local! {
+                static SHAPE_CACHE: std::cell::RefCell<Vec<CachedShape>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let payload = payload(i, generation);
+            let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+            let shape_idx = (payload >> PLACED_ADDRESS_BITS) as u32;
+            let slot = (shape_idx as usize) & (SHAPE_CACHE_LEN - 1);
+            let hit = SHAPE_CACHE.with(|c| {
+                let c = c.borrow();
+                c.get(slot).and_then(|e| (e.0 == shape_idx).then_some((e.1, e.2, e.3)))
+            });
+            let (unordered, resource, rest) = match hit {
+                Some(v) => v,
+                None => {
+                    let shape = {
+                        let views = views_read();
+                        *views.shapes.get(shape_idx as usize)?
+                    };
+                    SHAPE_CACHE.with(|c| {
+                        let mut c = c.borrow_mut();
+                        if c.is_empty() {
+                            c.resize(SHAPE_CACHE_LEN, (u32::MAX, false, [0; 14], [0; 14]));
+                        }
+                        c[slot] = (shape_idx, shape.0, shape.1, shape.2);
+                    });
+                    shape
+                }
+            };
+            let mut desc = [0u32; 16];
+            desc[..10].copy_from_slice(&rest[..10]);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            desc[12..].copy_from_slice(&rest[10..]);
+            Some(View::Placed(unordered, resource, desc))
+        }
         _ => None,
     }
 }

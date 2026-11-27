@@ -3,6 +3,8 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(all(windows, target_env = "msvc", feature = "agility"))]
+mod agility;
 mod census;
 mod inspect;
 #[cfg(windows)]
@@ -33,41 +35,18 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// an RTX 5080 and an RTX 3080 Ti on Windows 11): [`match_d3d12_core`] asks
 /// for the version of the file that is there, before Direct3D 12 is loaded.
 /// (An atomic: the same bytes as a `u32`, in memory that can be written.)
+/// Immutable `u32 = 618` in `.rdata` matching our bundled Agility SDK `1.618.3.0`:
+/// Windows 10's `d3d12.dll` rejects mutable `.data` `AtomicU32` `D3D12SDKVersion`
+/// with `0x887E0003` (`D3D12_ERROR_INVALID_HOST_EXE_SDK_VERSION`).
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 #[used]
 #[allow(non_upper_case_globals)]
-pub static D3D12SDKVersion: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(614);
-
-/// The Agility SDK version of a `D3D12Core.dll` (its file version is
-/// `1.<sdk>.<patch>.0`, e.g. 1.614.1.0): from the file's VS_FIXEDFILEINFO.
-fn agility_version(dll: &[u8]) -> Option<u32> {
-    let signature = 0xFEEF_04BD_u32.to_le_bytes();
-    let at = dll.windows(4).position(|w| w == signature)?;
-    let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
-    let (major, minor) = (most >> 16, most & 0xffff);
-    (major == 1 && minor >= 600).then_some(minor)
-}
-
-/// Asks Windows for the Agility SDK version of the `D3D12\D3D12Core.dll`
-/// beside this program, where there is one and it is not 614. First thing in
-/// `main`: Windows reads `D3D12SDKVersion` when Direct3D 12 is first used.
-#[cfg(windows)]
-fn match_d3d12_core() {
-    let Some(core) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")))
-    else {
-        return;
-    };
-    let Ok(bytes) = std::fs::read(&core) else { return };
-    match agility_version(&bytes) {
-        Some(v) if v != D3D12SDKVersion.load(std::sync::atomic::Ordering::Relaxed) => {
-            D3D12SDKVersion.store(v, std::sync::atomic::Ordering::Relaxed);
-            println!("{} is the D3D12 Agility SDK 1.{v}: asking Windows for that version.", core.display());
-        }
-        Some(_) => {}
-        None => println!("{} is not a D3D12 Agility SDK runtime Windows can use; move it away if Direct3D 12 fails.", core.display()),
-    }
-}
+pub static D3D12SDKVersion: u32 = 618;
 
 /// `D3D12SDKPath`'s value: a pointer to a C string.
 #[cfg(windows)]
@@ -295,8 +274,6 @@ enum Console {
 }
 
 fn main() -> Result<()> {
-    #[cfg(windows)]
-    match_d3d12_core();
     // Before anything else can take the address space it needs.
     #[cfg(windows)]
     victory_hle::reserve_upload_space();
