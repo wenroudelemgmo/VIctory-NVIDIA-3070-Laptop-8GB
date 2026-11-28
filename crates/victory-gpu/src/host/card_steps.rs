@@ -106,7 +106,7 @@ fn placed_order() -> bool {
 /// `VICTORY_PLACED_FILLS=1` lets a fill read the destination of an in-list
 /// copy through its own slot after the copy's barrier. The bytes are already
 /// on the card: the shader reads them there without another copy. Off by default.
-fn placed_fills() -> bool {
+pub(super) fn placed_fills() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_FILLS"))
 }
@@ -239,6 +239,10 @@ pub(super) enum Does {
     Read { from: usize, to: usize, asked: bool },
     /// A refresh of a host copy (named by its address).
     Refresh { shadow: usize, from: usize, to: usize },
+    /// A recorded shader write that can change a placed fill's live view.
+    GpuWrite { from: usize, to: usize },
+    /// A deferred fill's destination in host/title address space.
+    FillWrite { from: usize, to: usize },
     /// A copy that its list does on the card ([`place`]). Its upload scratch
     /// may still need source bytes from the CPU before that list is sent.
     Placed { dst: usize, src: usize, len: usize, cpu_source_wait: bool },
@@ -512,16 +516,21 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 pub(super) fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+    describe_steps(written, runs, placed_fills())
+}
+
+fn describe_steps(written: &[(usize, usize)], runs: &[&HostList], live: bool) -> (Vec<Does>, Vec<(usize, usize)>) {
     let _walk = lean::walking(lean::Walk::DoesOf);
     let mut does = Vec::new();
-    // a set stands in a submission many times; its refreshes are the same
-    // every time, so only its first occurrence adds entries.
+    // Repeated sets need one expansion per interval between placed copies:
+    // whether they occur before or after a producer changes the proof.
     let mut once = sets::Once::default();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::new();
     for list in runs {
         for (i, step) in list.deferred().copies.iter().enumerate() {
+            let at = (std::ptr::from_ref::<HostList>(list) as usize, i);
             if let Step::RefreshSet(set) = step {
                 if once.first(set) {
                     for m in set.members() {
@@ -530,10 +539,20 @@ pub(super) fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Do
                             from: m.at,
                             to: m.at + m.len,
                         });
-                        steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+                        steps.push(at);
                     }
                 }
                 continue;
+            }
+            if live {
+                match step {
+                    Step::Placed(_) => once = sets::Once::default(),
+                    Step::Fill(dst, _, len, _) => {
+                        does.push(Does::FillWrite { from: *dst, to: dst.saturating_add(*len) });
+                        steps.push(at);
+                    }
+                    _ => {}
+                }
             }
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
@@ -574,9 +593,10 @@ pub(super) fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Do
                     len: p.len,
                     cpu_source_wait: matches!(p.waits(written), place::Waits::Yes),
                 },
+                Step::GpuWrite(_, from, len) if live => Does::GpuWrite { from: *from, to: from.saturating_add(*len) },
                 Step::RefreshSet(_) | Step::GpuWrite(..) | Step::Host(..) => continue,
             });
-            steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            steps.push(at);
         }
     }
     (does, steps)
@@ -608,7 +628,7 @@ fn refreshes_of(does: Vec<Does>) -> Vec<(usize, usize, usize)> {
 /// list ([`BEHIND_PLACED`]) is done on the card in front of a submission of
 /// its own, behind that copy.
 pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
-    if stage() == 0 || !relay_exact() || !(placed_order() || placed_fills()) || runs.len() < 2 {
+    if stage() == 0 || !(relay_exact() || (stage() == 1 && relay())) || !(placed_order() || placed_fills()) || runs.len() < 2 {
         return None;
     }
     // (Most submissions have none.)
@@ -616,7 +636,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     if first + 1 == runs.len() {
         return None;
     }
-    let written = line().written.clone();
+    let written = line().blocking().clone();
     blocked_by(&written, runs, false)?;
     let (does, steps) = does_of(&written, runs);
     let mut behind = None;
@@ -702,14 +722,31 @@ fn show_placed(
 }
 
 /// The destination can supply the fill only if later refreshes do not need
-/// the copied bytes through a different shadow.
+/// it through a different shadow and later writes cannot replace its bytes.
+fn immutable_placed(after: &[Does], shadow: usize, from: usize, to: usize) -> bool {
+    !elsewhere(after, shadow, from, to)
+        && !after.iter().any(|d| match *d {
+            Does::GpuWrite { from: a, to: b } | Does::FillWrite { from: a, to: b } => meet((a, b), (from, to)),
+            Does::Copy { dst, len, .. } | Does::Placed { dst, len, .. } => meet((dst, dst.saturating_add(len)), (from, to)),
+            _ => false,
+        })
+}
+
 fn placed_shadow(runs: &[&HostList], step: (usize, usize), after: &[Does]) -> Option<Arc<Shadow>> {
+    // A replay of the producer can overwrite the same standing slot.
+    if runs.iter().filter(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0).take(2).count() != 1 {
+        return None;
+    }
     let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
     let deferred = list.deferred();
     let Step::Placed(placed) = deferred.copies.get(step.1)? else { return None };
     let (shadow, dst, len) = (placed.shadow.clone(), placed.dst, placed.len);
     drop(deferred);
-    (!elsewhere(after, Arc::as_ptr(&shadow) as usize, dst, dst + len)).then_some(shadow)
+    // The slot can be consumed through the end of the submission. All GPU
+    // writes must be declared for us to prove the view stays immutable.
+    (!shadow.untracked_gpu_writes()
+        && immutable_placed(after, Arc::as_ptr(&shadow) as usize, dst, dst.saturating_add(len)))
+        .then_some(shadow)
 }
 
 /// Both the split and the recording path use the same slot and view checks.
@@ -780,7 +817,10 @@ fn record(
         }
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
-    let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    // Translated shaders read constant slots through raw SRV twins (`CreateShaderResourceView`),
+    // so `between` must enter `GENERIC_READ` (incl. PIXEL/NON_PIXEL_SHADER_RESOURCE) to stay
+    // D3D12-valid and invalidate the GPU's SRV/TEX L1 cache when pooled `between` buffers reuse offsets.
+    let constants = D3D12_RESOURCE_STATE_GENERIC_READ;
     let mut barriers = vec![transition(between, dest, constants)];
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
@@ -920,15 +960,15 @@ impl Host {
     /// ([`stage`]), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock.
     pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
-        if stage() == 0 || !relay_exact() {
+        if stage() == 0 || !(relay_exact() || (stage() == 1 && relay())) {
             return None;
         }
         let (written, copies) = {
             let line = line();
-            if line.written.is_empty() {
+            if line.blocking().is_empty() {
                 return None;
             }
-            (line.written.clone(), copies(&line))
+            (line.blocking().clone(), copies(&line))
         };
         blocked_by(&written, runs, false)?;
         let taken = if copied_read(&copies, runs) {
@@ -1228,6 +1268,39 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_write_after_placed_copy_rejects_the_live_view() {
+        assert!(!immutable_placed(&[Does::GpuWrite { from: 250, to: 300 }], 1, 100, 256));
+        assert!(immutable_placed(&[Does::GpuWrite { from: 256, to: 300 }], 1, 100, 256));
+        assert!(!immutable_placed(&[copy(128, 512, 64, false)], 1, 100, 256));
+    }
+
+    #[test]
+    fn a_refresh_set_repeated_after_placed_copy_rejects_the_live_view() {
+        let Some(host) = host() else { return };
+        let resource = crate::resource::test_buffer(64 << 10);
+        let (bytes, _) = crate::resource::buffer_bytes(resource).unwrap();
+        let dst = bytes as usize;
+        let shadow = crate::shadow::find(dst as u64, 256).unwrap();
+        let set = Arc::new(sets::CopySet::new(1, vec![sets::Member { shadow: shadow.clone(), at: dst, len: 256 }]));
+        let list = host.new_list().unwrap();
+        list.defer_refresh_set(&set);
+        list.deferred().copies.push(Step::Placed(place::Placed {
+            dst, src: dst + 512, len: 256, shadow, from: None,
+        }));
+        list.defer_refresh_set(&set);
+        let (steps, _) = describe_steps(&[], &[&list], true);
+        assert!(matches!(steps.as_slice(), [Does::Refresh { .. }, Does::Placed { .. }, Does::Refresh { .. }]));
+        // Simulate a destination served by a different shadow from the set.
+        assert!(!immutable_placed(&steps[2..], 0, dst, dst + 256));
+        let shadow = &set.members()[0].shadow;
+        list.defer_gpu_write(shadow, dst + 128, 256);
+        let (steps, _) = describe_steps(&[], &[&list], true);
+        assert!(matches!(steps.last(), Some(Does::GpuWrite { from, .. }) if *from == dst + 128));
+        assert!(!immutable_placed(&steps[2..], Arc::as_ptr(shadow) as usize, dst, dst + 256));
+        crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(resource, 0x10)(resource);
+    }
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
         Does::Copy { dst, src, len, asked }

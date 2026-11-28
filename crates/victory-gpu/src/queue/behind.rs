@@ -793,7 +793,10 @@ pub(super) fn leave() {
 fn started() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !crate::host::late_free_present() || !super::cuts() {
+        // Allow the submission line whenever the relay is active (including
+        // `VICTORY_LATE_WAIT=1`, where Present still settles cleanly on the
+        // submit thread so zero-P0 rendering and DLSS-G 2X/3X work together).
+        if !crate::host::relay() || !super::cuts() {
             tracing::warn!("VICTORY_ASYNC_SUBMIT=1 needs the relay and lists cut at their waits: submissions are prepared by the thread that makes them");
             return false;
         }

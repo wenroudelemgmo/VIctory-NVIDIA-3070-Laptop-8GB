@@ -127,6 +127,88 @@ struct DmaInplace {
     before_vram: Option<ID3D12Resource>,
 }
 
+/// Where a copy's hashes lie in the card's memory
+/// ([`Shadow::card_make_before`]): a buffer of their own, or a slot of a
+/// shared 1 MiB slab (`VICTORY_PACK_HASHES=1`).
+struct HashSlot {
+    buffer: ID3D12Resource,
+    offset: u64,
+    shared: Option<(usize, u32)>,
+}
+
+impl HashSlot {
+    fn make(bytes: u64, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> Option<HashSlot> {
+        match hash_class(bytes) {
+            Some(class) if pack_hashes() => take_hash_slot(class, make),
+            _ => Some(HashSlot { buffer: make(bytes)?, offset: 0, shared: None }),
+        }
+    }
+
+    fn address(&self) -> u64 {
+        // SAFETY: a live buffer.
+        let base = unsafe { self.buffer.GetGPUVirtualAddress() };
+        base + self.offset
+    }
+}
+
+impl Drop for HashSlot {
+    fn drop(&mut self) {
+        if let Some((class, slot)) = self.shared {
+            HASH_SLOTS.lock().unwrap_or_else(|e| e.into_inner())[class]
+                .free
+                .push_back((slot, crate::host::now_ms()));
+        }
+    }
+}
+
+fn pack_hashes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PACK_HASHES").is_some_and(|v| v == "1"))
+}
+
+const HASH_SLAB: u64 = 1 << 20;
+const HASH_CLASSES: usize = 8;
+
+fn hash_class(bytes: u64) -> Option<usize> {
+    (0..HASH_CLASSES).find(|&k| bytes <= 256 << k)
+}
+
+struct HashClass {
+    slabs: Vec<ID3D12Resource>,
+    carved: u32,
+    free: std::collections::VecDeque<(u32, u64)>,
+}
+
+static HASH_SLOTS: Mutex<[HashClass; HASH_CLASSES]> = Mutex::new(
+    [const { HashClass { slabs: Vec::new(), carved: 0, free: std::collections::VecDeque::new() } }; HASH_CLASSES],
+);
+
+fn take_hash_slot(class: usize, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> Option<HashSlot> {
+    let size = 256u64 << class;
+    let per = (HASH_SLAB / size) as u32;
+    let mut all = HASH_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let c = &mut all[class];
+    let now = crate::host::now_ms();
+    let slot = match c.free.front() {
+        Some(&(slot, at)) if now >= at + 10_000 => {
+            c.free.pop_front();
+            slot
+        }
+        _ => {
+            if c.carved >= c.slabs.len() as u32 * per {
+                c.slabs.push(make(HASH_SLAB)?);
+            }
+            c.carved += 1;
+            c.carved - 1
+        }
+    };
+    Some(HashSlot {
+        buffer: c.slabs[(slot / per) as usize].clone(),
+        offset: u64::from(slot % per) * size,
+        shared: Some((class, slot)),
+    })
+}
+
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 struct Card {
@@ -138,7 +220,7 @@ struct Card {
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
-    before: Mutex<Option<ID3D12Resource>>,
+    before: Mutex<Option<HashSlot>>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -872,10 +954,19 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     }
 }
 
+/// One-sided host copies whose CPU mapping a title buffer copy just wrote:
+/// taken by [`pc_copied`] for a submission-owned restore before the lists run.
+static PC_COPIED: Mutex<Vec<(std::sync::Weak<Shadow>, usize, usize)>> = Mutex::new(Vec::new());
+
 /// A title buffer copy was done on the CPU into `[dst, dst + len)`: all of it
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
+///
+/// One-sided copies (PC memory the GPU reads directly) take the same bytes
+/// into their mapping and are noted for a submission-owned snapshot: a later
+/// submission's refresh must not change what this submission's GPU commands
+/// still read (`Host::pc_before`).
 pub(crate) fn send_copied(dst: usize, len: usize) {
     let started = std::time::Instant::now();
     // With the switch the copies are taken under the lock and dealt with
@@ -935,6 +1026,39 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
     SEND_COPIED[0].fetch_add(1, Ordering::Relaxed);
     SEND_COPIED[1].fetch_add(looked.as_nanos() as u64, Ordering::Relaxed);
     SEND_COPIED[2].fetch_add(hits, Ordering::Relaxed);
+    let Some(shadow) = peek(dst as u64, len as u64) else {
+        return;
+    };
+    if shadow.carded() || shadow.in_place() {
+        return;
+    }
+    let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+    let (from, to) = (dst.max(start), (dst + len).min(end));
+    if from >= to {
+        return;
+    }
+    let busy: Vec<(usize, usize)> =
+        shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+    for (a, b) in outside(from, to, busy) {
+        shadow.copy(a, b);
+        let me = std::sync::Arc::downgrade(&shadow);
+        PC_COPIED.lock().unwrap_or_else(|e| e.into_inner()).push((me, a - start, b - start));
+    }
+}
+
+/// One-sided ranges [`send_copied`] wrote this submission, joined per copy.
+/// Cleared by the taking.
+pub(crate) fn pc_copied() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    let noted = std::mem::take(&mut *PC_COPIED.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut by: BTreeMap<usize, (Arc<Shadow>, Vec<(usize, usize)>)> = BTreeMap::new();
+    for (weak, from, to) in noted {
+        let Some(shadow) = weak.upgrade() else {
+            continue;
+        };
+        let key = Arc::as_ptr(&shadow) as usize;
+        by.entry(key).or_insert_with(|| (shadow, Vec::new())).1.push((from, to));
+    }
+    by.into_values().map(|(shadow, ranges)| (shadow, joined(ranges))).collect()
 }
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
@@ -2598,6 +2722,190 @@ fn is_write_combined(start: u64, len: u64) -> bool {
         .any(|&(from, to)| from <= start && start + len <= to)
 }
 
+/// Title memory the title asked for with read-only GPU page protection
+/// (`PAGE_GRAPHICS_READONLY` / `PAGE_GRAPHICS_EXECUTE` /
+/// `PAGE_GRAPHICS_EXECUTE_READ`, without `PAGE_GRAPHICS_READWRITE` or
+/// `PAGE_GRAPHICS_EXECUTE_READWRITE`). Kept sorted and merged as disjoint
+/// `[start, end)` intervals.
+static GPU_READONLY: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// Lowest start and highest end across `GPU_READONLY` (both 0 when empty), for
+/// a lock-free fast path on hot shader write declarations.
+static GPU_READONLY_BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn update_gpu_ro_bounds(all: &[(u64, u64)]) {
+    let (lo, hi) = match (all.first(), all.last()) {
+        (Some(&(first, _)), Some(&(_, last))) => (first, last),
+        _ => (0, 0),
+    };
+    GPU_READONLY_BOUNDS[0].store(lo, Ordering::Relaxed);
+    GPU_READONLY_BOUNDS[1].store(hi, Ordering::Relaxed);
+}
+
+/// Whether shader UAV write declarations exclude GPU-read-only sub-ranges
+/// (`VICTORY_GPU_RO_SKIP=0` disables it; `VICTORY_GPU_RO_CHECK=1` also leaves
+/// full ranges declared so the compare pass can verify zero GPU writes hit
+/// them). On by default.
+pub(crate) fn gpu_ro_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !gpu_ro_check() && std::env::var_os("VICTORY_GPU_RO_SKIP").is_none_or(|v| v != "0")
+    })
+}
+
+/// Verification mode (`VICTORY_GPU_RO_CHECK=1`, off by default): keeps full
+/// UAV ranges declared and warns if any GPU compare pass ever sees a changed
+/// 64 KiB piece inside a GPU-read-only region.
+pub(crate) fn gpu_ro_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_RO_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// Bytes of shader UAV write declarations clipped away as GPU-read-only since
+/// the last frame-rate line.
+pub(crate) static GPU_RO_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// Records `[at, at + len)` as GPU-read-only title memory.
+pub fn title_memory_gpu_readonly(at: usize, len: usize) {
+    let Some(end) = (at as u64).checked_add(len as u64) else {
+        return;
+    };
+    let start = at as u64;
+    if len == 0 {
+        return;
+    }
+    let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
+    let mut merged = Vec::with_capacity(all.len() + 1);
+    let mut inserted = false;
+    let (mut cur_s, mut cur_e) = (start, end);
+    for &(a, b) in all.iter() {
+        if b < cur_s {
+            merged.push((a, b));
+        } else if a > cur_e {
+            if !inserted {
+                merged.push((cur_s, cur_e));
+                inserted = true;
+            }
+            merged.push((a, b));
+        } else {
+            cur_s = cur_s.min(a);
+            cur_e = cur_e.max(b);
+        }
+    }
+    if !inserted {
+        merged.push((cur_s, cur_e));
+    }
+    *all = merged;
+    update_gpu_ro_bounds(&all);
+    drop(all);
+    tracing::info!(
+        start = format_args!("{start:#x}"),
+        len = format_args!("{len:#x}"),
+        "GPU-read-only title memory noted (VICTORY_GPU_RO_SKIP={})",
+        u8::from(gpu_ro_skip())
+    );
+}
+
+/// Removes `[at, at + len)` from GPU-read-only tracking (splitting any larger
+/// interval that contains it).
+pub fn title_memory_gpu_writable(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    let hi = GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed);
+    if hi <= start || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= end {
+        return;
+    }
+    let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
+    let mut next = Vec::with_capacity(all.len() + 1);
+    for &(a, b) in all.iter() {
+        if b <= start || a >= end {
+            next.push((a, b));
+        } else {
+            if a < start {
+                next.push((a, start));
+            }
+            if b > end {
+                next.push((end, b));
+            }
+        }
+    }
+    *all = next;
+    update_gpu_ro_bounds(&all);
+}
+
+/// The title let go of `[at, at + len)` (`len` 0: the whole allocation at
+/// `at`): GPU-read-only intervals in it are forgotten.
+pub(crate) fn gpu_readonly_freed(at: usize, len: usize) {
+    let start = at as u64;
+    if GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start {
+        return;
+    }
+    if len != 0 {
+        title_memory_gpu_writable(at, len);
+        return;
+    }
+    let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
+    let before = all.len();
+    all.retain(|&(a, _)| a != start);
+    if all.len() != before {
+        update_gpu_ro_bounds(&all);
+    }
+}
+
+/// Whether `[start, start + len)` overlaps any GPU-read-only region.
+pub(crate) fn overlaps_gpu_readonly(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len);
+    if len == 0
+        || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start
+        || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= end
+    {
+        return false;
+    }
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    let i = all.partition_point(|&(_, b)| b <= start);
+    all.get(i).is_some_and(|&(a, _)| a < end)
+}
+
+/// Subtracts GPU-read-only regions from `[start, start + len)`.
+/// Returns `None` when nothing overlaps (fast path, zero allocation), or
+/// `Some(remaining)` with the GPU-writable sub-ranges inside `[start, end)`.
+fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
+    let end = start.saturating_add(len);
+    if len == 0
+        || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start
+        || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= end
+    {
+        return None;
+    }
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    let mut i = all.partition_point(|&(_, b)| b <= start);
+    if all.get(i).is_none_or(|&(a, _)| a >= end) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut cursor = start;
+    while let Some(&(a, b)) = all.get(i) {
+        if a >= end {
+            break;
+        }
+        if a > cursor {
+            out.push((cursor, a));
+        }
+        cursor = cursor.max(b.min(end));
+        if cursor >= end {
+            break;
+        }
+        i += 1;
+    }
+    if cursor < end {
+        out.push((cursor, end));
+    }
+    Some(out)
+}
+
 /// Whether what shaders write into copies in the card's memory of
 /// write-combined title memory stays on the card and is not compared,
 /// fetched and merged into title memory (`VICTORY_WC_NO_BACK=1`; off by
@@ -3790,9 +4098,7 @@ impl Shadow {
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
-            && self.write_combined()
-        {
+        if self.untracked_gpu_writes() {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
@@ -3800,6 +4106,67 @@ impl Shadow {
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Shaders of `list` may write `[address, address + len)` through an
+    /// unordered-access view. Unlike [`Shadow::gpu_writes`] (which also serves
+    /// explicit host-recorded `CopyBufferRegion` destinations), this subtracts
+    /// sub-ranges whose title page protection forbids GPU writes
+    /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
+    pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
+        let _ = pipeline;
+        if self.place.is_some() {
+            return;
+        }
+        if self.untracked_gpu_writes() {
+            self.written.store(true, Ordering::Relaxed);
+            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            return;
+        }
+        let len = len.min(self.left(address));
+        if len == 0 {
+            return;
+        }
+        if gpu_ro_skip()
+            && let Some(ranges) = writable_subranges(address, len)
+        {
+            let kept: u64 = ranges.iter().map(|&(a, b)| b - a).sum();
+            let clipped = len - kept;
+            GPU_RO_LEFT.fetch_add(clipped, Ordering::Relaxed);
+            {
+                static LOGGED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+                let mut seen = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+                let set = seen.get_or_insert_with(Default::default);
+                if set.len() < 64 && set.insert((address, len)) {
+                    let kept_desc: Vec<String> = ranges.iter().map(|&(a, b)| format!("{a:#x}..{b:#x}")).collect();
+                    tracing::info!(
+                        declared = format_args!("{address:#x}..{:#x}", address + len),
+                        clipped_mb = format_args!("{:.1}", clipped as f64 / 1e6),
+                        kept = kept_desc.join(", "),
+                        "shader UAV write clipped GPU-read-only prefix/sub-range (VICTORY_GPU_RO_SKIP=0 disables)"
+                    );
+                }
+            }
+            if !ranges.is_empty() {
+                self.written.store(true, Ordering::Relaxed);
+                for (a, b) in ranges {
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::wide_write(a, b - a, pipeline);
+                    list.defer_gpu_write(self, a as usize, (b - a) as usize);
+                }
+            }
+            return;
+        }
+        self.written.store(true, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::host::wide_write(address, len, pipeline);
+        list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Whether writes to this shadow can bypass the list's declarations.
+    pub(crate) fn untracked_gpu_writes(&self) -> bool {
+        (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
+            && self.write_combined()
     }
 
     /// Whether all of the copy's title memory was asked for write-combined
@@ -5030,11 +5397,11 @@ impl Shadow {
 
     /// The sides of a DMA copy that writes back: staging, hashes, VRAM mirror,
     /// staging bias and length in bytes rounded down to whole dwords.
-    pub(crate) fn card_dma_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, &ID3D12Resource, u64, u64)> {
+    pub(crate) fn card_dma_sides(&self) -> Option<(&ID3D12Resource, Option<u64>, &ID3D12Resource, u64, u64)> {
         let card = self.card.as_ref()?;
         let dma = card.dma.as_ref()?;
         let before_vram = dma.before_vram.as_ref()?;
-        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(HashSlot::address);
         Some((&card.staging, before, before_vram, dma.bias, self.len & !3))
     }
 
@@ -5131,11 +5498,12 @@ impl Shadow {
         self.card.as_ref().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
-    /// Of a copy in the card's memory: the CPU's side (PC memory), the
-    /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    /// Of a copy in the card's memory: the CPU's side (PC memory), where
+    /// the card keeps its pieces' hashes if made yet (GPU VA, [`HashSlot`]),
+    /// and the copy's size.
+    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<u64>, u64)> {
         let card = self.card.as_ref()?;
-        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(HashSlot::address);
         Some((&card.staging, before, card.size))
     }
 
@@ -5155,7 +5523,7 @@ impl Shadow {
         if before.is_some() {
             return false;
         }
-        *before = make(card.size);
+        *before = HashSlot::make(card_hash_bytes(card.size), make);
         if before.is_some() {
             CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
         }
@@ -5346,13 +5714,18 @@ impl Shadow {
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
         let was = title.clone();
-        let mut changed = false;
-        for (a, b) in outside(at, at + n, skip) {
-            let (a, b) = (a - at, b - at);
+        let changed = if skip.is_empty() {
             // Title memory that is not mapped: the CPU's side keeps what
             // the card wrote, as before; `title` is scratch then.
-            changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
-        }
+            merge_piece(gpu, held, &mut title[..])
+        } else {
+            let mut changed = false;
+            for (a, b) in outside(at, at + n, skip) {
+                let (a, b) = (a - at, b - at);
+                changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
+            }
+            changed
+        };
         if !mapped || !changed {
             return 0;
         }
@@ -6860,5 +7233,86 @@ mod wide_threads_tests {
         assert_eq!(wide_threads_for(Some("32"), Some(24)), 16);
         assert_eq!(wide_threads_for(Some("0"), Some(24)), 6);
         assert_eq!(wide_threads_for(Some("bad"), Some(16)), 4);
+    }
+}
+
+#[cfg(test)]
+mod gpu_readonly_tests {
+    use super::{
+        gpu_readonly_freed, overlaps_gpu_readonly, title_memory_gpu_readonly, title_memory_gpu_writable,
+        writable_subranges,
+    };
+
+    #[test]
+    fn clips_gpu_readonly_prefix_and_keeps_writable_suffix() {
+        let base = 0x7e10_0000_0000usize;
+        let ro_len = 0x0100_0000usize;
+        let rw_len = 0x09e0_0000usize;
+        let total = (ro_len + rw_len) as u64;
+
+        title_memory_gpu_readonly(base, ro_len);
+        title_memory_gpu_writable(base + ro_len, rw_len);
+
+        assert_eq!(
+            writable_subranges(base as u64, total),
+            Some(vec![((base + ro_len) as u64, base as u64 + total)])
+        );
+        assert!(overlaps_gpu_readonly(base as u64, 0x1000));
+        assert!(overlaps_gpu_readonly((base + ro_len - 0x1000) as u64, 0x2000));
+        assert!(!overlaps_gpu_readonly((base + ro_len) as u64, 0x1000));
+        assert_eq!(writable_subranges((base + ro_len) as u64, rw_len as u64), None);
+
+        gpu_readonly_freed(base, ro_len + rw_len);
+        assert_eq!(writable_subranges(base as u64, total), None);
+    }
+
+    #[test]
+    fn splits_middle_hole_suffix_and_whole_ro() {
+        let base = 0x7e20_0000_0000usize;
+        title_memory_gpu_readonly(base + 0x2_0000, 0x3_0000);
+
+        assert_eq!(writable_subranges((base + 0x2_0000) as u64, 0x3_0000), Some(vec![]));
+        assert_eq!(writable_subranges((base + 0x3_0000) as u64, 0x1_0000), Some(vec![]));
+
+        assert_eq!(
+            writable_subranges(base as u64, 0x8_0000),
+            Some(vec![
+                (base as u64, (base + 0x2_0000) as u64),
+                ((base + 0x5_0000) as u64, (base + 0x8_0000) as u64),
+            ])
+        );
+
+        assert_eq!(
+            writable_subranges(base as u64, 0x4_0000),
+            Some(vec![(base as u64, (base + 0x2_0000) as u64)])
+        );
+
+        assert_eq!(writable_subranges(base as u64, 0x2_0000), None);
+        assert_eq!(writable_subranges((base + 0x5_0000) as u64, 0x3_0000), None);
+
+        gpu_readonly_freed(base + 0x2_0000, 0);
+        assert!(!overlaps_gpu_readonly((base + 0x2_0000) as u64, 0x3_0000));
+    }
+
+    #[test]
+    fn merges_and_splits_gpu_readonly_intervals() {
+        let base = 0x7e30_0000_0000usize;
+        title_memory_gpu_readonly(base, 0x2_0000);
+        title_memory_gpu_readonly(base + 0x2_0000, 0x2_0000);
+        title_memory_gpu_readonly(base + 0x3_0000, 0x3_0000);
+
+        assert_eq!(writable_subranges(base as u64, 0x6_0000), Some(vec![]));
+
+        title_memory_gpu_writable(base + 0x2_0000, 0x2_0000);
+        assert_eq!(
+            writable_subranges(base as u64, 0x6_0000),
+            Some(vec![((base + 0x2_0000) as u64, (base + 0x4_0000) as u64)])
+        );
+        assert!(overlaps_gpu_readonly(base as u64, 0x1_0000));
+        assert!(!overlaps_gpu_readonly((base + 0x2_0000) as u64, 0x2_0000));
+        assert!(overlaps_gpu_readonly((base + 0x5_0000) as u64, 0x1_0000));
+
+        gpu_readonly_freed(base, 0x6_0000);
+        assert!(!overlaps_gpu_readonly(base as u64, 0x6_0000));
     }
 }

@@ -374,6 +374,8 @@ place of the title's FidelityFX` (render and output sizes, DLSS mode, optimal
 size, formats; again when they change). Every second: `DLSS per frame: …
 upscalings by DLSS, … failed, … left to the title's FidelityFX` and `DLSS Frame
 Generation: … presents with it on, … off, … frames shown by it (status …)`.
+If Streamline returns warning 39 (`out of VRAM`), the upscaling still
+records. The DLSS stats line counts these upscalings per frame.
 `FidelityFX: the title's own upscaling runs: <why>` names each reason once.
 
 Ray Reconstruction (`VICTORY_DLSS_RR`): at start `Streamline: DLSS Ray
@@ -573,7 +575,8 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
    difference of `in use` is what frame generation took (NVIDIA: about 489 MB
    at 1440p). `in use` over the budget of the card's own memory, or the PC's
    shared memory growing by hundreds of MB in the memory line, means it does
-   not fit: use a smaller DLSS mode.
+   not fit: use a smaller DLSS mode. So does `DLSS: Streamline recorded an
+   upscaling with the card's memory past its budget`.
 11. A removed device: `host GPU device removed after …`, `; device removed:
    …`, `DLSS Frame Generation: a present failed hresult=0x887a0005` (removed),
    `0x887a0006` (hung) or `0x887a0007` (reset), the window gone with exit code

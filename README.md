@@ -1,4 +1,43 @@
-# VIctory on NVIDIA
+# VIctory on NVIDIA — RTX 3070 Laptop 8 GB Edition (V9-RELEASE)
+
+This fork extends [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) specifically for **8 GB NVIDIA Ampere GPUs (tested on RTX 3070 Laptop 8 GB, Windows 10 19045 + D3D12 Agility SDK 1.618.3, 8C/16T CPU, 32 GB RAM)** with a focus on **zero-P0 visual correctness**, **blue Chapter I water**, **zero texture bake failures under 8 GB VRAM**, and **active DLSS-G 2X/3X frame generation**.
+
+> **This repository contains no game files, shaders, saves, NVIDIA/Microsoft SDK binaries, or third-party DLLs.** All proprietary runtimes are supplied or fetched by the user locally; see [docs/asset-policy.md](docs/asset-policy.md).
+
+## RTX 3070 Laptop 8 GB Highlights (`rtx3070-v9-clean30` / V9-G)
+
+- **101 / 101 world-frame independent visual audit (`PASS, 0 P0`)**:
+  - **Blue Chapter I water restored**: paired Wave64 compute lowering (`VICTORY_WAVE_PAIRS=1`, `VICTORY_WAVE_LOOP_SKIPS=1`) + `VICTORY_WATER_LIGHT=1` + `VICTORY_WATER_TILE_SLOTS=1` eliminates black water and 16x16 dark water blocks.
+  - **Zero character corruption**: `VICTORY_RELAY=1` + `VICTORY_LATE_WAIT=1` + `VICTORY_CARD_STEPS=0` + `card_steps.rs` `D3D12_RESOURCE_STATE_GENERIC_READ` SRV state coherency fix eliminates hollow faces, floating eyes/teeth, charred skin/tunic stripes, and sky-piercing terrain slabs.
+- **8 GB VRAM & stability stack (`bake_fail = 0`, `panic = 0`)**:
+  - Ports `nv#33` (`VICTORY_PRELUDE_RECHECK=1`), `nv#280` (`VICTORY_KEEP_SHOWN=checked`), 8 GB required-bake `96%`/`90%` committed fallback (`resource.rs`, `pool.rs`), `nv#1014` (`VICTORY_GPU_RO_SKIP=1`), `nv#834` (`watch.rs` lock-free write-fault race fix), `nv#814p9` (`VIEW_SHAPES` lock split + `FxHashMap`), and `fx#1427` relay merge fast path.
+  - Safe 8 GB texture pool headroom (`76%` with DLSS-G 2X, `74%` with 3X, `88%` native; measured `< 7,200 MiB` native VRAM peak).
+- **DLSS-G 2X/3X + Async Submit unlocked under `LATE_WAIT=1`**:
+  - Fixes `queue/behind.rs` to allow the `victory-submit` worker (`VICTORY_ASYNC_SUBMIT=1`, `VICTORY_JOIN_PARTS=8`) and DLSS Frame Generation whenever `VICTORY_RELAY=1` is active, including under zero-P0 `VICTORY_LATE_WAIT=1`.
+  - Measured on RTX 3070 Laptop 8 GB (Series S, DLSS Balanced `1113x626 -> 1080p`, Streamline `2.14.16` + user-supplied Ampere DLSS-G proxy): native `17.3–18.9 FPS` in Prison (`~35–38` displayed FPS at 2X with `17–19` generated frames/s) and `11.7–13.5 FPS` native on the Boat.
+
+### Quick Start (RTX 3070 Laptop 8 GB)
+
+```powershell
+# 1. Build the pure release binary (no diagnostics overhead, mimalloc enabled)
+cargo build --profile release-native -p victory --locked
+
+# 2. Fetch NVIDIA Streamline/DLSS SDKs (optional, required for DLSS / FrameGen)
+.\Get-NVIDIA-DLSS.cmd
+
+# 3. Launch with the verified zero-P0 V9-G RTX 3070 Laptop profile
+.\PLAY_RTX3070_LAPTOP.cmd RTX3070 "D:\Path\To\YourDump\game_scarlett_master.exe"
+# Or directly via PowerShell:
+# .\scripts\play-rtx3070-laptop.ps1 -Exe "D:\Path\To\YourDump\game_scarlett_master.exe" -Profile RTX3070
+```
+
+- **Windows 10 note**: place Microsoft's D3D12 Agility SDK `D3D12\D3D12Core.dll` (1.618.3+) beside `victory.exe` (`victory.exe get-d3d12`).
+- **Two-launch rule**: after a fresh build or new shader cache, run once to warm shaders and restart once for full smoothness and clean rendering.
+- **Profiles**: `RTX3070` (DLSS Balanced + DLSS-G 2X, recommended), `RTX3070_3X` (DLSS-G 3X), `NativeNoFG` (FrameGen OFF), `Performance` (DLSS Performance + DLSS-G 2X).
+
+---
+
+# VIctory on NVIDIA (Upstream Notes)
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address

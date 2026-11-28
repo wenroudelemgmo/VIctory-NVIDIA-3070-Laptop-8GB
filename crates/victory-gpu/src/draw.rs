@@ -503,20 +503,16 @@ pub(crate) struct State {
     depth_state: u32,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
-    /// What the title set that goes straight onto the host list, kept for
-    /// the host list that continues this one after a cut ([`State::replay`]):
-    /// whether a topology was set, the render target and depth handles, the
-    /// viewports, the scissors, the blend factor and the stencil reference.
+    /// Whether the title has supplied a topology to restore after internal work.
     topology_set: bool,
-    target_handles: Vec<u64>,
-    depth_handle: u64,
-    targets_set: bool,
-    /// The render target views and the depth view the host list has, once
-    /// it has any ([`State::set_targets`]): per view the host texture (0:
-    /// a null view) and what its descriptor says.
-    host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
+    host_targets: Option<BoundTargets>,
+    /// Smallest effective `(width, height)` across the bound render target and
+    /// depth views (`None` when none is bound), for clamping host scissors.
+    target_bounds: Option<(i32, i32)>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
+    /// Scissor rectangles last sent to the host list.
+    host_scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
@@ -1201,6 +1197,29 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
+struct BoundTargets {
+    keys: (Vec<TargetKey>, Option<TargetKey>),
+    colour: Vec<(Option<ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>)>,
+    depth: Option<(ID3D12Resource, Option<D3D12_DEPTH_STENCIL_VIEW_DESC>)>,
+    bounds: Option<(i32, i32)>,
+}
+
+impl BoundTargets {
+    fn restore(&self, list: &HostList, host: &crate::host::Host) {
+        let rtvs: Vec<_> = self.colour.iter().map(|(texture, desc)| host.rtv(texture.as_ref(), desc.as_ref())).collect();
+        let dsv = self.depth.as_ref().map(|(texture, desc)| host.dsv(texture, desc.as_ref()));
+        // SAFETY: an open list and descriptors that still name the original attachments.
+        unsafe {
+            list.recording().OMSetRenderTargets(
+                rtvs.len() as u32,
+                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                false,
+                dsv.as_ref().map(std::ptr::from_ref),
+            )
+        };
+    }
+}
+
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
@@ -1218,6 +1237,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         shadow.refresh(list, address, len);
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
+        list.buffer_read(&shadow.buffer);
         return Some(gpu);
     }
     list.fill_scratch(address as *const u8, len)
@@ -1541,10 +1561,6 @@ impl State {
         let Some(host) = crate::host::host() else {
             return;
         };
-        self.target_handles.clear();
-        self.target_handles.extend_from_slice(handles);
-        self.depth_handle = depth;
-        self.targets_set = true;
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
@@ -1557,12 +1573,6 @@ impl State {
                 continue;
             };
             let Some(texture) = crate::resource::host_resource(record.resource) else {
-                // A typed null view (or a target without a host copy) still
-                // takes its slot: left out, the next live target would move
-                // into it and the pixel shader's outputs reach the wrong
-                // targets.
-                // shortcut: a view without a description or a format has no
-                // null view to stand for it and is left out, as before.
                 let null = record
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
@@ -1582,34 +1592,53 @@ impl State {
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
+            let desc = record.depth_desc();
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            self.depth_state = depth_state(texture, desc.as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some((texture, record))
+            Some((texture, record.key(), desc))
         });
-        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        let now = (keys, dsv.as_ref().map(|&(texture, key, _)| (texture.as_raw() as usize, key)));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
-            && self.host_targets.as_ref() == Some(&now)
+            && self.host_targets.as_ref().is_some_and(|bound| bound.keys == now)
         {
             return;
         }
-        self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
-        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
-        // SAFETY: an open list; the views were just made.
-        unsafe {
-            list.recording().OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
+        let mut bounds: Option<(i32, i32)> = None;
+        let mut fold_bounds = |(w, h): (i32, i32)| {
+            bounds = Some(match bounds {
+                Some((bw, bh)) => (bw.min(w), bh.min(h)),
+                None => (w, h),
+            });
         };
+        for &(texture, ref desc) in &views {
+            if let Some(t) = texture
+                && let Some(b) = rtv_bounds(t, desc.as_ref())
+            {
+                fold_bounds(b);
+            }
+        }
+        if let Some((texture, _, desc)) = &dsv {
+            fold_bounds(dsv_bounds(texture, desc.as_ref()));
+        }
+        let bounds_changed = self.target_bounds != bounds;
+        self.target_bounds = bounds;
+        let bound = BoundTargets {
+            keys: now,
+            colour: views.into_iter().map(|(texture, desc)| (texture.cloned(), desc)).collect(),
+            depth: dsv.map(|(texture, _, desc)| (texture.clone(), desc)),
+            bounds,
+        };
+        bound.restore(list, host);
+        self.host_targets = Some(bound);
+        if bounds_changed {
+            self.sync_scissors(list, false);
+        }
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -1627,20 +1656,37 @@ impl State {
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
-        if scissor_test() {
-            // The experiment: every rectangle the title sets is widened to
-            // the largest target there is, so nothing is cut by one. What
-            // the listing shows (`op_text`) stays the title's own.
-            let full = RECT {
-                left: 0,
-                top: 0,
-                right: 16384,
-                bottom: 16384,
-            };
-            crate::draw::scissors(list, &vec![full; rects.len()]);
+        if rects.is_empty() {
+            self.host_scissors.clear();
+            crate::draw::scissors(list, rects);
             return;
         }
-        crate::draw::scissors(list, rects);
+        self.sync_scissors(list, true);
+    }
+
+    /// Sends `self.scissors` to `list`, clamped to `self.target_bounds` when a
+    /// render target or depth buffer is bound so viewport/scissor render area
+    /// never exceeds the bound target (`D3D12_MESSAGE_ID_DRAW_POTENTIALLY_OUTSIDE_OF_VALID_RENDER_AREA`).
+    fn sync_scissors(&mut self, list: &HostList, force: bool) {
+        if self.scissors.is_empty() {
+            return;
+        }
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: 16384,
+            bottom: 16384,
+        };
+        let mut clamped: Few<RECT, 16> = Few::default();
+        for &r in &self.scissors {
+            let base = if scissor_test() { full } else { r };
+            clamped.push(clamp_scissor(base, self.target_bounds));
+        }
+        if force || self.host_scissors.as_slice() != &*clamped {
+            self.host_scissors.clear();
+            self.host_scissors.extend_from_slice(&clamped);
+            crate::draw::scissors(list, &clamped);
+        }
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
@@ -1680,17 +1726,16 @@ impl State {
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
-        self.host_targets = None;
-        if self.targets_set {
-            let handles = std::mem::take(&mut self.target_handles);
-            self.set_targets(list, &handles, self.depth_handle);
+        self.host_scissors.clear();
+        if let (Some(targets), Some(host)) = (&self.host_targets, crate::host::host()) {
+            self.target_bounds = targets.bounds;
+            targets.restore(list, host);
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            self.sync_scissors(list, true);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -1945,6 +1990,7 @@ impl State {
                 continue;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
+            list.buffer_read(&shadow.buffer);
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -1963,6 +2009,7 @@ impl State {
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
+            list.buffer_read(&shadow.buffer);
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -2310,9 +2357,6 @@ impl State {
                 }
             }
         }
-        // Depth textures it writes through unordered access: their colour
-        // twins hold what they lack from here on.
-        list.twins_written();
         true
     }
 
@@ -2385,15 +2429,13 @@ impl State {
             }
             Some(s)
         };
-        #[cfg(feature = "diagnostics")]
         let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
+            list.buffer_uav(&s.buffer);
             if writes {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(a, len, pipeline);
-                s.gpu_writes(list, a, len);
+                s.shader_writes(list, a, len, pipeline);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -2536,6 +2578,7 @@ impl State {
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
             s.refresh(list, *a, s.left(*a));
+            list.buffer_read(&s.buffer);
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -3577,6 +3620,19 @@ impl State {
                 served = false;
                 break;
             }
+            if crate::pool::gate() {
+                let wanted = held.as_ref().and_then(crate::descriptor::host::placed_texture).or(held.clone());
+                if let Some(View::Shader(resource, _)) = wanted
+                    && crate::resource::title_fills(resource as This)
+                    && !rest(6, || crate::resource::admit_texture_upload(resource as This, !required && !baking && sync.is_none()))
+                {
+                    // Keep the existing descriptor and retry once room is
+                    // available. Admission refusal is not a failed texture.
+                    outcome(slot_outcome::HELD);
+                    tells.tell(index, write, Told::Later(frame, most));
+                    continue;
+                }
+            }
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
@@ -3904,7 +3960,7 @@ impl State {
             }
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::host_dispatch_pipeline(self.pipeline as This) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
@@ -3971,6 +4027,7 @@ impl State {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
+        self.finish_depth_writes(list);
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -4041,7 +4098,8 @@ impl State {
             let host = crate::resource::host_resource(resource as This)?;
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
-            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+            let handle = heap.gpu_handle((start + offset * 4) / 32);
+            Some((desc, handle, resource))
         };
         let at = match role {
             Role::Resolve => LIGHT,
@@ -4100,7 +4158,7 @@ impl State {
                 .filter(|u| u.kind == kind && u.root == RootType::Table)
                 .filter(|u| kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords)))
                 .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
-                .find(|(desc, _)| fits(desc))
+                .find(|(desc, _, _)| fits(desc))
         };
         let image = match role {
             Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
@@ -4123,17 +4181,17 @@ impl State {
         };
         let depth = match role {
             Role::Resolve => usual_depth(DEPTH).or_else(|| {
-                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                let size = image.as_ref().map(|(d, _, _)| (d.Width, d.Height));
                 scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
             }),
             Role::Miss => usual_depth(MISS_DEPTH)
-                .filter(|(d, _)| {
-                    image.as_ref().is_some_and(|(i, _)| {
+                .filter(|(d, _, _)| {
+                    image.as_ref().is_some_and(|(i, _, _)| {
                         d.Width.abs_diff(i.Width * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(i.Height) * 2) <= 1
                     })
                 })
                 .or_else(|| {
-                let half = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                let half = image.as_ref().map(|(d, _, _)| (d.Width, d.Height));
                 // The picture's depth: twice the rays' image each way (run
                 // final-4: a looser match took another depth texture, which the
                 // size check then refused, "another image").
@@ -4156,7 +4214,7 @@ impl State {
                 })
             })
             .or_else(|| {
-                let half = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                let half = image.as_ref().map(|(d, _, _)| (d.Width, d.Height));
                 // Series S binds half-res depth (R32_FLOAT, same size as the rays' image,
                 // e.g. Srv(1, 96) 640x360 f41) alongside Uav(1, 104) 640x360 f26.
                 scan(ResourceType::Srv, &|d| {
@@ -4189,7 +4247,7 @@ impl State {
             bound = crate::ambient::opaque_bound();
         }
         let depth = if bound.is_some() { depth.or(image) } else { depth };
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+        let (Some((of, image, _)), Some((seen, depth, depth_title))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
@@ -4218,9 +4276,9 @@ impl State {
                         program = %p.name,
                         nth,
                         layer,
-                        image = ?image.as_ref().map(|(d, _)| (d.Width, d.Height, d.Format.0)),
-                        depth = ?depth.as_ref().map(|(d, _)| (d.Width, d.Height, d.Format.0)),
-                        usual_depth = ?entry(ResourceType::Srv, MISS_DEPTH).map(|(d, _)| (d.Width, d.Height, d.Format.0)),
+                        image = ?image.as_ref().map(|(d, _, _)| (d.Width, d.Height, d.Format.0)),
+                        depth = ?depth.as_ref().map(|(d, _, _)| (d.Width, d.Height, d.Format.0)),
+                        usual_depth = ?entry(ResourceType::Srv, MISS_DEPTH).map(|(d, _, _)| (d.Width, d.Height, d.Format.0)),
                         usual_depth_stencil = stencil_at(MISS_DEPTH),
                         "reflections stand-in: what was found of the miss program's rays' image and depth"
                     );
@@ -4231,7 +4289,7 @@ impl State {
                         .map(|u| {
                             let at = (u.slot, u.table_offset_dwords);
                             match entry(u.kind, at) {
-                                Some((d, _)) => format!(
+                                Some((d, _, _)) => format!(
                                     "{:?}{:?} {}x{} f{} dim{}{}",
                                     u.kind,
                                     at,
@@ -4283,6 +4341,18 @@ impl State {
             }
             return false;
         }
+        // The depth the pass reads (Resolve and Miss; Radiance and Air read
+        // none): a shader resource, and still depth-read for the title's
+        // draws that test it (D3D12 debug layer message 538 otherwise). A
+        // texture that is no depth target takes the shader states only.
+        if matches!(role, Role::Resolve | Role::Miss) && bound.is_none() {
+            let state = if seen.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+                DEPTH_READ | SHADER_RESOURCE
+            } else {
+                SHADER_RESOURCE
+            };
+            crate::list::ensure_state(list, depth_title as This, state);
+        }
         let ran = crate::ambient::after(list, role, &Views {
             image,
             depth,
@@ -4307,7 +4377,7 @@ impl State {
                 }
             };
             let (first, other) = (host_at(LIGHT), host_at(crate::ambient::SECOND_LIGHT));
-            if let (Some(first), Some(other), Some((d, second))) =
+            if let (Some(first), Some(other), Some((d, second, _))) =
                 (first, other, entry(ResourceType::Uav, crate::ambient::SECOND_LIGHT))
                 && first != other
                 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -4568,15 +4638,16 @@ impl State {
 
     /// A mesh draw under `VICTORY_MESH_TEST=scissor` rasterises one pixel:
     /// the scissors before it (`on`), the title's after it.
-    fn mesh_scissor(&self, list: &HostList, on: bool) {
+    fn mesh_scissor(&mut self, list: &HostList, on: bool) {
         if mesh_test() != 2 {
             return;
         }
         if on {
-            let one = RECT { left: 0, top: 0, right: 1, bottom: 1 };
+            let one = clamp_scissor(RECT { left: 0, top: 0, right: 1, bottom: 1 }, self.target_bounds);
+            self.host_scissors.clear();
             crate::draw::scissors(list, &vec![one; self.scissors.len().max(1)]);
-        } else if !self.scissors.is_empty() {
-            crate::draw::scissors(list, &self.scissors);
+        } else {
+            self.sync_scissors(list, true);
         }
     }
 
@@ -4607,6 +4678,7 @@ impl State {
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
+                    self.finish_depth_writes(list);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
@@ -4968,6 +5040,7 @@ impl State {
                                         let to = (address + u64::from(size)).next_multiple_of(0x1_0000);
                                         shadow.refresh(list, from, to - from);
                                     }
+                                    list.buffer_read(&shadow.buffer);
                                     if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
                                         crate::port_cbv::in_place(size);
                                         continue;
@@ -5134,6 +5207,7 @@ impl State {
                 }
             }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5571,6 +5645,7 @@ impl State {
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5583,6 +5658,12 @@ impl State {
 }
 
 impl State {
+    fn finish_depth_writes(&mut self, list: &HostList) {
+        if list.twins_written() {
+            self.replay(list);
+        }
+    }
+
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
@@ -5683,9 +5764,15 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let pipeline = self.pipeline as This;
+        let host = if kind == DISPATCH {
+            crate::pipeline::host_dispatch_pipeline(pipeline)
+        } else {
+            crate::pipeline::host_pipeline(pipeline)
+        };
+        let Some(p) = host else {
             #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
+            crate::pipeline::note_drop(pipeline);
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256
@@ -5747,6 +5834,7 @@ impl State {
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
+            list.buffer_read(&args.buffer);
             self.batched(list, &args, arguments, kind)
         } else {
             None
@@ -5804,8 +5892,10 @@ impl State {
                     _ => (stride, max),
                 };
                 args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
+                list.buffer_read(&args.buffer);
                 if let Some((s, at)) = &counter {
                     s.refresh(list, *at, 4);
+                    list.buffer_read(&s.buffer);
                 }
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
@@ -5913,6 +6003,9 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
+                if let Some((s, _)) = &counter {
+                    list.buffer_read(&s.buffer);
+                }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -5957,6 +6050,7 @@ impl State {
                 self.host_roots[1] = 0;
             }
         }
+        self.finish_depth_writes(list);
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it
         // back (`crate::indirect`).
@@ -6201,12 +6295,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
+            list.buffer_uav(&shadow.buffer);
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
             if STORES.get() || !write_skip() {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(address, len, 0);
-                shadow.gpu_writes(list, address, len);
+                shadow.shader_writes(list, address, len, 0);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -6214,6 +6307,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
                 }
             }
+        } else {
+            list.buffer_read(&shadow.buffer);
         }
     }
     match (view, kind) {
@@ -6434,6 +6529,80 @@ const LINE_LOOP: u32 = 18;
 const QUADS: u32 = 19;
 const QUAD_STRIP: u32 = 20;
 
+/// Effective `(width, height)` of a bound render target view at its mip slice.
+fn rtv_bounds(texture: &ID3D12Resource, desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>) -> Option<(i32, i32)> {
+    // SAFETY: a live resource.
+    let r = unsafe { texture.GetDesc() };
+    if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return None;
+    }
+    let mip = match desc {
+        // SAFETY: each arm reads the union variant matching `d.ViewDimension`.
+        Some(d) => unsafe {
+            match d.ViewDimension {
+                D3D12_RTV_DIMENSION_TEXTURE1D => d.Anonymous.Texture1D.MipSlice,
+                D3D12_RTV_DIMENSION_TEXTURE1DARRAY => d.Anonymous.Texture1DArray.MipSlice,
+                D3D12_RTV_DIMENSION_TEXTURE2D => d.Anonymous.Texture2D.MipSlice,
+                D3D12_RTV_DIMENSION_TEXTURE2DARRAY => d.Anonymous.Texture2DArray.MipSlice,
+                D3D12_RTV_DIMENSION_TEXTURE3D => d.Anonymous.Texture3D.MipSlice,
+                _ => 0,
+            }
+        },
+        None => 0,
+    };
+    let w = (r.Width >> mip).max(1).min(i32::MAX as u64) as i32;
+    let h = if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+        1
+    } else {
+        (r.Height >> mip).max(1).min(i32::MAX as u32) as i32
+    };
+    Some((w, h))
+}
+
+/// Effective `(width, height)` of a bound depth-stencil view at its mip slice.
+fn dsv_bounds(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> (i32, i32) {
+    // SAFETY: a live resource.
+    let r = unsafe { texture.GetDesc() };
+    let mip = match desc {
+        // SAFETY: each arm reads the union variant matching `d.ViewDimension`.
+        Some(d) => unsafe {
+            match d.ViewDimension {
+                D3D12_DSV_DIMENSION_TEXTURE1D => d.Anonymous.Texture1D.MipSlice,
+                D3D12_DSV_DIMENSION_TEXTURE1DARRAY => d.Anonymous.Texture1DArray.MipSlice,
+                D3D12_DSV_DIMENSION_TEXTURE2D => d.Anonymous.Texture2D.MipSlice,
+                D3D12_DSV_DIMENSION_TEXTURE2DARRAY => d.Anonymous.Texture2DArray.MipSlice,
+                _ => 0,
+            }
+        },
+        None => 0,
+    };
+    let w = (r.Width >> mip).max(1).min(i32::MAX as u64) as i32;
+    let h = if r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+        1
+    } else {
+        (r.Height >> mip).max(1).min(i32::MAX as u32) as i32
+    };
+    (w, h)
+}
+
+/// Clamps `rect` to `[0..width, 0..height]` when target bounds are present so
+/// the viewport/scissor render area never exceeds the smallest bound target.
+fn clamp_scissor(rect: RECT, bounds: Option<(i32, i32)>) -> RECT {
+    match bounds {
+        Some((w, h)) => {
+            let left = rect.left.clamp(0, w);
+            let top = rect.top.clamp(0, h);
+            RECT {
+                left,
+                top,
+                right: rect.right.clamp(left, w),
+                bottom: rect.bottom.clamp(top, h),
+            }
+        }
+        None => rect,
+    }
+}
+
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
@@ -6538,6 +6707,364 @@ mod tests {
         assert_eq!(got.len(), 1024);
         assert_eq!(got.first(), Some(&2999));
         assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod scissor_clamp_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows::core::s;
+
+    #[test]
+    fn scissors_clamp_to_smallest_target_and_preserve_unbounded_draws() {
+        let full_1440p = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        assert_eq!(clamp_scissor(full_1440p, None), full_1440p);
+        assert_eq!(
+            clamp_scissor(full_1440p, Some((1706, 960))),
+            RECT { left: 0, top: 0, right: 1706, bottom: 960 }
+        );
+        let inside = RECT { left: 531, top: 0, right: 1200, bottom: 800 };
+        assert_eq!(clamp_scissor(inside, Some((1706, 960))), inside);
+        let straddling = RECT { left: 531, top: 0, right: 1789, bottom: 1337 };
+        assert_eq!(
+            clamp_scissor(straddling, Some((1706, 960))),
+            RECT { left: 531, top: 0, right: 1706, bottom: 960 }
+        );
+        let negative = RECT { left: -16, top: -8, right: 2560, bottom: 1440 };
+        assert_eq!(
+            clamp_scissor(negative, Some((1706, 960))),
+            RECT { left: 0, top: 0, right: 1706, bottom: 960 }
+        );
+        let outside = RECT { left: 1800, top: 1000, right: 2560, bottom: 1440 };
+        assert_eq!(
+            clamp_scissor(outside, Some((1706, 960))),
+            RECT { left: 1706, top: 960, right: 1706, bottom: 960 }
+        );
+    }
+
+    /// Reproduces the `#726` DLSS Quality scenario (`2560x1440` viewport and
+    /// scissor over a `1706x960` render target, switching targets in both
+    /// orders, mip-sliced RTVs, and `State::replay`) on the hardware GPU with
+    /// the D3D12 debug layer enabled when installed, asserting zero `id=1378`
+    /// (`DRAW_POTENTIALLY_OUTSIDE_OF_VALID_RENDER_AREA`) warnings or errors.
+    #[test]
+    fn oversized_2560x1440_viewport_and_scissor_on_1706x960_target_runs_cleanly() {
+        // SAFETY: optional debug-layer enablement before creating devices.
+        unsafe {
+            let mut dbg: Option<ID3D12Debug> = None;
+            if D3D12GetDebugInterface(&mut dbg).is_ok()
+                && let Some(d) = &dbg
+            {
+                d.EnableDebugLayer();
+            }
+        }
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+
+        // 1. Verify `State` target/scissor tracking across all bind orders, mip slices, and `replay`.
+        let make_title_rt = |width: u64, height: u32, mips: u16| -> This {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                CreationNodeMask: 1,
+                VisibleNodeMask: 1,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Alignment: 0,
+                Width: width,
+                Height: height,
+                DepthOrArraySize: 1,
+                MipLevels: mips,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            };
+            let mut out: This = std::ptr::null();
+            let hr = crate::resource::create_committed(
+                std::ptr::null(),
+                (&raw const heap).cast(),
+                0,
+                (&raw const desc).cast(),
+                0x4,
+                std::ptr::null(),
+                &crate::resource::PAGEABLE_IIDS[0],
+                &mut out,
+            );
+            assert_eq!(hr, crate::object::S_OK);
+            out
+        };
+        let rt_960 = make_title_rt(1706, 960, 1);
+        let rt_1440 = make_title_rt(2560, 1440, 1);
+        let rt_mipped = make_title_rt(2048, 2048, 4);
+        let mut rtv_slots = vec![[0u64; 16]; 3];
+        let h_960 = rtv_slots[0].as_mut_ptr() as u64;
+        let h_1440 = rtv_slots[1].as_mut_ptr() as u64;
+        let h_mip2 = rtv_slots[2].as_mut_ptr() as u64;
+        crate::descriptor::create_rtv(std::ptr::null(), rt_960, std::ptr::null(), h_960);
+        crate::descriptor::create_rtv(std::ptr::null(), rt_1440, std::ptr::null(), h_1440);
+        // R8G8B8A8_UNORM (28), TEXTURE2D (4), MipSlice = 2 (512x512), PlaneSlice = 0
+        let mip2_desc = [28u32, 4, 2, 0, 0, 0];
+        crate::descriptor::create_rtv(std::ptr::null(), rt_mipped, &mip2_desc, h_mip2);
+
+        let vp_1440 = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 2560.0,
+            Height: 1440.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let sc_1440 = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let sc_960 = RECT { left: 0, top: 0, right: 1706, bottom: 960 };
+
+        let list1 = host.new_list().expect("host list");
+        let mut state = State::default();
+        // Order A: viewport & scissor set BEFORE binding the 1706x960 target.
+        state.set_viewports(&list1, &[vp_1440]);
+        state.set_scissors(&list1, &[sc_1440]);
+        assert_eq!(state.host_scissors, vec![sc_1440]);
+        state.set_targets(&list1, &[h_960], 0);
+        assert_eq!(state.scissors, vec![sc_1440], "title scissor must remain untouched");
+        assert_eq!(state.target_bounds, Some((1706, 960)));
+        assert_eq!(state.host_scissors, vec![sc_960], "host scissor must clamp to 1706x960 target");
+
+        // Switching to a 2560x1440 target without re-setting scissors widens back to 2560x1440.
+        state.set_targets(&list1, &[h_1440], 0);
+        assert_eq!(state.target_bounds, Some((2560, 1440)));
+        assert_eq!(state.host_scissors, vec![sc_1440]);
+
+        // Multiple targets (2560x1440 + 1706x960): clamps to the smallest (1706x960).
+        state.set_targets(&list1, &[h_1440, h_960], 0);
+        assert_eq!(state.target_bounds, Some((1706, 960)));
+        assert_eq!(state.host_scissors, vec![sc_960]);
+
+        // Mip-sliced RTV (MipSlice = 2 of 2048x2048 => 512x512).
+        state.set_targets(&list1, &[h_mip2], 0);
+        assert_eq!(state.target_bounds, Some((512, 512)));
+        assert_eq!(state.host_scissors, vec![RECT { left: 0, top: 0, right: 512, bottom: 512 }]);
+
+        // Order B + replay onto a second host list: 1706x960 target bound first, then 2560x1440 scissor.
+        state.set_targets(&list1, &[h_960], 0);
+        state.set_scissors(&list1, &[sc_1440]);
+        assert_eq!(state.host_scissors, vec![sc_960]);
+        list1.close();
+
+        let list2 = host.new_list().expect("second host list");
+        state.replay(&list2);
+        assert_eq!(state.target_bounds, Some((1706, 960)));
+        assert_eq!(state.host_scissors, vec![sc_960]);
+        list2.close();
+
+        // 2. Execute the actual draw on a standalone hardware device + InfoQueue and read back corner texels.
+        let Some((adapter, _, _)) = victory_shader::emit::host::hardware_adapter() else {
+            return;
+        };
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain hardware device creation.
+        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return;
+        }
+        let Some(device) = device else { return };
+        let info = device.cast::<ID3D12InfoQueue>().ok();
+        if let Some(q) = &info {
+            // SAFETY: clears startup messages before recording.
+            unsafe { q.ClearStoredMessages() };
+        }
+
+        const SHADER: &[u8] = br#"
+#define RS "RootFlags(0)"
+[RootSignature(RS)]
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+[RootSignature(RS)]
+float4 ps() : SV_Target { return float4(0, 1, 0, 1); }
+"#;
+        // SAFETY: compiles a minimal fullscreen triangle PSO, draws with a 2560x1440 viewport
+        // and clamped scissor onto 1706x960, and verifies InfoQueue + pixel readback.
+        unsafe {
+            let compile = |entry, target| -> ID3DBlob {
+                let mut blob = None;
+                D3DCompile(SHADER.as_ptr().cast(), SHADER.len(), s!("sc"), None, None, entry, target, 0, 0, &mut blob, None).unwrap();
+                blob.unwrap()
+            };
+            let (vs, ps) = (compile(s!("vs"), s!("vs_5_1")), compile(s!("ps"), s!("ps_5_1")));
+            let vs_bytes = std::slice::from_raw_parts(vs.GetBufferPointer().cast::<u8>(), vs.GetBufferSize());
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, vs_bytes).unwrap();
+            let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.GetBufferPointer(), BytecodeLength: vs.GetBufferSize() },
+                PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.GetBufferPointer(), BytecodeLength: ps.GetBufferSize() },
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xf;
+            let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&pso_desc).unwrap();
+
+            let mut target: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 1706,
+                        Height: 960,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut target,
+                )
+                .unwrap();
+            let target = target.unwrap();
+            let rtv_heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(&target, None, rtv);
+
+            let mut readback: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 256,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
+                .unwrap();
+            let readback = readback.unwrap();
+
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pso).unwrap();
+
+            let bounds = rtv_bounds(&target, None);
+            assert_eq!(bounds, Some((1706, 960)));
+            let clamped = clamp_scissor(sc_1440, bounds);
+            assert_eq!(clamped, sc_960);
+
+            list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.SetGraphicsRootSignature(&root);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.RSSetViewports(&[vp_1440]);
+            list.RSSetScissorRects(&[clamped]);
+            list.DrawInstanced(3, 1, 0, 0);
+
+            if let Some(q) = &info {
+                let mut bad = Vec::new();
+                for i in 0..q.GetNumStoredMessages() {
+                    let mut size = 0;
+                    if q.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u64; size.div_ceil(8)];
+                    let m = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if q.GetMessage(i, Some(m), &mut size).is_ok()
+                        && ((*m).Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0
+                            || (*m).ID == D3D12_MESSAGE_ID_DRAW_POTENTIALLY_OUTSIDE_OF_VALID_RENDER_AREA)
+                    {
+                        let text = std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength);
+                        bad.push(format!("id={} sev={}: {}", (*m).ID.0, (*m).Severity.0, String::from_utf8_lossy(text).trim_end_matches('\0')));
+                    }
+                }
+                q.ClearStoredMessages();
+                assert!(bad.is_empty(), "unexpected D3D12 draw validation messages: {bad:?}");
+            }
+
+            // Copy bottom-right pixel (1705, 959) to verify rasterization reached the target edge.
+            list.ResourceBarrier(&[crate::host::transition(
+                &target,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&target),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&readback),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: 1,
+                            Height: 1,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let box_ = D3D12_BOX { left: 1705, top: 959, front: 0, right: 1706, bottom: 960, back: 1 };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&box_));
+            list.Close().unwrap();
+
+            let cmd: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cmd)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            WaitForSingleObject(event, INFINITE);
+
+            assert!(device.GetDeviceRemovedReason().is_ok());
+            let mut ptr = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut ptr)).unwrap();
+            let pixel = ptr.cast::<[u8; 4]>().read();
+            readback.Unmap(0, None);
+            assert_eq!(pixel, [0, 255, 0, 255]);
+
+            for r in [rt_960, rt_1440, rt_mipped] {
+                crate::object::slot::<extern "system" fn(This) -> u32>(r, 0x10)(r);
+            }
+        }
     }
 }
 

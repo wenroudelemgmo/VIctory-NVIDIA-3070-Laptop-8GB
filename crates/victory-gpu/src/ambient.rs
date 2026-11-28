@@ -53,6 +53,8 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
+mod lean;
+
 use crate::host::{HostList, host};
 
 /// Programs of the title the stand-in follows.
@@ -271,7 +273,7 @@ fn air() -> f32 {
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Settle {
     ms: f32,
     jump: f32,
@@ -281,20 +283,21 @@ struct Settle {
 /// Time constant in milliseconds, jump ratio (0 disables), fresh seconds (`VICTORY_AMBIENT_SETTLE`).
 fn settle() -> Option<Settle> {
     static SET: OnceLock<Option<Settle>> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let set = std::env::var("VICTORY_AMBIENT_SETTLE").ok()?;
-        let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
-        let ms = parts.next().flatten().filter(|v| *v > 0.0)?;
-        let jump = parts.next().flatten()?;
-        let fresh = match parts.next() {
-            Some(value) => value?,
-            None => 0.0,
-        };
-        if parts.next().is_some() {
-            return None;
-        }
-        Some(Settle { ms, jump, fresh })
-    })
+    *SET.get_or_init(|| parse_settle(&std::env::var("VICTORY_AMBIENT_SETTLE").ok()?))
+}
+
+fn parse_settle(set: &str) -> Option<Settle> {
+    let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
+    let ms = parts.next().flatten().filter(|v| *v > 0.0)?;
+    let jump = parts.next().flatten()?;
+    let fresh = match parts.next() {
+        Some(value) => value?,
+        None => 0.0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Settle { ms, jump, fresh })
 }
 
 /// Sample once per Radiance dispatch. Treat startup and long pauses as a 33 ms frame.
@@ -350,7 +353,10 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+// The depth range is volatile: the keep and mean programs (Radiance, Air)
+// read no depth, and the table they are given there is the image's, a UAV
+// (D3D12 debug layer message 646 with a static range).
+#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -395,12 +401,18 @@ void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
     float3 sum = 0;
+    // The preceding frame's GPU cells set the exposure scale, without a
+    // transfer or readback. Dim scenes keep the old floor; cap at 384 so
+    // direct sun/haze cannot feed back into fp16 overflow/NaN in clear_air.
+    float prev_geo = cells[GEO].a > 0.0 && !isnan(cells[GEO].r) && !isinf(cells[GEO].r) ? max(cells[GEO].r, 0.0) : 0.0;
+    float3 prev_mean = any(isnan(cells[CELLS].rgb)) || any(isinf(cells[CELLS].rgb)) ? 0.0 : max(cells[CELLS].rgb, 0.0);
+    float glint_cap = clamp(max(prev_geo, dot(prev_mean, LUMA)) * 8.0, 20.0, 384.0);
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
-        c /= max(1.0, dot(c, LUMA) / 20.0);
+        c /= max(1.0, dot(c, LUMA) / glint_cap);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
@@ -417,8 +429,10 @@ void mean() {
     // is the window's; this one is the room's.
     float logs = 0, lit = 0;
     for (uint i = 0; i < CELLS; i++) {
-        sum += cells[i].rgb;
-        float l = dot(cells[i].rgb, LUMA);
+        float3 cell = cells[i].rgb;
+        cell = any(isnan(cell)) || any(isinf(cell)) ? 0.0 : max(cell, 0.0);
+        sum += cell;
+        float l = dot(cell, LUMA);
         if (l > 1e-5) { logs += log(l); lit += 1.0; }
     }
     float4 was = cells[CELLS];
@@ -449,35 +463,54 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+groupshared float4 gs_pos[64];
+groupshared float3 gs_lum[64];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
+[numthreads(8, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+    bool active = at.x < PX && at.y < PY;
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    float3 p = active ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0.0, 0.0, 1.0);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float r2_quarter = 0.25 * r2;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint base = 0; base < CELLS; base += 64) {
+        gs_pos[tid] = cells[CELLS + 1 + base + tid];
+        gs_lum[tid] = cells[base + tid].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        if (active) {
+            for (uint j = 0; j < 64; j++) {
+                float4 c = gs_pos[j];
+                float3 L = gs_lum[j];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w * rcp(dd + r2);
+                float3 wdir = d * (w * rsqrt(dd + r2_quarter));
+                whole += w;
+                toward += wdir;
+                light += w * L;
+                red += L.r * wdir;
+                green += L.g * wdir;
+                blue += L.b * wdir;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
-    whole = max(whole, 1e-6);
-    light /= whole;
-    toward /= whole;
+    if (!active) return;
+    float inv_whole = rcp(max(whole, 1e-6));
+    light = any(isnan(light)) || any(isinf(light)) ? 0.0 : max(light * inv_whole, 0.0);
+    toward = any(isnan(toward)) || any(isinf(toward)) ? 0.0 : toward * inv_whole;
+    float3 r_dir = red * inv_whole - light.r * toward;
+    float3 g_dir = green * inv_whole - light.g * toward;
+    float3 b_dir = blue * inv_whole - light.b * toward;
+    r_dir = any(isnan(r_dir)) || any(isinf(r_dir)) ? 0.0 : r_dir;
+    g_dir = any(isnan(g_dir)) || any(isinf(g_dir)) ? 0.0 : g_dir;
+    b_dir = any(isnan(b_dir)) || any(isinf(b_dir)) ? 0.0 : b_dir;
     uint at0 = (at.y * PX + at.x) * 3;
-    points[at0] = float4(red / whole - light.r * toward, light.r);
-    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
-    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    points[at0] = float4(r_dir, light.r);
+    points[at0 + 1] = float4(g_dir, light.g);
+    points[at0 + 2] = float4(b_dir, light.b);
 }
 #endif
 
@@ -495,11 +528,17 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    seen_there = any(isnan(seen_there)) || any(isinf(seen_there)) ? 0.0 : max(seen_there, 0.0);
+    float3 avg_cell = cells[CELLS].rgb;
+    avg_cell = any(isnan(avg_cell)) || any(isinf(avg_cell)) ? 0.0 : max(avg_cell, 0.0);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = min(air * lerp(dot(avg_cell, LUMA), dot(seen_there, LUMA), far), 48.0);
     float3 c = scattered[at];
+    if (any(isnan(c)) || any(isinf(c))) { scattered[at] = 0.0; return; }
+    c = max(c, 0.0);
     float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    if (has > cap && has > 1e-6) scattered[at] = c * (cap / has);
+    else scattered[at] = c;
 }
 #endif
 
@@ -668,13 +707,16 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
         const int N = 12;
+        float inv_r2 = rcp(radius * radius);
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
-            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
+            float sa, ca;
+            sincos(a, sa, ca);
+            float2 o = float2(ca, sa) * (sqrt((i + 0.5) / N) * px);
             float3 v = seen(p + int2(round(o)), size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
@@ -705,8 +747,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    float history = 0.2;
+#ifdef SETTLE
+    // The local gather is current even while the global exposure settles.
+    if (fresh > 0.0) history *= saturate((cells[CELLS].a - 0.001) / fresh);
+#endif
+    found = lerp(found, cells[CELLS].rgb, history) * level * open;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float3 now;
     if (c.z >= 400.0) {
         // Infinitely far sky has no diffuse geometry; preserve title's native sky.
@@ -717,16 +766,16 @@ void raise(uint3 at : SV_DispatchThreadID) {
         // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
         // sheet of paper in the prison cell; not an AMD-only fault.
         if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
-        // And the bluer kind of it (blue over 2.5x green and over red): left as
-        // a faint violet by the line above. The sky's light keeps green above
-        // 0.4x blue, sunsets keep blue low, so neither is touched.
+        // A dip in green or an extreme blue ratio distinguishes the bluer
+        // probe garbage from real linear HDR sky.
 #ifndef MAGENTA_ONLY
-        if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+        if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02
+            && (was.r > 0.75 * was.g || was.b > 8.0 * was.g)) was = 0.0;
 #endif
         // What the program left counts as far as it can be true: the sky's light
         // outdoors, not the blocks of other memory.
 #ifdef SETTLE
-        float bound = fresh > 0.0 ? lerp(min(1.0, most), most, saturate((cells[CELLS].a - 0.001) / fresh)) : most;
+        float bound = fresh > 0.0 ? lerp(min(2.5, most), most, saturate((cells[CELLS].a - 0.001) / fresh)) : most;
         float top = max(dot(found, LUMA) * bound, 1e-6);
 #else
         float top = max(dot(found, LUMA) * most, 1e-6);
@@ -1047,17 +1096,24 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f3
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
+        let points = || {
+            if !lean::gather_needed(list, views.depth.ptr, views.depth_size) {
+                return;
+            }
+            run(&pass.place, 8, 9, 1);
+            run(&pass.gather, 20, 12, 1);
+        };
         match role {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
+                lean::kept();
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    points();
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -1069,8 +1125,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f3
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                points();
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
@@ -1160,6 +1215,15 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+    }
+
+    #[test]
+    fn settle_settings() {
+        assert_eq!(parse_settle(" 100, 4, 0.5 "), Some(Settle { ms: 100.0, jump: 4.0, fresh: 0.5 }));
+        assert_eq!(parse_settle("100,0"), Some(Settle { ms: 100.0, jump: 0.0, fresh: 0.0 }));
+        for invalid in ["", "100", "0,4", "100,inf", "100,4,-1", "100,4,0.5,1"] {
+            assert_eq!(parse_settle(invalid), None);
+        }
     }
 
     #[test]
@@ -1258,5 +1322,15 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    #[test]
+    fn exposure_and_settle_shader_variants_compile() {
+        for (part, entry) in [("KEEP", s!("keep")), ("KEEP", s!("mean")), ("GATHER", s!("gather")), ("RAISE", s!("raise"))] {
+            for defines in ["", "#define SETTLE\n", "#define SETTLE\n#define MAGENTA_ONLY\n"] {
+                let source = format!("#define {part}\n{defines}{SOURCE}");
+                crate::host::compile(&source, entry, s!("cs_5_1")).expect("ambient shader variant");
+            }
+        }
     }
 }

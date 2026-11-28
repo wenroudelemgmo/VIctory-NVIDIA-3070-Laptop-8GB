@@ -47,6 +47,10 @@ pub(crate) struct Pending {
     screen: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
+    /// One-shot head blend-shape map (`61e54e90adccaf6a`): prequeued and waited
+    /// for up to 2 s on first dispatch (`VICTORY_HEAD_MAP_WAIT=0`: off).
+    head_map: bool,
+    wait_for_head_map: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
     /// When a draw or dispatch first asked for it ([`stamp`]; 0: none has),
@@ -200,6 +204,11 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     })
 }
 
+fn head_map_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAD_MAP_WAIT").is_none_or(|v| v != "0"))
+}
+
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
 unsafe impl Send for Pending {}
@@ -214,7 +223,11 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
-        let scene_input = scene_input(&shaders);
+        // Losing this one-shot producer leaves eyes and teeth without surrounding skin.
+        let head_map = graphics.is_none()
+            && matches!(&shaders[..], [shader] if shader.stage == "compute" && shader.is("61e54e90adccaf6a"));
+        let wait_for_head_map = head_map && head_map_wait();
+        let scene_input = wait_for_head_map || scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
@@ -222,6 +235,8 @@ impl Pending {
         Pending {
             screen,
             scene_input,
+            head_map,
+            wait_for_head_map,
             left_out,
             shaders,
             graphics,
@@ -349,9 +364,66 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+fn wait_for_made<T>(made: &OnceLock<T>, started: Instant, allowance: Duration) -> Option<&T> {
+    if let Some(result) = made.get() {
+        return Some(result);
+    }
+    if started.elapsed() >= allowance {
+        return made.get();
+    }
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while made.get().is_none() {
+        let left = allowance.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        held = done.wait_timeout(held, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    made.get()
+}
+
+struct HeadMapWait {
+    allowance: Duration,
+    timed_out: AtomicBool,
+}
+
+impl HeadMapWait {
+    const fn new(allowance: Duration) -> Self {
+        Self { allowance, timed_out: AtomicBool::new(false) }
+    }
+
+    fn wait<'a>(&self, pipeline: &'a Pending) -> Option<&'a Option<HostPipeline>> {
+        if self.timed_out.load(Ordering::Acquire) {
+            return pipeline.made.get();
+        }
+        let made = wait_for_made(&pipeline.made, Instant::now(), self.allowance);
+        if made.is_none() && !self.timed_out.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                key = pipeline.key,
+                frame = crate::frame::current(),
+                budget_ms = self.allowance.as_millis() as u64,
+                "head blend-shape map pipeline still pending at its dispatch deadline"
+            );
+        }
+        made
+    }
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    ready_as(p, false)
+}
+
+/// Like [`ready`], granting the one-shot head blend-shape producer its bounded
+/// 2-second wait budget so it is never dropped on first dispatch.
+pub(crate) fn ready_dispatch(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    ready_as(p, true)
+}
+
+fn ready_as(p: &Arc<Pending>, dispatch: bool) -> Option<&HostPipeline> {
+    static HEAD_MAP_WAIT: HeadMapWait = HeadMapWait::new(Duration::from_secs(2));
     if p.left_out.is_some() {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -361,15 +433,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
     }
-    if p.made.get().is_none() {
-        // (Noted on every call until it is: beside `used` above, a second
-        // thread could find `used` set and the time not yet.)
+    let mut made = p.made.get();
+    if made.is_none() {
         let first = p.asked_ms.load(Ordering::Relaxed) == 0
             && p.asked_ms.compare_exchange(0, stamp(), Ordering::Relaxed, Ordering::Relaxed).is_ok();
         start(p, REQUESTED);
-        wait(p, crate::frame::current(), first);
+        made = if dispatch && p.wait_for_head_map {
+            HEAD_MAP_WAIT.wait(p)
+        } else {
+            wait(p, crate::frame::current(), first);
+            p.made.get()
+        };
     }
-    p.made.get()?.as_ref()
+    made?.as_ref()
 }
 
 /// [`crate::host::now_ms`], never 0 (its first call returns 0): 0 stands for
@@ -707,7 +783,9 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.screen && screens_first() {
+        if priority == REQUESTED && p.wait_for_head_map {
+            self.screen.push_front(p.clone());
+        } else if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             p.queued_ms.store(stamp(), Ordering::Relaxed);

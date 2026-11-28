@@ -32,8 +32,10 @@
 //! ([`Placed::waits`]).
 //!
 //! Copies to memory that has no host copy yet are done as before: nothing on
-//! the card has read or written it. So are those of more than 8 MiB out of
-//! memory shaders do not write (streaming).
+//! the card has read or written it. Large copies out of memory shaders do not
+//! write also go at their place when scratch upload memory is available: a
+//! deferred CPU copy would otherwise let a later write to the same bytes reach
+//! an earlier GPU read in the same list or in a submission still in the air.
 
 use super::*;
 use crate::shadow::Shadow;
@@ -42,9 +44,6 @@ pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_COPIES_IN_PLACE").is_none_or(|v| v != "0"))
 }
-
-/// The most bytes copied out of memory shaders do not write.
-const MOST: usize = 8 << 20;
 
 /// Since the last frame-rate line: copies at their place, their bytes, those
 /// out of a host copy, and texture copies out of one.
@@ -58,7 +57,7 @@ pub(super) struct Placed {
     /// The destination's host copy.
     pub(super) shadow: std::sync::Arc<Shadow>,
     /// Upload memory the list copies from, to be given the source's bytes.
-    from: Option<usize>,
+    pub(super) from: Option<usize>,
 }
 
 impl Placed {
@@ -131,7 +130,7 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
 ///
 /// # Safety
 /// An open list.
-unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList, written: Option<&ID3D12Resource>) {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -183,6 +182,12 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
             },
         };
         list.ResourceBarrier(&[alias, uav]);
+        if let Some(written) = written {
+            // Legacy barriers do not retire the implicit COPY_DEST
+            // promotion. COMMON makes the buffer readable by implicit
+            // promotion as CBV/SRV, and also permits another placed copy.
+            list.ResourceBarrier(&[transition(written, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+        }
     }
 }
 
@@ -206,20 +211,23 @@ impl HostList {
             return false;
         };
         let own = shaders_own(src, len);
+        // Prefer a placed GPU copy whenever scratch (or a shader-owned source)
+        // is available: deferring a large CPU `Step::Copy` until submission
+        // collapses mid-list and cross-submission order (issue #844). The old
+        // `MOST` gate sent streaming copies above 8 MiB down that path.
         let scratch = match &own {
             Some(_) => None,
-            None if len <= MOST => match self.scratch_at(len as u64) {
+            None => match self.scratch_at(len as u64) {
                 Some(scratch) => Some(scratch),
                 None => return false,
             },
-            None => return false,
         };
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
-        unsafe { wait_for_all(host, self.recording()) };
+        unsafe { wait_for_all(host, self.recording(), None) };
         match (&own, &scratch) {
             (Some(from), _) => {
                 from.refresh(self, src as u64, len as u64);
@@ -231,7 +239,7 @@ impl HostList {
                     unsafe {
                         self.recording().CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.recording().ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                        wait_for_all(host, self.recording());
+                        wait_for_all(host, self.recording(), None);
                         self.recording().CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
@@ -244,11 +252,17 @@ impl HostList {
             },
             (None, None) => return false,
         }
-        unsafe { wait_for_all(host, self.recording()) };
+        // SAFETY: the copy just wrote this live buffer in COPY_DEST.
+        unsafe { wait_for_all(host, self.recording(), Some(&to.buffer)) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
         let mut deferred = self.deferred();
+        if card_steps::placed_fills() {
+            // The copy's own write precedes its live range. A later
+            // identical write needs its own marker for the planner.
+            deferred.gpu_written.clear();
+        }
         deferred.copies.push(Step::Placed(Placed {
             dst,
             src,
@@ -275,10 +289,10 @@ impl HostList {
         STATS[3].fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
-            wait_for_all(host, self.recording());
+            wait_for_all(host, self.recording(), None);
             self.recording().CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
             self.recording().ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            wait_for_all(host, self.recording());
+            wait_for_all(host, self.recording(), None);
         }
         Some(between)
     }

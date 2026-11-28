@@ -96,6 +96,9 @@ pub(crate) fn limited_host_ram() -> bool {
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    // Physical headroom and available commit are separate constraints.
+    // Low physical headroom throttles speculative work and releases idle
+    // storage; the upload and growth floors above decide allocation refusal.
     if was {
         physical < 5 * GIB || commit < 6 * GIB
     } else {
