@@ -568,9 +568,7 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, id, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        crate::descriptor::release_dynamic_many(&self.dynamic);
     }
 }
 
@@ -590,9 +588,8 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        crate::descriptor::release_dynamic_many(&self.dynamic);
+        self.dynamic.clear();
         self.dynamic_slab = (0, 0, 0, 0);
         self.fresh_tables.clear();
         self.recording = 0;
@@ -1079,7 +1076,7 @@ impl Tells<'_> {
     /// Few slots' work (some microseconds each), so that a pass that takes
     /// the slots due meanwhile on another thread finds few of these told
     /// late.
-    const BATCH: usize = 16;
+    const BATCH: usize = 64;
 
     fn tell(&mut self, index: u32, write: u64, what: crate::descriptor::host::Told) {
         use crate::descriptor::host::Told;
@@ -1238,6 +1235,9 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
         list.buffer_read(&shadow.buffer);
+        return Some(gpu);
+    }
+    if let Some((_, gpu)) = list.place_constant(address as usize, len as usize) {
         return Some(gpu);
     }
     list.fill_scratch(address as *const u8, len)
@@ -4359,7 +4359,7 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
-        }, bound);
+        }, bound, role == Role::Miss && layer == crate::ambient::MISS_OPAQUE);
         // The resolve's second image of light, where it is another texture
         // of the same kind and size as the first.
         if ran && role == Role::Resolve
@@ -5014,6 +5014,10 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
+                            host.constant_at(index, &buffer, gpu, size);
+                            continue;
+                        }
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {

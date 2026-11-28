@@ -416,10 +416,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     ready_as(p, false)
 }
 
-/// Like [`ready`], granting the one-shot head blend-shape producer its bounded
-/// 2-second wait budget so it is never dropped on first dispatch.
+/// A compute dispatch may run only once on a scene change. Wait for its
+/// worker to finish so that the next passes get the data it produces.
 pub(crate) fn ready_dispatch(p: &Arc<Pending>) -> Option<&HostPipeline> {
     ready_as(p, true)
+}
+
+/// `VICTORY_PIPELINE_COMPUTE_WAIT=0` restores the frame budget and the
+/// separate two-second allowance for the head blend-shape map.
+fn compute_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
 }
 
 fn ready_as(p: &Arc<Pending>, dispatch: bool) -> Option<&HostPipeline> {
@@ -438,7 +445,9 @@ fn ready_as(p: &Arc<Pending>, dispatch: bool) -> Option<&HostPipeline> {
         let first = p.asked_ms.load(Ordering::Relaxed) == 0
             && p.asked_ms.compare_exchange(0, stamp(), Ordering::Relaxed, Ordering::Relaxed).is_ok();
         start(p, REQUESTED);
-        made = if dispatch && p.wait_for_head_map {
+        made = if dispatch && p.graphics.is_none() && compute_waits() {
+            Some(p.made.wait())
+        } else if dispatch && p.wait_for_head_map {
             HEAD_MAP_WAIT.wait(p)
         } else {
             wait(p, crate::frame::current(), first);
@@ -995,14 +1004,14 @@ fn workers() -> bool {
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {
-                            super::library::save(false);
+                            super::library::save_while_busy();
                         }
                     }
                 });
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "no pipeline worker");
             } else {
-                running = true;
+                running |= !screens_only;
             }
         }
         // Read once, here ([`slow_extras`]); none with it unset. the screen
@@ -1058,6 +1067,7 @@ fn drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            slow_this_run = super::library::SLOW_NOW.load(Ordering::Relaxed),
             "host pipelines all made"
         );
     }

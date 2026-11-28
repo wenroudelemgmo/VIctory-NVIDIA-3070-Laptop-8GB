@@ -15,6 +15,7 @@
       .\scripts\play-rtx3070-laptop.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe' -Profile RTX3070_3X
       .\scripts\play-rtx3070-laptop.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe' -Profile NativeNoFG
       .\scripts\play-rtx3070-laptop.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe' -Profile Performance
+      .\scripts\play-rtx3070-laptop.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe' -More @{ VICTORY_NARROW_BARRIERS = '1' }
 
     The game directory is treated as strictly read-only. Caches, saves, temp files, and logs are placed under
     -HomeDir, $env:VICTORY_HOME, or %LOCALAPPDATA%\victory (outside both the repo and game directory).
@@ -27,7 +28,8 @@ param(
     [int]$FrameGenX = -1,
     [string]$VictoryExe = '',
     [string]$HomeDir = '',
-    [string]$StreamlineDir = ''
+    [string]$StreamlineDir = '',
+    [hashtable]$More = @{}
 )
 
 $ErrorActionPreference = 'Stop'
@@ -263,6 +265,13 @@ if ($resolvedSl) {
     }
 } else {
     Write-Warning "NVIDIA Streamline SDK not found (run Get-NVIDIA-DLSS.cmd first to enable DLSS/FrameGen). Running with native upscaling."
+}
+
+foreach ($entry in $More.GetEnumerator()) {
+    if ($entry.Key -notmatch '^VICTORY_[A-Z0-9_]+$') {
+        throw "Invalid VIctory switch in -More: $($entry.Key)"
+    }
+    $environment[$entry.Key] = [string]$entry.Value
 }
 
 foreach ($entry in $environment.GetEnumerator()) {

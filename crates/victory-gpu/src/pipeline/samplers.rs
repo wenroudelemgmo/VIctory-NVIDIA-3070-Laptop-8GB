@@ -45,12 +45,15 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The list's file, beside the library's.
 const LIST_FILE: &str = "static-samplers.txt";
+/// Sampler states added to the kept order in this run.
+pub(super) static NEW: AtomicU64 = AtomicU64::new(0);
 
 /// A static sampler's state, without where a shader finds it (its register,
 /// space and visibility): filter, three address modes, the bias's bits,
@@ -160,6 +163,7 @@ unsafe impl Send for Order {}
 impl Order {
     /// Makes the samplers the list in `dir` names, in its order.
     fn start(device: &ID3D12Device, dir: Option<&Path>) -> Order {
+        let began = std::time::Instant::now();
         let file = dir.map(|d| d.join(LIST_FILE));
         let keys = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| parse(&t)).unwrap_or_default();
         let mut order = Order { seen: HashSet::new(), kept: Vec::new(), file };
@@ -172,6 +176,8 @@ impl Order {
         order.save(&keys);
         tracing::info!(
             samplers = keys.len(),
+            refused = keys.len() - order.kept.len(),
+            ms = began.elapsed().as_secs_f64() * 1e3,
             "static samplers are made in the order of this cache's list before anything else (VICTORY_SAMPLER_ORDER=0: not)"
         );
         order
@@ -200,6 +206,7 @@ impl Order {
     /// One more sampler at the list's end.
     fn add(&mut self, device: &ID3D12Device, k: &Key) {
         self.make(device, k);
+        NEW.fetch_add(1, Ordering::Relaxed);
         let Some(file) = &self.file else { return };
         use std::io::Write;
         let written = std::fs::OpenOptions::new()
@@ -214,6 +221,12 @@ impl Order {
 }
 
 static ORDER: Mutex<Option<Order>> = Mutex::new(None);
+
+/// A layer pass and title pipelines must share the same driver order and
+/// the same ten-word file. Register the pass before creating its root.
+pub(crate) fn before_internal(device: &ID3D12Device, samplers: &[D3D12_STATIC_SAMPLER_DESC]) {
+    before(device, samplers, super::library::dir());
+}
 
 /// Called before a root signature with `samplers` is made on `device`
 /// (also with none: the first call of a launch makes the list's). `dir`:

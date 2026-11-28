@@ -689,15 +689,61 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// As [`save`], from a worker while more pipelines are still queued.
+///
+/// Every save serialises the whole library (over a gigabyte once it is warm)
+/// and, while it does, holds off every store; in the middle of a burst of new
+/// pipelines (a new area, a cutscene) that is exactly when the title is
+/// waiting on them, and the write competes with texture streaming for the
+/// disk. Saves in a burst are kept to one every `VICTORY_LIBRARY_SAVE_BUSY_S`
+/// seconds (unset: the existing save schedule); the save when the queue runs dry and
+/// the one at exit are as they were.
+pub(crate) fn save_while_busy() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static EVERY: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    let Some(every) = *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_LIBRARY_SAVE_BUSY_S").ok().and_then(|v| v.trim().parse().ok()).map(std::time::Duration::from_secs)
+    }) else {
+        save(false);
+        return;
+    };
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        match *last {
+            // The first busy save of the run waits a full interval too.
+            None => {
+                *last = Some(std::time::Instant::now());
+                return;
+            }
+            Some(t) if t.elapsed() < every => return,
+            _ => *last = Some(std::time::Instant::now()),
+        }
+    }
+    save(false);
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
+///
+/// Under host memory pressure ([`crate::residency::pressured`]) the interval
+/// is `SAVE_EVERY_PRESSURED` instead: the serialised library (over a gigabyte
+/// once warm) is written through the PC's memory, and on a 32 GB PC that ran
+/// pressured for a whole session (log of 2026-11-27, commit headroom 3.4 GB)
+/// those pages pushed the title's own out, and its threads stalled on page
+/// faults. The save at exit (`now`) is unchanged, so nothing made is lost
+/// unless the process ends without one.
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    // `VICTORY_LIBRARY_SAVE_PRESSURE_S`: use this interval under pressure.
+    static PRESSURE: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    let pressure = PRESSURE.get_or_init(|| std::env::var("VICTORY_LIBRARY_SAVE_PRESSURE_S").ok()
+        .and_then(|v| v.trim().parse().ok()).map(std::time::Duration::from_secs));
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        let every = pressure.filter(|_| crate::residency::pressured()).unwrap_or(SAVE_EVERY);
+        if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
         *last = Some(std::time::Instant::now());
@@ -764,6 +810,8 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            slow_this_run = SLOW_NOW.load(Ordering::Relaxed),
+            new_static_samplers = super::samplers::NEW.load(Ordering::Relaxed),
             // count/sum ms/longest ms of the calls that load from the
             // library, make after a miss, and make without the library
             // (static samplers); with `VICTORY_PIPELINE_SAMPLER_TABLE=1`
@@ -834,6 +882,9 @@ const SLOW_FILE: &str = "slow-pipelines.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
 static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+/// Title pipelines that took [`SLOW_MS`] or longer to make in this run (with
+/// the driver's cache answering, a handful: `samplers`).
+pub(crate) static SLOW_NOW: AtomicU64 = AtomicU64::new(0);
 
 fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
     let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
@@ -861,6 +912,7 @@ pub(crate) fn note_time(key: &str, ms: u64) {
     if ms < SLOW_MS {
         return;
     }
+    SLOW_NOW.fetch_add(1, Ordering::Relaxed);
     let mut slow = slow_ones();
     let known = slow.get_or_insert_default().entry(key.to_owned()).or_insert(0);
     if ms > *known {

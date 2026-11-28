@@ -1051,10 +1051,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                 return None;
             }
             #[cfg(feature = "diagnostics")]
-            let guarding = std::time::Instant::now();
+            let guarding = crate::copystat::on().then(std::time::Instant::now);
             let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
             #[cfg(feature = "diagnostics")]
-            {
+            if let Some(guarding) = guarding {
                 use crate::copystat::{C, add};
                 let us = guarding.elapsed().as_micros() as u64;
                 add(C::GuardUs, us);
@@ -1142,15 +1142,18 @@ impl Journal {
         let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
             return false;
         };
-        let all_nonzero = taken.iter().all(|at| at.load(Ordering::Acquire) != 0);
-        if all_nonzero && self.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].load(Ordering::Acquire)) {
-            return true;
+        // Only look up a partial copy's span if the per-page stamps cannot
+        // certify the range. Carry the missing stamp across the single scan.
+        let mut required = 0;
+        let mut written = self.written.range(first..last).peekable();
+        for (page, stamp) in (first..last).zip(taken) {
+            let stamp = stamp.load(Ordering::Acquire);
+            let changed = written.next_if(|&(&at, _)| at == page).map_or(0, |(_, &value)| value);
+            if stamp == 0 || changed > stamp {
+                required = required.max(changed.max(1));
+            }
         }
-        let ranged = ranged_fn();
-        (ranged != 0 || all_nonzero)
-            && self.written
-                .range(first..last)
-                .all(|(&page, &write)| write <= taken[page - first].load(Ordering::Acquire).max(ranged))
+        required == 0 || ranged_fn() >= required
     }
 }
 
@@ -1831,6 +1834,11 @@ fn known_holes() -> bool {
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
 fn placeholder(block: usize) -> bool {
+    placeholder_end(block).is_some()
+}
+
+/// End of the reservation reported by the kernel, for whole blocks only.
+fn placeholder_end(block: usize) -> Option<usize> {
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -1869,7 +1877,8 @@ fn placeholder(block: usize) -> bool {
             std::ptr::null_mut(),
         )
     };
-    status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
+    (status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0)
+        .then(|| (region.allocation_base.saturating_add(region.region_size) / BLOCK).max(block + 1))
 }
 
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
@@ -2012,6 +2021,25 @@ impl Blocks {
         let was = *word;
         *word &= !(1 << (block % 64));
         was != *word
+    }
+
+    fn insert_run(&mut self, first: usize, last: usize) {
+        let mut at = first;
+        while at < last {
+            let piece = self.0.entry(at / Self::IN_PIECE).or_insert_with(|| Box::new([0; Self::WORDS]));
+            let end = last.min((at / Self::IN_PIECE + 1) * Self::IN_PIECE);
+            for word in at / 64..end.div_ceil(64) {
+                piece[word % Self::WORDS] |= in_word(word * 64, at, end);
+            }
+            at = end;
+        }
+    }
+
+    fn covers(&self, first: usize, last: usize) -> bool {
+        (first / 64..last.div_ceil(64)).all(|word| {
+            let mask = in_word(word * 64, first, last);
+            self.word(word) & mask == mask
+        })
     }
 
     fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
@@ -2478,6 +2506,23 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
 
+/// `VICTORY_WATCH_COALESCE=1`: skip known hole runs and batch protection
+/// changes inside one mapped region. The fault and kernel-write handshakes
+/// still use the existing published bits.
+fn watch_coalesce() -> bool {
+    #[cfg(test)]
+    if COALESCE_IN_TEST.get() {
+        return true;
+    }
+    crate::toggled!("VICTORY_WATCH_COALESCE")
+}
+
+#[cfg(test)]
+thread_local! {
+    static COALESCE_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PROTECT_CALLS_IN_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -2495,8 +2540,9 @@ fn guard_with_unlock(start: usize, end: usize, mut unlocked: impl FnMut()) -> Op
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    let coalesce = watch_coalesce();
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
-        && (PROTECTED.any(first, first + 1) || {
+        && (PROTECTED.any(first, first + 1) || (coalesce && ABSENT.any(first, first + 1)) || {
             let g = guards_timed();
             g.protected.contains(first) || g.absent.contains(first)
         });
@@ -2510,13 +2556,24 @@ fn guard_with_unlock(start: usize, end: usize, mut unlocked: impl FnMut()) -> Op
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let g = guards_timed();
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
+        let clean = if coalesce { g.clean.covers(first, last) } else { g.clean.range(first..last).count() == last - first };
+        if clean && !BESIDE.any(first, last) && !unsettled(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
             return Some(Vec::new());
         }
-        g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
+        if coalesce {
+            // Enumerate only ordinary holes. Placeholder bits require no
+            // query until a mapping notification invalidates them.
+            (first / 64..last.div_ceil(64)).flat_map(|word| {
+                let base = word * 64;
+                BitsOf((g.absent.word(word) & !g.held.word(word)) & in_word(base, first, last))
+                    .map(move |bit| base + bit)
+            }).collect()
+        } else {
+            g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
+        }
     };
     let mut came: Vec<(usize, bool)> = Vec::new();
     let mut uncommitted_until = first;
@@ -2553,7 +2610,7 @@ fn guard_with_unlock(start: usize, end: usize, mut unlocked: impl FnMut()) -> Op
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
-            && to != block
+            && (to != block || (coalesce && to - from == 64))
         {
             protect(&mut g, from, to);
             run = None;
@@ -2660,7 +2717,7 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     // The lock may have been dropped after the previous run. A view made
     // real in that gap needs VirtualProtect before it can be marked clean.
     let soft = soft_runs(from * BLOCK, (to - from) * BLOCK);
-    protect_here(g, from, to, &soft);
+    protect_here(g, from, to, &soft, true);
     cover(g, from, to);
 }
 
@@ -2686,6 +2743,9 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// it), a write through it would not be seen: that block is not clean, and
 /// told as written at every asking, until it can. Whether all are covered.
 fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
+    if watch_coalesce() {
+        return cover_coalesced(g, from, to);
+    }
     let mut all = true;
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
         let block = page / BLOCK;
@@ -2702,6 +2762,53 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         if !covered {
             all = false;
             g.clean.remove(block);
+        }
+    }
+    all
+}
+
+/// Arms only missing peer blocks. Publish ALIASED first so a racing fault
+/// is either visible here through OPENING or sees the whole alias group.
+fn cover_coalesced(g: &mut Guards, from: usize, to: usize) -> bool {
+    let peers = elsewhere(from * BLOCK, (to - from) * BLOCK);
+    let mut arm = Vec::new();
+    let rest = rest();
+    for (page, others) in &peers {
+        let source = page / BLOCK;
+        if !g.protected.contains(source) {
+            continue;
+        }
+        #[cfg(feature = "diagnostics")]
+        ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        g.alias(source);
+        for other in others {
+            let block = other / BLOCK;
+            g.alias(block);
+            if !g.protected.contains(block) && !g.left_alone(block) && !unsettled(block, block + 1)
+                && (soft_block(block) || !g.rests(block, rest))
+            {
+                arm.push(block);
+            }
+        }
+    }
+    arm.sort_unstable();
+    arm.dedup();
+    for run in arm.chunk_by(|a, b| *a + 1 == *b) {
+        for blocks in run.chunks(64) {
+            let (first, last) = (blocks[0], blocks[blocks.len() - 1] + 1);
+            let soft = soft_runs(first * BLOCK, (last - first) * BLOCK);
+            protect_here(g, first, last, &soft, false);
+        }
+    }
+    let mut all = true;
+    for (page, others) in peers {
+        let block = page / BLOCK;
+        if g.protected.contains(block) && (unsettled(block, block + 1) || others.into_iter().any(|other| {
+            let peer = other / BLOCK;
+            !g.protected.contains(peer) || unsettled(peer, peer + 1)
+        })) {
+            g.clean.remove(block);
+            all = false;
         }
     }
     all
@@ -2789,12 +2896,12 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 /// [`protect`] for one range, without the other views of its pages. Of a
 /// kernel write that noted its range without the guards' lock after the
 /// caller looked ([`KERNEL`]), the blocks are left as they are.
-fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
+fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)], clean: bool) {
     // Ahead of the protection (`PROTECTED`), and of the look at the kernel's
     // writes.
     (from..to).for_each(|block| PROTECTED.set(block));
     if !KERNEL.writes(from, to) {
-        protect_run(g, from, to, soft);
+        protect_run(g, from, to, soft, clean);
         return;
     }
     let mut start = from;
@@ -2802,23 +2909,25 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
         if KERNEL.writes(block, block + 1) {
             PROTECTED.clear(block);
             if start < block {
-                protect_run(g, start, block, soft);
+                protect_run(g, start, block, soft, clean);
             }
             start = block + 1;
         }
     }
     if start < to {
-        protect_run(g, start, to, soft);
+        protect_run(g, start, to, soft, clean);
     }
 }
 
 /// [`protect_here`] for blocks whose [`PROTECTED`] bits are set.
-fn protect_run(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
+fn protect_run(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)], clean: bool) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(test)]
+        PROTECT_CALLS_IN_TEST.set(PROTECT_CALLS_IN_TEST.get() + 1);
         // SAFETY: title view memory; only its protection changes.
         let mut done = unsafe {
             VirtualProtect(
@@ -2843,8 +2952,13 @@ fn protect_run(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) 
         done
     };
     let note = |g: &mut Guards, from: usize, to: usize| {
-        g.protected.insert_all(from..to);
-        g.clean.insert_all(from..to);
+        if watch_coalesce() {
+            g.protected.insert_run(from, to);
+            if clean { g.clean.insert_run(from, to); }
+        } else {
+            g.protected.insert_all(from..to);
+            g.clean.insert_all(from..to);
+        }
     };
     // Views in the runtime's books alone ([`use_soft_views`]) are guarded
     // there: the host has a placeholder at their addresses, would refuse,
@@ -2853,6 +2967,41 @@ fn protect_run(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) 
     // ([`title_memory_made_real`]).
     let any_soft = soft.iter().any(|&(at, n)| at < to * BLOCK && at + n > from * BLOCK);
     let in_books = |block: usize| soft.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
+    if watch_coalesce() {
+        let mut at = from;
+        while at < to {
+            if in_books(at) {
+                note(g, at, at + 1);
+                SOFT_GUARDS[usize::from(!clean)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                at += 1;
+                continue;
+            }
+            if to - at == 1 && set(at, to) {
+                note(g, at, to);
+                break;
+            }
+            // A query bounds the protection to one uniform region so the
+            // previous protection returned by VirtualProtect is valid for it.
+            let limit = soft.iter().filter_map(|&(base, _)| (base / BLOCK > at).then_some(base / BLOCK)).min().unwrap_or(to).min(to);
+            let (end, mapped, absent) = protection_region(at, limit);
+            if mapped && to - at > 1 && set(at, end) {
+                note(g, at, end);
+            } else {
+                if absent && clean {
+                    // ABSENT must be visible before PROTECTED is cleared
+                    // for a concurrent kernel writer. Mark each bit first.
+                    for block in at..end { ABSENT.set(block); }
+                    g.absent.insert_run(at, end);
+                    if known_holes() && let Some(held_end) = placeholder_end(at) {
+                        g.held.insert_run(at, end.min(held_end));
+                    }
+                }
+                PROTECTED.clear_all(at, end);
+            }
+            at = end;
+        }
+        return;
+    }
     if !any_soft && set(from, to) {
         note(g, from, to);
         return;
@@ -2884,6 +3033,25 @@ fn protect_run(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) 
         // that one set.
         PROTECTED.clear(block);
     }
+}
+
+/// End (exclusive) of the uniform region, whether it is a normal committed
+/// mapped view, and whether its whole blocks have no readable bytes.
+fn protection_region(block: usize, limit: usize) -> (usize, bool, bool) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_FREE, MEM_MAPPED, MEM_RESERVE,
+        MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery};
+    // SAFETY: plain data filled by VirtualQuery.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid output pointer with its size.
+    let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
+    #[cfg(feature = "diagnostics")]
+    tally(9, 1);
+    let end = (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK;
+    if n == 0 || end <= block {
+        return (block + 1, false, false);
+    }
+    (end.min(limit), info.State == MEM_COMMIT && info.Type == MEM_MAPPED && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE),
+        matches!(info.State, MEM_FREE | MEM_RESERVE))
 }
 
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.
@@ -2937,13 +3105,17 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
         #[cfg(feature = "diagnostics")]
         ALIASES[1].fetch_add((blocks.len() - here) as u64, std::sync::atomic::Ordering::Relaxed);
     }
+    if watch_coalesce() {
+        blocks.sort_unstable();
+        blocks.dedup();
+    }
     unguard(g, &blocks);
     here
 }
 
 /// Gives write access back to `blocks`, guarded ones.
 fn unguard(g: &mut Guards, blocks: &[usize]) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a
@@ -2953,23 +3125,53 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         g.clean.remove(block);
         PUBLISHED.clear(block);
     }
-    for &block in blocks {
-        let mut old = 0;
-        // SAFETY: a block we made read-only.
-        unsafe {
+    if watch_coalesce() && blocks.len() > 1 && blocks.is_sorted_by(|a, b| a < b) {
+        for run in blocks.chunk_by(|a, b| *a + 1 == *b) {
+            let mut at = run[0];
+            let last = run[run.len() - 1] + 1;
+            while at < last {
+                let (end, mapped, _) = protection_region(at, last);
+                if mapped {
+                    let mut old = 0;
+                    #[cfg(test)]
+                    PROTECT_CALLS_IN_TEST.set(PROTECT_CALLS_IN_TEST.get() + 1);
+                    // SAFETY: a uniform run of blocks we made read-only.
+                    let done = unsafe { VirtualProtect((at * BLOCK) as *const _, (end - at) * BLOCK, PAGE_READWRITE, &mut old) } != 0;
+                    if !done {
+                        // A view can have been replaced since the query.
+                        for block in at..end { unprotect_block(block); }
+                    }
+                } else {
+                    for block in at..end { unprotect_block(block); }
+                }
+                PROTECTED.clear_all(at, end);
+                at = end;
+            }
+        }
+    } else {
+        for &block in blocks {
+            unprotect_block(block);
+            PROTECTED.clear(block);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    if !blocks.is_empty() {
+        tally(8, started.elapsed().as_nanos() as u64);
+    }
+}
+
+fn unprotect_block(block: usize) {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let mut old = 0;
+    // SAFETY: a block we made read-only.
+    unsafe {
             if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
                 && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
             {
                 // Not what we left there: the address is other memory's
                 // (code's, say), which keeps its protection.
                 VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
-            }
         }
-        PROTECTED.clear(block);
-    }
-    #[cfg(feature = "diagnostics")]
-    if !blocks.is_empty() {
-        tally(8, started.elapsed().as_nanos() as u64);
     }
 }
 
@@ -3923,6 +4125,44 @@ mod tests {
         );
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn coalescing_arms_and_opens_a_contiguous_view_once() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        const COUNT: usize = 12;
+        // SAFETY: a fresh pagefile section and a read-write view of it.
+        let (section, view) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0,
+                (COUNT * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            (section, MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, COUNT * BLOCK))
+        };
+        let at = view.Value as usize;
+        assert_ne!(at, 0);
+        COALESCE_IN_TEST.set(true);
+        title_memory_remapped(at, COUNT * BLOCK);
+        PROTECT_CALLS_IN_TEST.set(0);
+        let first = at / BLOCK;
+        assert_eq!(guard(at, at + COUNT * BLOCK), Some((first..first + COUNT).collect()));
+        assert_eq!(PROTECT_CALLS_IN_TEST.get(), 1);
+        assert_eq!(guard(at, at + COUNT * BLOCK), Some(Vec::new()));
+        assert_eq!(PROTECT_CALLS_IN_TEST.get(), 1);
+        writing(at, COUNT * BLOCK);
+        assert_eq!(PROTECT_CALLS_IN_TEST.get(), 2);
+        // SAFETY: all blocks of our view have been opened for writing.
+        unsafe { (at as *mut u8).write_bytes(42, COUNT * BLOCK) };
+        assert_eq!(guard(at, at + COUNT * BLOCK), Some((first..first + COUNT).collect()));
+        assert_eq!(PROTECT_CALLS_IN_TEST.get(), 3);
+        title_memory_unmapping(at, COUNT * BLOCK);
+        // SAFETY: both handles were made above and are no longer guarded.
+        unsafe {
+            UnmapViewOfFile(view);
+            CloseHandle(section);
+        }
+        title_memory_remapped(at, COUNT * BLOCK);
+        COALESCE_IN_TEST.set(false);
     }
 
     /// A kernel read into a guarded view block fails; opened first, it

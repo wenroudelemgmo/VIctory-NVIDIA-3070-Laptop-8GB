@@ -713,7 +713,7 @@ mod tests {
         };
         // SAFETY: a valid description.
         let texture = unsafe { crate::pool::texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON, false) };
-        if let Ok(Some(texture)) = texture {
+        if let Ok(Some((texture, _))) = texture {
             let at = texture_address(&texture, &desc);
             println!("address {at:x?}");
             if let Some(at) = at {

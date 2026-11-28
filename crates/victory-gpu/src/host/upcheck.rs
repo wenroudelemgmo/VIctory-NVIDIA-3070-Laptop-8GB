@@ -155,7 +155,7 @@ static STALE: Mutex<BTreeMap<(u64, u64), Stale>> = Mutex::new(BTreeMap::new());
 pub(super) fn record(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
-    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
 ) -> Option<Looks> {
     let mut noted = std::mem::take(&mut *NOTED.lock().unwrap_or_else(|e| e.into_inner()));
     let mut all: Vec<(std::sync::Arc<Shadow>, Taken)> = Vec::new();
@@ -516,9 +516,14 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
         f(&list);
         list.Close().ok()?;
         let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        let lists = [Some(list.cast().ok()?)];
         let event = CreateEventW(None, false, false, None).ok()?;
-        host.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
-        let done = host.queue.Signal(&fence, 1).and_then(|()| fence.SetEventOnCompletion(1, event));
+        let signalled = {
+            let _queue = super::queue_lock();
+            host.queue.ExecuteCommandLists(&lists);
+            host.queue.Signal(&fence, 1)
+        };
+        let done = signalled.and_then(|()| fence.SetEventOnCompletion(1, event));
         if done.is_ok() {
             WaitForSingleObject(event, INFINITE);
         }

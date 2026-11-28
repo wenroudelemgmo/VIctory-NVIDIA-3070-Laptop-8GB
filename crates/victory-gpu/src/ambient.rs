@@ -165,6 +165,19 @@ fn specular() -> Option<Specular> {
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
 }
 
+fn parse_specular_cap(set: &str) -> Option<f32> {
+    set.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(0.25, 64.0))
+}
+
+/// `VICTORY_AMBIENT_SPECULAR_CAP=<multiple>`: limit the luminance of opaque
+/// miss reflections to this multiple (0.25 to 64) of the recent scene's
+/// geometric mean. Unset or 0 leaves the estimate and sky fallback uncapped
+/// by this switch. Screen-space hits arrive later and keep what they found.
+fn specular_cap() -> Option<f32> {
+    static SET: OnceLock<Option<f32>> = OnceLock::new();
+    *SET.get_or_init(|| parse_specular_cap(&std::env::var("VICTORY_AMBIENT_SPECULAR_CAP").unwrap_or_default()))
+}
+
 /// What becomes of the alpha layer's reflections (glass, decals, paper on a
 /// wall, foam and wakes on water) whose rays found nothing.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -344,7 +357,9 @@ fn shade() -> [f32; 2] {
         let mut shade = [1.0, 0.6];
         let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
         for (to, v) in shade.iter_mut().zip(set.split(',')) {
-            if let Ok(v) = v.trim().parse() {
+            if let Ok(v) = v.trim().parse::<f32>()
+                && v.is_finite()
+            {
                 *to = v;
             }
         }
@@ -369,6 +384,8 @@ cbuffer Set : register(b0) {
     float follow; float jump; float seconds; float once;
 #elif defined(SETTLE) && defined(RAISE)
     float follow; float most; float fresh; float once;
+#elif defined(REFLECT) || defined(BOUND)
+    float follow; float specular_cap; float air; float once;
 #else
     float follow; float most; float air; float once;
 #endif
@@ -384,6 +401,10 @@ RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+float3 finite_light(float3 value) {
+    return any(isnan(value)) || any(isinf(value)) ? 0.0 : max(value, 0.0);
+}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -542,8 +563,20 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef REFLECT
+#if defined(REFLECT) || defined(BOUND)
 RWTexture2D<float3> reflected : register(u0);
+float3 finite_reflection(float3 value) {
+    // largest finite channels of the R11G11B10_FLOAT UAV
+    return min(finite_light(value), float3(65024.0, 65024.0, 64512.0));
+}
+
+float scene_light(float3 room) {
+    float4 geo = cells[GEO];
+    return geo.a > 0.0 && isfinite(geo.a) && isfinite(geo.r) ? max(geo.r, 0.0) : dot(room, LUMA);
+}
+#endif
+
+#ifdef REFLECT
 // Each texel of the reflections' image (half the picture's size): the light
 // the points around send along the reflected direction, as `raise` takes it
 // along the normal; `level` is the share, `constant` the share of the
@@ -557,6 +590,10 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
     float3 c = seen(p, size);
+    if (!all(isfinite(c)) || c.z <= 0.0) {
+        reflected[at.xy] = finite_reflection(reflected[at.xy]);
+        return;
+    }
     // Nothing is reflected by the sky.
     if (c.z >= 999.0) return;
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
@@ -583,23 +620,29 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
         sb += wgt * points[at0 + 2];
         sum += wgt;
     }
+    if (sum <= 0.0 || !isfinite(sum)) { reflected[at.xy] = 0.0; return; }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     // Radiance from the first moments: three times the direction's share
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    float3 room = finite_light(cells[CELLS].rgb);
+    found = finite_light(lerp(found, room, 0.2) * level);
+    float3 was = finite_light(reflected[at.xy]);
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
-    reflected[at.xy] = lerp(found, was, constant);
+    float3 result = finite_reflection(lerp(found, was, constant));
+    // every channel uses the same scale, preserving the reflection's hue
+    [branch] if (specular_cap > 0.0) {
+        float limit = specular_cap * scene_light(room);
+        float brightness = dot(result, LUMA);
+        if (brightness > limit) result *= limit / brightness;
+    }
+    reflected[at.xy] = result;
 }
 #endif
 
 #ifdef BOUND
-RWTexture2D<float3> reflected : register(u0);
 // The texels of a reflections' image keep the title's sky light, but no
 // more than `level` times the light around: the geometric mean of what the
 // picture sent out over the last seconds, one value for the whole picture
@@ -619,14 +662,12 @@ void bound_sky(uint3 at : SV_DispatchThreadID) {
     was = max(was, 0.0);
     float has = dot(was, LUMA);
     if (has <= 0.0) return;
-    float3 room = max(cells[CELLS].rgb, 0.0);
-    float4 geo = cells[GEO];
-    float around = geo.a > 0.0 ? geo.r : dot(room, LUMA);
-    float cap = level * around;
+    float3 room = finite_light(cells[CELLS].rgb);
+    float cap = (specular_cap > 0.0 ? min(level, specular_cap) : level) * scene_light(room);
     if (has <= cap) return;
     float kept = cap / has;
     float3 toned = room * (cap / max(dot(room, LUMA), 1e-6));
-    reflected[at.xy] = lerp(toned, was * kept, kept);
+    reflected[at.xy] = finite_reflection(lerp(toned, was * kept, kept));
 }
 #endif
 
@@ -636,6 +677,8 @@ float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
 uint pack(float3 c) {
+    // invalid diffuse estimates must not turn into white packed probes
+    if (any(isnan(c)) || any(isinf(c))) return 0u;
     c = clamp(c, 0.0, 65408.0);
     float top = max(c.r, max(c.g, c.b));
     int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
@@ -989,7 +1032,7 @@ pub(crate) fn note_miss(note: MissNote) {
          {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
          the reflected direction put in right after it (before CS_ResolveScreenSpace); {} \
          kept the title's sky light, bounded by the light around (the alpha layer: {:?}; the opaque layer \
-         where the program has no depth of the picture: {:?}); {} of water or the alpha layer \
+         where the program has no depth of the picture: {:?}; opaque luminance cap: {:?}); {} of water or the alpha layer \
          and {} before a frame's light was kept left as the title had them",
         now.duration_since(since).as_secs_f32(),
         s.frames.swap(0, Relaxed),
@@ -998,6 +1041,7 @@ pub(crate) fn note_miss(note: MissNote) {
         s.bounded.swap(0, Relaxed),
         alpha(),
         opaque_bound(),
+        specular_cap(),
         s.water.swap(0, Relaxed),
         s.not_ready.swap(0, Relaxed),
     );
@@ -1005,9 +1049,10 @@ pub(crate) fn note_miss(note: MissNote) {
 
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
-/// if it recorded nothing. `bound`, for [`Role::Miss`]: the image is the
-/// alpha layer's and only bounded, by that multiple ([`Alpha::Bound`]).
-pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f32>) -> bool {
+/// if it recorded nothing. A `bound` for [`Role::Miss`] keeps the title's
+/// sky up to that multiple of the light around. Only `opaque_miss` uses
+/// the optional luminance cap.
+pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f32>, opaque_miss: bool) -> bool {
     use std::sync::atomic::Ordering;
     let Some(pass) = pass() else {
         return false;
@@ -1064,6 +1109,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f3
     let (weight, seconds) = follow(role);
     words[8] = weight.to_bits();
     words[9] = most().to_bits();
+    if role == Role::Miss {
+        // the same 12 root words, with word 9 unused by the old miss passes
+        words[9] = if opaque_miss { specular_cap().unwrap_or(0.0) } else { 0.0 }.to_bits();
+    }
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     if let Some(settings) = settle() {
@@ -1238,6 +1287,16 @@ mod tests {
     }
 
     #[test]
+    fn opaque_specular_cap_accepts_only_bounded_finite_multipliers() {
+        for disabled in ["", "0", "off", "-1", "nan", "inf", "-inf", "bright"] {
+            assert_eq!(parse_specular_cap(disabled), None);
+        }
+        assert_eq!(parse_specular_cap(" 3 "), Some(3.0));
+        assert_eq!(parse_specular_cap("0.1"), Some(0.25));
+        assert_eq!(parse_specular_cap("100"), Some(64.0));
+    }
+
+    #[test]
     fn alpha_layer_settings() {
         assert_eq!(parse_alpha(""), Alpha::Bound(ALPHA_BOUND));
         assert_eq!(parse_alpha("bound"), Alpha::Bound(ALPHA_BOUND));
@@ -1330,6 +1389,16 @@ mod tests {
             for defines in ["", "#define SETTLE\n", "#define SETTLE\n#define MAGENTA_ONLY\n"] {
                 let source = format!("#define {part}\n{defines}{SOURCE}");
                 crate::host::compile(&source, entry, s!("cs_5_1")).expect("ambient shader variant");
+            }
+        }
+    }
+
+    #[test]
+    fn specular_estimate_and_sky_bound_compile_without_a_device() {
+        for (part, entry) in [("REFLECT", s!("reflect_light")), ("BOUND", s!("bound_sky"))] {
+            for defines in ["", "#define SETTLE\n"] {
+                let source = format!("#define {part}\n{defines}{SOURCE}");
+                crate::host::compile(&source, entry, s!("cs_5_1")).expect("ambient specular shader variant");
             }
         }
     }

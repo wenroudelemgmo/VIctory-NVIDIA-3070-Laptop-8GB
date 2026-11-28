@@ -1304,6 +1304,9 @@ pub(crate) struct HostTexture {
     /// its first upload. Committed/reserved fallbacks must NOT use aliasing
     /// barriers (`D3D12` rejects them with `E_INVALIDARG`).
     pub(crate) pooled: bool,
+    /// Index of the heap block while `pooled` is set. The texture's live
+    /// pool piece holds the block until its last COM reference goes.
+    pool_block: usize,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -1498,6 +1501,13 @@ pub(crate) fn want_level(this: This, first: u32) {
 #[cfg(windows)]
 pub(crate) static KINDS: [std::sync::atomic::AtomicU64; 7] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Idle host copies released and made again, with their bytes since start.
+#[cfg(windows)]
+pub(crate) fn eviction_counts() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| KINDS[i + 2].load(Relaxed))
+}
 
 /// Every title texture alive (not buffers), by address: for the sweep and
 /// the memory line. A texture leaves the table before it is freed.
@@ -1795,7 +1805,7 @@ fn try_hosted(this: This, make: bool, can_wait: bool) -> Result<Option<Made>, No
             Some(texture) => Some(texture),
             None => host_texture_as(&r.desc.from_level(base), r.host.state, clear, false, can_wait)?,
         };
-        let Some((texture, pooled)) = texture else {
+        let Some((texture, pool_block)) = texture else {
             r.host.refused.store(true, Relaxed);
             return Ok(None);
         };
@@ -1816,7 +1826,8 @@ fn try_hosted(this: This, make: bool, can_wait: bool) -> Result<Option<Made>, No
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
         };
-        host.pooled = pooled;
+        host.pooled = pool_block.is_some();
+        host.pool_block = pool_block.unwrap_or_default();
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -2457,6 +2468,10 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
+    // VICTORY_EVICT_ORDER=block releases standalone copies first and then
+    // drains the emptiest pool blocks. Unset or "age" keeps the age order.
+    static BY_BLOCK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let by_block = *BY_BLOCK.get_or_init(|| std::env::var("VICTORY_EVICT_ORDER").is_ok_and(|v| v.trim() == "block"));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
             let free = crate::pool::texture_room();
@@ -2468,6 +2483,12 @@ pub(crate) fn let_go_idle() {
                 // The next upload must fit in the pool. Keep the sweep
                 // reclaiming space when aggregate free bytes run low.
                 weighed = weighed.max(line.saturating_add(block).saturating_sub(free));
+                if by_block && used.saturating_add(block) > texture_hard_line(budget) {
+                    // Holes inside live heaps cannot be used for a new
+                    // heap. At the DXGI ceiling, weigh the bytes actually
+                    // committed so the block-order sweep can drain them.
+                    weighed = weighed.max(used);
+                }
             }
             crate::host::vram_keep_below(budget, weighed, line)
         }
@@ -2476,19 +2497,31 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let began = std::time::Instant::now();
+    let held = if by_block && most != u64::MAX { crate::pool::block_held() } else { None };
     let all = textures();
-    // With a limit, the longest idle first.
-    let mut by_age: Vec<(u64, usize)> = Vec::new();
+    // In block order, finish one block before touching another equally full
+    // one. Within it, the longest idle first.
+    let mut ranked = Vec::new();
     if most != u64::MAX {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
+                let order = if let Some(held) = &held {
+                    // This pass only ranks candidates. If a recording
+                    // thread is making a host copy, leave it for the next.
+                    let Ok(made) = r.host.made.try_lock() else { continue };
+                    let Some((host, _)) = made.as_ref() else { continue };
+                    pool_eviction_order(host.pooled.then_some(host.pool_block), held)
+                } else {
+                    (0, 0)
+                };
+                ranked.push((order, used & 0xffff_ffff, at));
             }
         }
-        by_age.sort_unstable();
+        ranked.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
@@ -2506,8 +2539,7 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
-    let began = std::time::Instant::now();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+    for at in all.range(from..).take(part).copied().chain(ranked.iter().map(|&(.., at)| at)) {
         if bytes >= most {
             break;
         }
@@ -2563,6 +2595,15 @@ pub(crate) fn let_go_idle() {
                 first.unwrap_or(0)
             )
         });
+    }
+}
+
+#[cfg(any(windows, test))]
+fn pool_eviction_order(block: Option<usize>, held: &[u64]) -> (u64, usize) {
+    match block {
+        None => (0, 0),
+        // Blocks grown past the snapshot go after its known blocks.
+        Some(block) => (held.get(block).map_or(u64::MAX, |&bytes| 1 + bytes), block),
     }
 }
 
@@ -2729,6 +2770,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             pooled: false,
+            pool_block: 0,
             flags,
         }
     }
@@ -2756,6 +2798,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             pooled: false,
+            pool_block: 0,
             flags,
         }
     }
@@ -2847,7 +2890,7 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
     can_wait: bool,
-) -> Result<Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)>, NoTextureRoom> {
+) -> Result<Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<usize>)>, NoTextureRoom> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -2909,7 +2952,7 @@ fn host_texture_as(
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
+        && let Some((t, pool_block)) = unsafe {
             crate::pool::texture(
                 &host.device,
                 (&raw const d).cast(),
@@ -2921,7 +2964,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Ok(Some((t, true)));
+        return Ok(Some((t, Some(pool_block))));
     }
     // A committed fallback also grows DXGI usage. Do not bypass the gate
     // if the texture was too large for a pool block or the driver refused it.
@@ -2982,7 +3025,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    Ok(texture.map(|t| (t, false)))
+    Ok(texture.map(|t| (t, None)))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -3755,6 +3798,16 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn pool_eviction_drains_one_emptiest_block_at_a_time() {
+        let held = [5 << 20, 1 << 20, 1 << 20];
+        let rank = |block| pool_eviction_order(block, &held);
+        assert!(rank(None) < rank(Some(1)));
+        assert!(rank(Some(1)) < rank(Some(2)));
+        assert!(rank(Some(2)) < rank(Some(0)));
+        assert!(rank(Some(0)) < rank(Some(3)));
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

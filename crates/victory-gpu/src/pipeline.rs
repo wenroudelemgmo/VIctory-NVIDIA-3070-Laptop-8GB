@@ -928,7 +928,7 @@ pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
-mod samplers;
+pub(crate) mod samplers;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]

@@ -101,13 +101,17 @@ impl Job {
     /// caller fails the run on an error, after the bookkeeping it owes.
     pub(super) fn run(&mut self, host: &Host) -> windows::core::Result<()> {
         // SAFETY: closed lists; the fence is ours.
-        let signal = unsafe {
-            let mut from = 0;
-            for to in self.cuts.iter().copied().chain([self.lists.len()]) {
-                host.queue.ExecuteCommandLists(&self.lists[from..to]);
-                from = to;
+        let signal = {
+            let _queue = super::queue_lock();
+            // SAFETY: the closed lists and main fence live through submission.
+            unsafe {
+                let mut from = 0;
+                for to in self.cuts.iter().copied().chain([self.lists.len()]) {
+                    host.queue.ExecuteCommandLists(&self.lists[from..to]);
+                    from = to;
+                }
+                host.queue.Signal(&host.fence, self.fence)
             }
-            host.queue.Signal(&host.fence, self.fence)
         };
         self.signalled = true;
         awake::sent(&host.device);
@@ -115,7 +119,7 @@ impl Job {
         if let Some((ticks, stamp, compute)) = self.timeline {
             crate::timeline::sent(ticks, self.fence, stamp, compute);
         }
-        host.card_sent();
+        host.queue_send(|note_card| note_card());
         signal
     }
 }
@@ -234,6 +238,7 @@ fn worker() {
         let panicked = outcome.is_err();
         if panicked && !job.signalled {
             // SAFETY: our queue and fence; the value was reserved for this job.
+            let _queue = super::queue_lock();
             let _ = unsafe { host.queue.Signal(&host.fence, job.fence) };
         }
         // book the job as done and wake waiters before anything that can end the run
