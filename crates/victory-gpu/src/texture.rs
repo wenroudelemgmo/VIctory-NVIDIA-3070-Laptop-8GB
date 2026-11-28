@@ -202,10 +202,33 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// texture's layout first.
 struct Through {
     buffer: ID3D12Resource,
+    copies: Option<(u64, u64)>,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     )>,
+}
+
+#[derive(Clone)]
+pub(crate) struct AliasCopy {
+    pub(crate) source: Arc<crate::resource::HostTexture>,
+    pub(crate) placed: Arc<crate::resource::HostTexture>,
+    through: Arc<Through>,
+}
+
+impl AliasCopy {
+    /// Runs in the prelude, after uploads and twin sync and after both
+    /// textures have reached their first states in the main list.
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+        record_alias(list, &self.source.texture, &self.placed.texture, &self.through);
+    }
+}
+
+/// `VICTORY_ALIAS_ONCE=1`: reuse an alias after submission if neither host
+/// texture has been written since it was made. Off by default.
+pub(crate) fn alias_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_ONCE").is_some_and(|v| v == "1"))
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -235,19 +258,26 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_SOURCE: u32 = 0x800;
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
-    ) else {
-        return false;
+    let copies = if alias_once() {
+        crate::resource::host_copy(source).zip(crate::resource::host_copy(placed))
+    } else {
+        None
     };
+    let (from, to) = match &copies {
+        Some((from, to)) => (&from.texture, &to.texture),
+        None => match (crate::resource::host_resource(source), crate::resource::host_resource(placed)) {
+            (Some(from), Some(to)) => (from, to),
+            _ => return false,
+        },
+    };
+    let serials = copies.as_ref().map(|(from, to)| (from.serial, to.serial));
     let Some(host) = host() else { return false };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         match map.get(&(placed as usize)) {
-            Some(through) => through.clone(),
-            None => {
+            Some(through) if through.copies == serials => through.clone(),
+            _ => {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 // Levels times layers (a volume's slices are one part).
@@ -321,6 +351,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    copies: serials,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
@@ -329,6 +360,22 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
     };
     let first = list.first_use(placed as usize);
+    if let Some((source, placed)) = &copies {
+        // Tiled copies may need inline zeroing or have their mappings
+        // changed by the texture queue. Leave those copies inline.
+        if first
+            && source.tiled.is_none()
+            && placed.tiled.is_none()
+            && !list.touches_texture(source)
+            && !list.touches_texture(placed)
+            && ahead::order_alias(source)
+            && ahead::order_alias(placed)
+        {
+            list.keep(&through.buffer);
+            list.defer_alias(AliasCopy { source: source.clone(), placed: placed.clone(), through });
+            return true;
+        }
+    }
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
@@ -340,14 +387,37 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             D3D12_RESOURCE_STATES(state as i32),
         );
         // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { list.recording().ResourceBarrier(&[barrier]) };
         before
     });
-    if !first && before.is_none() {
+    if !first && before.is_none()
+        && copies.as_ref().is_none_or(|(source, placed)| list.alias_is_current(source, placed))
+    {
         return true;
     }
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    record_alias(list.recording(), from, to, &through);
+    list.keep(&through.buffer);
+    if let Some((source, placed)) = &copies {
+        list.alias_copied(source, placed);
+    }
+    // A draw that also writes the source (a view of it handled before
+    // this one) needs it in that state again; the next read of the alias
+    // then copies once more, as it must after a write.
+    if let Some(before) = before
+        && before & TARGET_OR_UNORDERED != 0
+    {
+        crate::list::ensure_state(list, source, before);
+    }
+    true
+}
+
+/// Copy a texture through a device-local buffer, with the source in
+/// COPY_SOURCE and the placed texture in COPY_DEST.
+fn record_alias(list: &ID3D12GraphicsCommandList, from: &ID3D12Resource, to: &ID3D12Resource, through: &Through) {
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -369,36 +439,19 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+        list.ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+            list.CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+        list.ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+            list.CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+        list.ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
-    list.keep(&through.buffer);
-    // A draw that also writes the source (a view of it handled before
-    // this one) needs it in that state again; the next read of the alias
-    // then copies once more, as it must after a write.
-    if let Some(before) = before
-        && before & TARGET_OR_UNORDERED != 0
-    {
-        crate::list::ensure_state(list, source, before);
-    }
-    true
 }
 
 /// Whether a texture refresh that finds the runtime remapping title memory
@@ -1232,7 +1285,7 @@ fn record_upload(
             },
         };
         // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[aliasing]) };
+        unsafe { list.recording().ResourceBarrier(&[aliasing]) };
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
     // The staging/plane upload buffer lives until the list is reset.
@@ -1284,7 +1337,7 @@ fn record_upload(
             },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { list.recording().CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
 }
 
@@ -1375,7 +1428,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { list.recording().CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
 }
 
@@ -1443,7 +1496,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             // SAFETY: an open list; both locations name live resources.
-            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            unsafe { list.recording().CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
     }
     // A new level without its zeros gets no tiles from this list: the

@@ -263,7 +263,7 @@ impl Table {
 /// the clamped records.
 pub(super) fn record(
     c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
+    (l, already_synced): (&ID3D12GraphicsCommandList, bool),
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
@@ -274,13 +274,17 @@ pub(super) fn record(
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
+    let first = [
+        uav_barrier(),
+        transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+    ];
+    if already_synced {
+        crate::host::UAV_BARRIERS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        l.ResourceBarrier(&first[usize::from(already_synced)..]);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {

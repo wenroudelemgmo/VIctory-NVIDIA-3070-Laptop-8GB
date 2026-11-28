@@ -1907,7 +1907,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    let recorded = match record(host.recording().as_raw(), &textures, &camera, up.pre_exposure, id) {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
@@ -2250,7 +2250,7 @@ pub(crate) fn before_target_draw(
     // SAFETY: an open list; the source is in the copy source state in it,
     // ours stays a copy's destination; same size, one level, formats of one
     // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    unsafe { list.recording().CopyResource(&copy, texture) };
     list.keep(&copy);
     list.keep(texture);
     let mut pending = lock(&HUD_PENDING);
@@ -2926,7 +2926,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     return lines;
                 }
             };
-            let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id);
+            let recorded = record(list.recording().as_raw(), &textures, &camera, 1.0, id);
             list.close();
             host.execute_sync_internal(&list);
             // SAFETY: a plain query.

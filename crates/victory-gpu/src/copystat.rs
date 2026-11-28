@@ -381,9 +381,10 @@ fn big_blocks() -> String {
 
 /// The system's allocator with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only).
+#[cfg(feature = "diagnostics")]
 struct Counting;
 
-/// Which allocator backs `Counting`: mimalloc by default (6-9% CPU speedup
+/// Which process allocator to use: mimalloc by default (6-9% CPU speedup
 /// under 16-thread allocations), or `System` with `VICTORY_SYSTEM_HEAP=1`.
 fn system_heap() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -403,6 +404,7 @@ fn system_heap() -> bool {
                 }
                 out
             };
+            // SAFETY: the name is terminated and value has room for four UTF-16 units.
             let n = unsafe { GetEnvironmentVariableW(NAME.as_ptr(), value.as_mut_ptr(), 4) };
             let on = n == 1 && value[0] == b'1' as u16;
             STATE.store(if on { 2 } else { 1 }, Relaxed);
@@ -412,6 +414,7 @@ fn system_heap() -> bool {
 }
 
 /// Skip per-alloc atomic counters when `VICTORY_COPYSTAT=0` for clean benchmarks.
+#[cfg(feature = "diagnostics")]
 fn count_allocs() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
     static STATE: AtomicU8 = AtomicU8::new(0);
@@ -430,6 +433,7 @@ fn count_allocs() -> bool {
                 }
                 out
             };
+            // SAFETY: the name is terminated and value has room for four UTF-16 units.
             let n = unsafe { GetEnvironmentVariableW(NAME.as_ptr(), value.as_mut_ptr(), 4) };
             let off = n == 1 && value[0] == b'0' as u16;
             STATE.store(if off { 2 } else { 1 }, Relaxed);
@@ -445,30 +449,32 @@ unsafe extern "system" {
 
 struct Under;
 
-impl Under {
-    unsafe fn alloc(layout: std::alloc::Layout) -> *mut u8 {
-        use std::alloc::GlobalAlloc;
+// SAFETY: the process selects one backend for all allocation operations.
+unsafe impl std::alloc::GlobalAlloc for Under {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: the caller's contract, passed to the selected backend.
         unsafe { if system_heap() { std::alloc::System.alloc(layout) } else { mimalloc::MiMalloc.alloc(layout) } }
     }
-    unsafe fn alloc_zeroed(layout: std::alloc::Layout) -> *mut u8 {
-        use std::alloc::GlobalAlloc;
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: the caller's contract, passed to the selected backend.
         unsafe { if system_heap() { std::alloc::System.alloc_zeroed(layout) } else { mimalloc::MiMalloc.alloc_zeroed(layout) } }
     }
-    unsafe fn dealloc(at: *mut u8, layout: std::alloc::Layout) {
-        use std::alloc::GlobalAlloc;
+    unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: the caller's contract, passed to the selected backend.
         unsafe { if system_heap() { std::alloc::System.dealloc(at, layout) } else { mimalloc::MiMalloc.dealloc(at, layout) } }
     }
-    unsafe fn realloc(at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
-        use std::alloc::GlobalAlloc;
+    unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        // SAFETY: the caller's contract, passed to the selected backend.
         unsafe { if system_heap() { std::alloc::System.realloc(at, layout, size) } else { mimalloc::MiMalloc.realloc(at, layout, size) } }
     }
 }
 
 // SAFETY: every call goes to mimalloc (or System) unchanged; optional counters beside it.
+#[cfg(feature = "diagnostics")]
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { Under::alloc(layout) };
+        let at = unsafe { std::alloc::GlobalAlloc::alloc(&Under, layout) };
         if !at.is_null() && count_allocs() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -478,7 +484,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { Under::alloc_zeroed(layout) };
+        let at = unsafe { std::alloc::GlobalAlloc::alloc_zeroed(&Under, layout) };
         if !at.is_null() && count_allocs() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -492,12 +498,12 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
             big(at, layout.size(), false);
         }
         // SAFETY: the caller's contract, passed on.
-        unsafe { Under::dealloc(at, layout) };
+        unsafe { std::alloc::GlobalAlloc::dealloc(&Under, at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { Under::realloc(at, layout, size) };
+        let moved = unsafe { std::alloc::GlobalAlloc::realloc(&Under, at, layout, size) };
         if !moved.is_null() && count_allocs() {
             own(layout.size(), false);
             own(size, true);
@@ -508,8 +514,14 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 #[global_allocator]
 static HEAP: Counting = Counting;
+
+// keep the same backend selection without any per-allocation counting.
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: Under = Under;
 
 #[cfg(test)]
 mod command_tests {

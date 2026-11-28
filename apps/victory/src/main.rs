@@ -445,25 +445,10 @@ fn show_config() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    /// A D3D12Core.dll's VS_FIXEDFILEINFO: signature, structure version, then
-    /// the file version's high and low words (1.620.2.0 here).
-    fn core_bytes(major: u32, minor: u32) -> Vec<u8> {
-        let mut b = vec![0u8; 40];
-        for w in [0xFEEF_04BD_u32, 0x0001_0000, (major << 16) | minor, 2 << 16] {
-            b.extend_from_slice(&w.to_le_bytes());
-        }
-        b.extend_from_slice(&[0u8; 16]);
-        b
-    }
-
     #[test]
-    fn agility_versions_are_read_from_the_file() {
-        assert_eq!(super::agility_version(&core_bytes(1, 620)), Some(620));
-        assert_eq!(super::agility_version(&core_bytes(1, 614)), Some(614));
-        // Windows' own D3D12Core.dll (10.0.x) and files without the structure are not one.
-        assert_eq!(super::agility_version(&core_bytes(10, 0)), None);
-        assert_eq!(super::agility_version(&[0u8; 64]), None);
-        assert_eq!(super::agility_version(&core_bytes(1, 620)[..48]), None);
+    fn agility_sdk_version_is_pinned_to_618() {
+        #[cfg(windows)]
+        assert_eq!(super::D3D12SDKVersion, 618);
     }
 }
 

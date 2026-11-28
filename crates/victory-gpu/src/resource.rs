@@ -1253,6 +1253,8 @@ pub(crate) struct HostTexture {
     pub(crate) base: u32,
     /// Tells host copies apart that one texture had one after the other.
     pub(crate) serial: u64,
+    /// Alias copy freshness, published in queue order at submission.
+    pub(crate) alias_stamp: std::sync::Mutex<crate::host::alias::Stamp>,
     /// Made in place of one with fewer levels: the slots that show that one
     /// are made again once this one was filled whole.
     pub(crate) grown: std::sync::atomic::AtomicBool,
@@ -1861,7 +1863,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             if used >= budget.saturating_mul(pct) / 100 {
                 return false;
             }
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept(budget)
                 < room_line(budget)
         }
         None => filled < WITHOUT_BUDGET,
@@ -1870,8 +1872,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
-/// before) less what such copies hold now.
+/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (0: none) or an
+/// automatic reserve capped by [`targets_most`], less what such copies hold.
 ///
 /// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
 /// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
@@ -1896,15 +1898,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// for targets against a line of 9,527 MB). The reserve comes back when
 /// the targets grow by 64 MiB again (a new scene's), for as long again.
 #[cfg(windows)]
-pub(crate) fn targets_room_kept() -> u64 {
+pub(crate) fn targets_room_kept(budget: u64) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map(|mb| mb.min(8192) << 20)
     });
+    let most = targets_most(asked, budget);
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
@@ -1931,6 +1934,19 @@ pub(crate) fn targets_room_kept() -> u64 {
         return targets_kept(most, targets, now.saturating_sub(since), settle);
     }
     targets_kept_from_peak(most, targets, peak)
+}
+
+/// The automatic target reserve is capped at three tenths of the current
+/// adapter budget, or 3,072 MiB with no budget. A manual override takes
+/// precedence, including zero to disable the reserve.
+#[cfg(any(windows, test))]
+fn targets_most(asked: Option<u64>, budget: u64) -> u64 {
+    const MOST: u64 = 3072 << 20;
+    match asked {
+        Some(asked) => asked,
+        None if budget == 0 => MOST,
+        None => MOST.min(budget / 10 * 3),
+    }
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -1999,7 +2015,7 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
             used,
             crate::pool::texture_room(),
             crate::shadow::card_room_kept(),
-            targets_room_kept(),
+            targets_room_kept(budget),
             room_line(budget),
         ]
         .map(|bytes| bytes >> 20),
@@ -2336,7 +2352,7 @@ pub(crate) fn let_go_idle() {
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
-                + targets_room_kept();
+                + targets_room_kept(budget);
             crate::host::vram_keep_below(budget, used, room_line(budget))
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -2592,6 +2608,7 @@ impl HostTexture {
             tiled: None,
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
+            alias_stamp: Default::default(),
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
@@ -2617,6 +2634,7 @@ impl HostTexture {
             tiled: Some(tiled),
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            alias_stamp: Default::default(),
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
@@ -4092,12 +4110,12 @@ mod tests {
         };
         // SAFETY: an open list, live resources, locations in the host layout.
         unsafe {
-            back.list.ResourceBarrier(&[crate::host::transition(
+            back.recording().ResourceBarrier(&[crate::host::transition(
                 host_image,
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            back.list.CopyTextureRegion(
+            back.recording().CopyTextureRegion(
                 (&raw const out_to).cast(),
                 0,
                 0,
@@ -4258,7 +4276,7 @@ mod tests {
         // SAFETY: an open list and live resources; the two textures are one
         // size in one format family.
         unsafe {
-            let l = &list.list;
+            let l = list.recording();
             // The pattern into the twin, the twin into the depth texture.
             l.ResourceBarrier(&[moved(twin, written, dest), moved(host_depth, tested, dest)]);
             l.CopyTextureRegion(&whole(twin), 0, 0, 0, &rows(&upload, 0), None);
@@ -4435,7 +4453,7 @@ mod tests {
         let fill = host.new_list().unwrap();
         // SAFETY: an open list and live resources.
         unsafe {
-            let l = &fill.list;
+            let l = fill.recording();
             l.ResourceBarrier(&[moved(twin, written, dest)]);
             l.CopyTextureRegion(&whole(twin, 0), 0, 0, 0, &rows(&upload, pattern_rows), None);
             l.ResourceBarrier(&[moved(twin, dest, written)]);
@@ -4457,7 +4475,7 @@ mod tests {
         let back = host.new_list().unwrap();
         // SAFETY: an open list and live resources; a whole subresource.
         unsafe {
-            let l = &back.list;
+            let l = back.recording();
             l.ResourceBarrier(&[moved(host_depth, state, source)]);
             let (to, from) = (rows(&readback, plane), whole(host_depth, 1));
             l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
@@ -4662,7 +4680,7 @@ mod tests {
         let fill = host.new_list().unwrap();
         // SAFETY: an open list and live resources.
         unsafe {
-            let l = &fill.list;
+            let l = fill.recording();
             l.ResourceBarrier(&[moved(plane, written, dest)]);
             l.CopyTextureRegion(&whole(plane), 0, 0, 0, &rows(&upload, rows_of(53)), None);
             l.ResourceBarrier(&[moved(plane, dest, written)]);
@@ -4751,7 +4769,7 @@ float4 lit() : SV_Target { return 1.0; }
         let back = host.new_list().unwrap();
         // SAFETY: an open list and live resources and views.
         unsafe {
-            let l = &back.list;
+            let l = back.recording();
             if state != tested {
                 l.ResourceBarrier(&[moved(host_depth, state, tested)]);
             }
@@ -4934,6 +4952,12 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
         // Nothing made yet: at least 256 MiB.
         assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
+        let budget = 7256 * MIB;
+        assert_eq!(targets_most(None, budget), budget / 10 * 3);
+        assert_eq!(targets_most(None, 11_000 * MIB), most);
+        assert_eq!(targets_most(None, 0), most);
+        assert_eq!(targets_most(Some(most), budget), most);
+        assert_eq!(targets_most(Some(0), budget), 0);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

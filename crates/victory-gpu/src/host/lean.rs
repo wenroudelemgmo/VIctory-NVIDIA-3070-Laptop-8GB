@@ -443,6 +443,22 @@ pub(super) fn polled(by: Poll, shadow: &crate::shadow::Shadow, address: usize, l
     nothing
 }
 
+/// Poll a group under one journal read and record the group's poll count
+/// and elapsed time. The caller can update shadows after this returns.
+pub(super) fn poll_batch<T>(by: Poll, count: usize, poll: impl FnOnce(&crate::watch::JournalRead) -> T) -> T {
+    let started = crate::shadow::refresh_split().then(std::time::Instant::now);
+    let result = poll(&crate::watch::read_journal());
+    let cell = &POLLED[by as usize];
+    cell[0].fetch_add(count as u64, Ordering::Relaxed);
+    if let Some(started) = started {
+        let ns = started.elapsed().as_nanos() as u64;
+        cell[1].fetch_add(ns, Ordering::Relaxed);
+        crate::shadow::REFRESH_SPLIT[0].fetch_add(count as u64, Ordering::Relaxed);
+        crate::shadow::REFRESH_SPLIT[1].fetch_add(ns, Ordering::Relaxed);
+    }
+    result
+}
+
 /// What made a flush of refreshes happen.
 #[derive(Clone, Copy)]
 pub(super) enum Cause {

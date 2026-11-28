@@ -189,6 +189,12 @@ pub(crate) fn listed(copy: &HostTexture) {
     }
 }
 
+/// Keep future writes on the ordered graphics queue before using alias
+/// stamps. An upload still on the copy queue prevents caching this time.
+pub(super) fn order_alias(copy: &HostTexture) -> bool {
+    copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING)
+}
+
 /// The copy queue and its threads, made on first use.
 fn workers() -> Option<&'static ID3D12CommandQueue> {
     /// Free-threaded.
@@ -568,7 +574,7 @@ mod tests {
         };
         // SAFETY: an open list, live resources; the mapping spans the buffer.
         unsafe {
-            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            list.recording().CopyTextureRegion(&to, 0, 0, 0, &from, None);
             list.close();
             host.execute(&[&list]);
             let mut data = std::ptr::null_mut();

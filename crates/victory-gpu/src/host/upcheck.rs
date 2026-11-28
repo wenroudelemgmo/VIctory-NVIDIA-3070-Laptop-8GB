@@ -760,8 +760,8 @@ mod tests {
             // SAFETY: an open list; live buffers.
             unsafe {
                 for _ in 0..times {
-                    list.list.CopyBufferRegion(&self.1, 0, &self.0, 0, 64 << 20);
-                    list.list.ResourceBarrier(&[
+                    list.recording().CopyBufferRegion(&self.1, 0, &self.0, 0, 64 << 20);
+                    list.recording().ResourceBarrier(&[
                         transition(&self.1, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
                     ]);
                 }
@@ -775,8 +775,8 @@ mod tests {
         // SAFETY: the mapping; an open list and live buffers.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
-            list.list.CopyBufferRegion(&shadow.buffer, at as u64, &upload, 0, bytes.len() as u64);
-            list.list
+            list.recording().CopyBufferRegion(&shadow.buffer, at as u64, &upload, 0, bytes.len() as u64);
+            list.recording()
                 .ResourceBarrier(&[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
         }
         list.keep(&upload);
@@ -960,7 +960,7 @@ mod tests {
                 shadow.refresh(&list, (start + AT) as u64, 256);
                 // SAFETY: an open list; live buffers.
                 unsafe {
-                    list.list.CopyBufferRegion(&out, (v * 256) as u64, &shadow.buffer, AT as u64, 256);
+                    list.recording().CopyBufferRegion(&out, (v * 256) as u64, &shadow.buffer, AT as u64, 256);
                 }
                 list.close();
                 host.execute_own(&list);
@@ -1003,8 +1003,8 @@ mod tests {
         shadow.refresh(list, shadow.span().0 + at as u64, n as u64);
         // SAFETY: an open list; live buffers.
         unsafe {
-            list.list.CopyBufferRegion(out.0, out.1, &shadow.buffer, at as u64, n as u64);
-            list.list
+            list.recording().CopyBufferRegion(out.0, out.1, &shadow.buffer, at as u64, n as u64);
+            list.recording()
                 .ResourceBarrier(&[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
         }
     }
@@ -1208,7 +1208,7 @@ mod tests {
         shadow.gpu_writes(&list, (start + S) as u64, 64);
         write(host, &list, &shadow, S, &[9; 64]);
         // SAFETY: an open list; live buffers.
-        unsafe { list.list.CopyBufferRegion(&out, 256, &between, 0, 64) };
+        unsafe { list.recording().CopyBufferRegion(&out, 256, &between, 0, 64) };
         assert!(list.place_source(start + (1 << 20), 64).is_some(), "the buffer is written");
         // And zero for the next frame.
         assert!(list.place_copy(start + D + 128, start + 128, 64));

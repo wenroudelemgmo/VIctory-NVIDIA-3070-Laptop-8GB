@@ -396,7 +396,7 @@ mod tests {
         let output = texture(3);
         let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
         let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        let cmds = &list.list;
+        let cmds = list.recording();
         unsafe {
             cmds.ClearRenderTargetView(host.rtv(Some(&base), None), &[0.5, 0.0, 0.0, 1.0], None);
             let overlay_rtv = host.rtv(Some(&overlay), None);
@@ -510,7 +510,7 @@ mod tests {
         let mut compositor = Composer::new(host, out).unwrap();
         let list = host.new_list().unwrap();
         let (base, output) = (texture(sdr), texture(out));
-        let cmds = &list.list;
+        let cmds = list.recording();
         let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
         // SAFETY: an open list over textures made above, alive to the end.
         unsafe {

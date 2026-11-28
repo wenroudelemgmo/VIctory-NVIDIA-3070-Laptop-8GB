@@ -103,8 +103,17 @@ fn placed_order() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
 }
 
-/// Why [`plan`] refuses for [`place`].
+/// `VICTORY_PLACED_FILLS=1` lets a fill read the destination of an in-list
+/// copy through its own slot after the copy's barrier. The bytes are already
+/// on the card: the shader reads them there without another copy. Off by default.
+fn placed_fills() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_FILLS"))
+}
+
+/// Why [`plan_with`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
+const PLACED_FILL_REFUSED: &str = "a fill behind a copy at its place cannot be shown that copy's bytes";
 
 /// The bytes of our buffer between reading and writing: what one submission
 /// may do this way (each place read once, however many fills take it).
@@ -269,7 +278,20 @@ fn touched(ranges: &[(usize, usize)], r: (usize, usize)) -> bool {
 /// Steps of a level are done together, every read before every write; a
 /// step that writes what an earlier one reads or writes, or reads what it
 /// writes, is of a higher level. Our list does them level by level.
-fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
+///
+/// With `show` ([`placed_fills`]) also the taken fills behind a copy at its
+/// place that read only bytes it writes and can bind its destination: such
+/// a fill is left out of what is done in front of the lists and is in no
+/// copy's way. The copy is the last one ahead of the fill that writes any of
+/// its bytes, and nothing else behind the copy reads its bytes on the CPU.
+/// The caller leaves served fills to the CPU no more than taken ones.
+fn plan_with(
+    does: &[Does],
+    stage: u32,
+    by_order: bool,
+    show: Option<&mut dyn FnMut(usize, usize) -> bool>,
+    behind: &mut Option<(usize, usize)>,
+) -> Result<Vec<(usize, u32)>, &'static str> {
     let takes = |d: &Does| match *d {
         Does::Copy { .. } if stage < 2 => Err("a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)"),
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
@@ -323,6 +345,13 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             }
         }
     }
+    let mut given = None;
+    if let Some(show) = show {
+        served_fills(does, &taken, |i, p| {
+            given.get_or_insert_with(|| vec![None; does.len()])[i] = Some(show(i, p));
+        });
+    }
+    let served = |i: usize| given.as_ref().and_then(|given| given[i]);
     // A copy at its place in a list comes after what is done in front of all
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
@@ -332,16 +361,20 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         {
             let (to, from) = ((dst, dst + len), (src, src + len));
             let in_the_way = |i: usize| {
-                reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
+                served(i) != Some(true)
+                    && reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
             };
             let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
             *behind = found.map(|i| (p, i));
             if !by_order || found.is_some() {
+                if found.is_some_and(|i| served(i) == Some(false)) {
+                    return Err(PLACED_FILL_REFUSED);
+                }
                 return Err(BEHIND_PLACED);
             }
         }
     }
-    let order: Vec<usize> = (0..does.len()).filter(|&i| taken[i]).collect();
+    let order: Vec<usize> = (0..does.len()).filter(|&i| taken[i] && served(i) != Some(true)).collect();
     // What stays on the CPU and reads what an earlier taken copy writes
     // would read it too early.
     let mut behind: Vec<(usize, usize)> = Vec::new();
@@ -393,6 +426,55 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         out.push((i, level));
     }
     Ok(out)
+}
+
+/// For [`plan_with`]: the fills of `does` that are `taken` and read only bytes
+/// that the last copy at its place ahead of them writes, as `(fill, copy)`.
+/// Leave readers on the old path if any later CPU step reads the copy's
+/// destination. Its bytes reach title memory only after the flights land.
+fn served_fills(does: &[Does], taken: &[bool], mut candidate: impl FnMut(usize, usize)) {
+    // Each copy at its place: where it stands, what it writes, and whether it
+    // can serve. (One or two a submission, against thousands of fills.)
+    let placed: Vec<(usize, (usize, usize), bool)> = does
+        .iter()
+        .enumerate()
+        .filter_map(|(p, d)| match *d {
+            Does::Placed { dst, len, .. } => Some((p, (dst, dst + len))),
+            _ => None,
+        })
+        .map(|(p, to)| {
+            let read_on_cpu = does.iter().enumerate().skip(p + 1).any(|(i, d)| {
+                !taken[i]
+                    && match *d {
+                        Does::Read { from, to: end, .. } => meet((from, end), to),
+                        Does::Placed { src, len: n, .. } => meet((src, src + n), to),
+                        _ => reads_writes(d).is_some_and(|(r, _)| meet(r, to)),
+                    }
+            });
+            (p, to, !read_on_cpu)
+        })
+        .collect();
+    if !placed.iter().any(|&(.., can)| can) {
+        return;
+    }
+    for (i, d) in does.iter().enumerate() {
+        let Does::Fill { src, len, .. } = *d else {
+            continue;
+        };
+        let reads = (src, src + len);
+        if !taken[i] || len == 0 {
+            continue;
+        }
+        // The last copy at its place ahead of it that writes any of its
+        // bytes; one that cannot serve leaves it where it was.
+        let last = placed.iter().rev().find(|&&(p, to, _)| p < i && meet(to, reads));
+        if let Some(&(p, to, true)) = last
+            && to.0 <= reads.0
+            && reads.1 <= to.1
+        {
+            candidate(i, p);
+        }
+    }
 }
 
 /// Whether a refresh of `does` brings a host copy other than `shadow` up to
@@ -526,7 +608,7 @@ fn refreshes_of(does: Vec<Does>) -> Vec<(usize, usize, usize)> {
 /// list ([`BEHIND_PLACED`]) is done on the card in front of a submission of
 /// its own, behind that copy.
 pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
-    if stage() == 0 || !relay_exact() || !placed_order() || runs.len() < 2 {
+    if stage() == 0 || !relay_exact() || !(placed_order() || placed_fills()) || runs.len() < 2 {
         return None;
     }
     // (Most submissions have none.)
@@ -538,7 +620,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&written, runs, false)?;
     let (does, steps) = does_of(&written, runs);
     let mut behind = None;
-    if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
+    if !matches!(plan_for(runs, &does, &steps, &mut behind), Err(BEHIND_PLACED | PLACED_FILL_REFUSED)) {
         return None;
     }
     let (placed, reader) = behind?;
@@ -575,6 +657,83 @@ fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
         Step::Fill(_, _, _, to) => to.clone(),
         _ => None,
     }
+}
+
+/// A fill's slot made to show a copy at its place's bytes ([`placed_fills`]):
+/// the slot (title heap, slot), the host copy the copy writes, and the card
+/// address and bytes of the fill's part of it.
+struct Shown {
+    step: (usize, usize),
+    heap: usize,
+    index: u32,
+    shadow: Arc<Shadow>,
+    gpu: u64,
+    len: u32,
+}
+
+/// Since the last frame-rate line: fills shown a copy at its place's bytes.
+static SERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Where the fill's own slot can read the placed copy's destination. The
+/// planner already ruled out a pending CPU source and checked the copy's
+/// coverage. The same 256-byte view bounds apply to DMA mirrors and raw CBVs.
+fn show_placed(
+    runs: &[&HostList],
+    step: (usize, usize),
+    shadow: &Arc<Shadow>,
+    src: usize,
+    len: usize,
+) -> Option<Shown> {
+    // A constant buffer view starts at a multiple of 256 bytes and covers a
+    // multiple of 256 bytes (`descriptor/host.rs` `constant_bytes`).
+    const ALIGN: u64 = 256;
+    let FillTo::Slot(heap, index) = fill_to(runs, step)? else {
+        return None;
+    };
+    // A repeated list reuses the same slot, even if its producer changes.
+    if runs.iter().filter(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0).take(2).count() != 1 {
+        return None;
+    }
+    let gpu = shadow.gpu(src as u64);
+    let len = u32::try_from(len).ok()?;
+    let view = u64::from(len).min(64 << 10).next_multiple_of(ALIGN);
+    (!shadow.in_place() && gpu.is_multiple_of(ALIGN) && shadow.offset(src as u64) + view <= shadow.width())
+        .then(|| Shown { step, heap, index, shadow: shadow.clone(), gpu, len })
+}
+
+/// The destination can supply the fill only if later refreshes do not need
+/// the copied bytes through a different shadow.
+fn placed_shadow(runs: &[&HostList], step: (usize, usize), after: &[Does]) -> Option<Arc<Shadow>> {
+    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
+    let deferred = list.deferred();
+    let Step::Placed(placed) = deferred.copies.get(step.1)? else { return None };
+    let (shadow, dst, len) = (placed.shadow.clone(), placed.dst, placed.len);
+    drop(deferred);
+    (!elsewhere(after, Arc::as_ptr(&shadow) as usize, dst, dst + len)).then_some(shadow)
+}
+
+/// Both the split and the recording path use the same slot and view checks.
+fn plan_for(
+    runs: &[&HostList],
+    does: &[Does],
+    steps: &[(usize, usize)],
+    behind: &mut Option<(usize, usize)>,
+) -> Result<(Vec<(usize, u32)>, Vec<Shown>), &'static str> {
+    let serve = placed_fills();
+    let mut shown = Vec::new();
+    let mut destinations: HashMap<usize, Option<Arc<Shadow>>> = HashMap::default();
+    let mut show = |i: usize, p: usize| {
+        if let Does::Fill { src, len, .. } = does[i]
+            && let Some(shadow) = destinations.entry(p).or_insert_with(|| placed_shadow(runs, steps[p], &does[p + 1..]))
+            && let Some(fill) = show_placed(runs, steps[i], shadow, src, len)
+        {
+            shown.push(fill);
+            return true;
+        }
+        false
+    };
+    let chosen = plan_with(does, stage(), placed_order() || serve, serve.then_some(&mut show), behind)?;
+    Ok((chosen, shown))
 }
 
 /// A step done on the card.
@@ -674,13 +833,13 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// Every reason [`plan`], [`holder`], [`take_steps`] and [`Host::card_steps`]
+/// Every reason [`plan_with`], [`holder`], [`Host::take_steps`] and [`Host::card_steps`]
 /// give for leaving a submission to the wait, in the words they return them
 /// in. Each refusal is counted under its own place here, so the periodic
 /// line says what keeps the card from taking the steps (a test keeps this
 /// list and the places that refuse in step). The last place of [`WHY`] is
 /// for a reason that is not listed.
-const REASONS: [&str; 21] = [
+const REASONS: [&str; 22] = [
     "a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)",
     "a fill of memory the card cannot be given the bytes of",
     "a step of ours runs",
@@ -702,6 +861,7 @@ const REASONS: [&str; 21] = [
     "not all of what it writes is mapped",
     "no host list or buffer for it",
     "a placed copy's CPU source is still being written",
+    PLACED_FILL_REFUSED,
 ];
 
 /// Since the last frame-rate line: submissions refused, by [`REASONS`]' place
@@ -722,6 +882,8 @@ pub(super) struct Taken {
     own: Own,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
+    // The consumer's descriptor points here until this flight lands.
+    _shown: Vec<Shown>,
 }
 
 impl Taken {
@@ -790,8 +952,8 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
-        if chosen.is_empty() {
+        let (chosen, shown) = plan_for(runs, &does, &steps, &mut None)?;
+        if chosen.is_empty() && shown.is_empty() {
             return Ok(None);
         }
         spent.next("steps on the card: what holds their bytes");
@@ -912,8 +1074,10 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
-        let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
-        for level in 0..=levels {
+        // (No level when every taken fill is shown a copy at its place: our
+        // list then goes to the card empty.)
+        let levels = ops.iter().map(|op| op.level + 1).max().unwrap_or(0);
+        for level in 0..levels {
             let mut reads = Vec::new();
             let mut writes = Vec::new();
             for op in ops.iter().filter(|op| op.level == level) {
@@ -929,7 +1093,7 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            record(level == 0, own.list.recording(), &own.between, &reads, &writes);
         }
         own.list.close();
         // SAFETY: a live buffer.
@@ -949,17 +1113,24 @@ impl Host {
                 }
             }
         });
+        for s in &shown {
+            crate::descriptor::constant_slot(s.heap, s.index, &s.shadow.buffer, s.gpu, s.len);
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
+        if !shown.is_empty() {
+            SERVED.fetch_add(shown.len() as u64, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
         Ok(Some(Taken {
             own,
-            steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
+            steps: chosen.iter().map(|&(i, _)| steps[i]).chain(shown.iter().map(|s| s.step)).collect(),
             copied,
+            _shown: shown,
         }))
     }
 
@@ -1027,6 +1198,10 @@ pub(super) fn log(frames: f64) {
         let said: Vec<String> = why.iter().take(6).map(|(n, r)| format!("{n:.2} {r}")).collect();
         tracing::info!("submissions refused by the card's steps, per frame, by reason: {}", said.join("; "));
     }
+    if placed_fills() {
+        let served = SERVED.swap(0, Ordering::Relaxed) as f64 / frames;
+        tracing::info!("fills served by placed copies per frame (VICTORY_PLACED_FILLS=1): {served:.2}");
+    }
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -1082,6 +1257,11 @@ mod tests {
         Does::Fill { src, len, asked: false, to: false }
     }
 
+    /// [`plan_with`] without fills served by copies at their place.
+    fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
+        plan_with(does, stage, by_order, None, behind)
+    }
+
     /// What is done on the card, as (place, level), in stage 2.
     fn planned(does: &[Does]) -> Vec<(usize, u32)> {
         plan(does, 2, true, &mut None).unwrap()
@@ -1105,8 +1285,9 @@ mod tests {
                 assert!(REASONS.contains(&text), "not in REASONS: {text}");
             }
         }
-        assert!(found >= REASONS.len() - 1, "{found}");
+        assert!(found + 2 >= REASONS.len(), "{found}");
         assert!(REASONS.contains(&BEHIND_PLACED));
+        assert!(REASONS.contains(&PLACED_FILL_REFUSED));
         let (first, last) = (WHY[0].load(Ordering::Relaxed), WHY[REASONS.len()].load(Ordering::Relaxed));
         count_refusal(REASONS[0]);
         count_refusal("a reason nobody listed");
@@ -1220,6 +1401,59 @@ mod tests {
         assert_eq!(behind(&[placed, copy(3000, 5000, 8, true)]), Some((0, 1)));
         assert_eq!(behind(&[copy(2060, 5000, 8, true), placed]), None);
         assert_eq!(behind(&[placed, copy(2060, 5000, 8, true)]), Some((0, 1)));
+    }
+
+    /// With `VICTORY_PLACED_FILLS`: (what is done in front, fills served by a
+    /// copy at its place), or why not.
+    fn serving(does: &[Does]) -> Result<(Vec<(usize, u32)>, Vec<(usize, usize)>), &'static str> {
+        let mut served = Vec::new();
+        let chosen = plan_with(does, 2, true, Some(&mut |i, p| {
+            served.push((i, p));
+            true
+        }), &mut None)?;
+        Ok((chosen, served))
+    }
+
+    /// A fill behind a copy at its place that reads only what the copy writes
+    /// is given the copy's bytes and stands in nobody's way; anything else
+    /// behind the copy that touches its bytes refuses as before.
+    #[test]
+    fn fills_behind_a_copy_at_its_place_are_shown_its_bytes() {
+        let placed = Does::Placed { dst: 2000, src: 3000, len: 64, cpu_source_wait: false };
+        // Inside it, at its ends, and twice.
+        assert_eq!(serving(&[placed, fill(2032, 32, true)]), Ok((vec![], vec![(1, 0)])));
+        assert_eq!(serving(&[placed, fill(2000, 64, true), fill(2000, 8, true)]), Ok((vec![], vec![(1, 0), (2, 0)])));
+        // Beside it, the others are still done in front; ahead of it, it
+        // reads what was there before.
+        assert_eq!(serving(&[placed, fill(2000, 8, true), fill(5000, 8, true)]), Ok((vec![(2, 0)], vec![(1, 0)])));
+        assert_eq!(serving(&[fill(2000, 8, true), placed]), Ok((vec![(0, 0)], vec![])));
+        // Without the switch, refused as before.
+        assert_eq!(plan(&[placed, fill(2032, 32, true)], 2, true, &mut None), Err(BEHIND_PLACED));
+        // Past its end: part of it is not the copy's.
+        assert_eq!(serving(&[placed, fill(2032, 64, true)]), Err(BEHIND_PLACED));
+        // A later copy at its place over part of it decides, and does not
+        // hold all of it.
+        let over = Does::Placed { dst: 2040, src: 4000, len: 8, cpu_source_wait: false };
+        assert_eq!(serving(&[placed, over, fill(2000, 64, true)]), Err(BEHIND_PLACED));
+        assert_eq!(serving(&[placed, over, fill(2040, 8, true)]), Ok((vec![], vec![(2, 1)])));
+        // Something behind it reads its bytes on the CPU: title memory, where
+        // they are only once the flights have landed.
+        assert_eq!(serving(&[placed, fill(2000, 8, true), Does::Read { from: 2010, to: 2012, asked: false }]), Err(BEHIND_PLACED));
+        assert_eq!(serving(&[placed, fill(2000, 8, true), fill(2050, 4, false)]), Err(BEHIND_PLACED));
+        assert_eq!(serving(&[placed, fill(2000, 8, true), Does::Placed { dst: 6000, src: 2010, len: 8, cpu_source_wait: false }]), Err(BEHIND_PLACED));
+        // A copy behind it in its way still refuses.
+        assert_eq!(serving(&[placed, fill(2000, 8, true), copy(2000, 5000, 8, true)]), Err(BEHIND_PLACED));
+    }
+
+    #[test]
+    fn ineligible_placed_fill_keeps_the_split_point() {
+        let placed = Does::Placed { dst: 2000, src: 3000, len: 64, cpu_source_wait: false };
+        let mut behind = None;
+        assert_eq!(
+            plan_with(&[placed, fill(2000, 8, true)], 2, true, Some(&mut |_, _| false), &mut behind),
+            Err(PLACED_FILL_REFUSED)
+        );
+        assert_eq!(behind, Some((0, 1)));
     }
 
     /// Whatever the steps, done level by level (in a level every read
@@ -1354,13 +1588,13 @@ mod tests {
         // Within `a` (there and back), from `a` to `b`, and a read alone.
         record(
             true,
-            &own.list.list,
+            own.list.recording(),
             &own.between,
             &[(&a, 33, 0, 100), (&a, 2000, 256, 100), (&a, 5001, 512, 7), (&a, 9, 1024, 4)],
             &[(&a, 2000, 0, 100), (&a, 33, 256, 100), (&b, 77, 512, 7)],
         );
         // A level behind it, of what it wrote.
-        record(false, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
+        record(false, own.list.recording(), &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
         own.list.close();
         // A list behind it that uses the buffers in other ways.
         let next = host.new_list().unwrap();

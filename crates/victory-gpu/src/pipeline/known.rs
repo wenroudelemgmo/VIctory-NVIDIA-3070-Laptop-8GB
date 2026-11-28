@@ -176,7 +176,13 @@ const PREFIX: usize = 8192;
 /// container made from pieces does not carry as text. The index notes which
 /// programs hold one, so such a pipeline is still named. In every container
 /// of the book that has one, the name lies well inside `PREFIX`.
-pub(super) const NAMES: [&[u8]; 2] = [b"CS_RaytracingResolve", b"CS_ScreenProbes_ActivateRays"];
+const NAMES: [&[u8]; 2] = [b"CS_RaytracingResolve", b"CS_ScreenProbes_ActivateRays"];
+
+fn names() -> impl Iterator<Item = &'static [u8]> {
+    NAMES.into_iter().chain(super::make::DEAD_RT_NAMES)
+}
+
+const _: () = assert!(NAMES.len() + super::make::DEAD_RT_NAMES.len() <= u16::BITS as usize);
 
 /// What the index knows of one program of the title's own containers.
 #[derive(Default)]
@@ -185,7 +191,7 @@ struct Known {
     /// Several containers can hold one program (variants of it share the hash), hence the list.
     stock: Vec<String>,
     /// Bit n is set when a container of it carries `NAMES[n]`.
-    named: u8,
+    named: u16,
 }
 
 /// The title's own program hash of each kept container, with what is known
@@ -201,6 +207,7 @@ fn index(dir: &Path) -> (HashMap<victory_shader::pieces::ProgramHash, Known>, us
     let mut skipped = 0;
     let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return (map, skipped) };
     let mut buf = vec![0u8; PREFIX];
+    let dead_rt = super::make::dead_rt_passes();
     for (hash, at, len) in places {
         let want = (len as usize).min(PREFIX);
         let Ok(n) = file.seek_read(&mut buf[..want], at) else { continue };
@@ -212,8 +219,8 @@ fn index(dir: &Path) -> (HashMap<victory_shader::pieces::ProgramHash, Known>, us
         };
         let known = map.entry(program).or_default();
         known.stock.push(blake3::Hash::from_bytes(hash).to_hex()[..16].to_owned());
-        for (bit, name) in NAMES.iter().enumerate() {
-            if buf[..n].windows(name.len()).any(|w| w == *name) {
+        for (bit, name) in NAMES.into_iter().chain(dead_rt.iter().copied()).enumerate() {
+            if buf[..n].windows(name.len()).any(|w| w == name) {
                 known.named |= 1 << bit;
             }
         }
@@ -274,7 +281,7 @@ pub(super) fn stock_hashes(program: &victory_shader::pieces::ProgramHash) -> Vec
 /// Whether a title container of `program` carries the name `name` (one of
 /// `NAMES`).
 pub(super) fn program_named(program: &victory_shader::pieces::ProgramHash, name: &[u8]) -> bool {
-    let Some(bit) = NAMES.iter().position(|n| *n == name) else { return false };
+    let Some(bit) = names().position(|n| n == name) else { return false };
     programs_waited().get(program).is_some_and(|k| k.named >> bit & 1 != 0)
 }
 

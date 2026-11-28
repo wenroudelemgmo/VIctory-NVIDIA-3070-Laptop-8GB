@@ -22,6 +22,7 @@
 //! 18e57db8 found the same).
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -113,7 +114,36 @@ pub(super) fn builder_asked() -> bool {
     })
 }
 
-fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+pub(super) const DEAD_RT_NAMES: [&[u8]; 10] = [
+    b"CS_ScreenProbes_GenerateShaderBins",
+    b"CS_ScreenProbes_GenerateRayBins",
+    b"CS_ClearRayBins",
+    b"CS_GenerateRayBinOffsets",
+    b"CS_ScreenProbes_EvaluateRayRequests_RayBinning",
+    b"CS_ScreenProbes_TraceRays_BVH",
+    b"CS_DeferredFallback_BVH",
+    b"CS_CalcRTClassificationListCounts",
+    b"CS_ShadowTileBalanceRTCost",
+    b"CS_WriteRTClassificationResults",
+];
+
+/// `VICTORY_SKIP_DEAD_RT=1` skips all ten passes without a BVH builder.
+/// `bins` skips only the first four bin passes, keeping ray-request
+/// evaluation for the miss path. Unset or 0 leaves the passes enabled.
+pub(super) fn dead_rt_passes() -> &'static [&'static [u8]] {
+    static NAMES: OnceLock<&[&[u8]]> = OnceLock::new();
+    NAMES.get_or_init(|| dead_rt_passes_for(builder_asked(), std::env::var("VICTORY_SKIP_DEAD_RT").ok().as_deref()))
+}
+
+fn dead_rt_passes_for(builder: bool, mode: Option<&str>) -> &'static [&'static [u8]] {
+    match (builder, mode) {
+        (false, Some("1")) => &DEAD_RT_NAMES,
+        (false, Some("bins")) => &DEAD_RT_NAMES[..4],
+        _ => &[],
+    }
+}
+
+fn left_out(shaders: &[Arc<Shader>], dead_rt: &[&[u8]]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().iter().any(|h| s.is(h))) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
@@ -141,6 +171,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     });
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
+    }
+    if dead_rt.iter().any(|name| named(shaders, name)) {
+        return Some("BVH-only ray work (VICTORY_SKIP_DEAD_RT), left out");
     }
     None
 }
@@ -185,7 +218,7 @@ impl Pending {
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
-        let left_out = left_out(&shaders);
+        let left_out = left_out(&shaders, dead_rt_passes());
         Pending {
             screen,
             scene_input,
@@ -207,11 +240,25 @@ impl Pending {
     }
 
     fn make(&self) {
-        self.made.get_or_init(|| {
+        self.make_with(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
+        });
+    }
+
+    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+        self.made.get_or_init(|| {
+            // A failed translation must complete this queue entry and wake its waiters:
+            // a panic left `made` empty for ever and the worker thread gone with it.
+            match catch_unwind(AssertUnwindSafe(build)) {
+                Ok(pipeline) => pipeline,
+                Err(_) => {
+                    tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
+                    None
+                }
+            }
         });
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -944,6 +991,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dead_rt_skips_only_the_selected_bvh_passes() {
+        let shader = |stage, name: &[u8]| Arc::new(Shader {
+            stage,
+            hash: String::new(),
+            container: name.to_vec(),
+            ambient: None,
+            program: None,
+            stock: OnceLock::new(),
+            translated: OnceLock::new(),
+        });
+        let all = dead_rt_passes_for(false, Some("1"));
+        let bins = dead_rt_passes_for(false, Some("bins"));
+        let bin = [shader("compute", b"CS_ScreenProbes_GenerateShaderBins")];
+        let evaluate = [shader("compute", b"CS_ScreenProbes_EvaluateRayRequests_RayBinning")];
+        assert!(dead_rt_passes_for(false, None).is_empty());
+        assert!(dead_rt_passes_for(false, Some("0")).is_empty());
+        assert!(left_out(&bin, dead_rt_passes_for(true, Some("1"))).is_none());
+        assert!(left_out(&bin, all).is_some());
+        assert!(left_out(&bin, bins).is_some());
+        assert!(left_out(&evaluate, all).is_some());
+        assert!(left_out(&evaluate, bins).is_none());
+        for name in DEAD_RT_NAMES {
+            assert!(left_out(&[shader("compute", name)], all).is_some());
+            assert!(left_out(&[shader("pixel", name)], all).is_none());
+        }
+        for name in [
+            b"CS_RayMiss".as_slice(),
+            b"CS_ScreenProbes_TemporalResolve",
+            b"CS_Gather_Classified",
+            b"CS_FinalGather",
+            b"ShadowRender",
+            b"CS_GenerateShadowMasks",
+        ] {
+            assert!(left_out(&[shader("compute", name)], all).is_none());
+        }
+    }
+
+    #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
         assert_eq!(worker_count(None, 1), 2);
         assert_eq!(worker_count(None, 24), 16);
@@ -968,6 +1053,27 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// A panic inside a build must not take the worker thread with it, nor
+    /// leave the queue entry open for ever.
+    #[test]
+    fn a_panicking_pipeline_is_refused_and_the_worker_continues() {
+        let bad = Arc::new(Pending::new(Vec::new(), None));
+        let good = Arc::new(Pending::new(Vec::new(), None));
+        let failed = bad.clone();
+        let next = good.clone();
+        let worker = std::thread::spawn(move || {
+            failed.make_with(|| panic!("synthetic pipeline build panic"));
+            next.make_with(|| None);
+        });
+
+        worker.join().expect("the pipeline worker should survive");
+        assert!(matches!(bad.made.get(), Some(None)));
+        assert!(matches!(good.made.get(), Some(None)));
+
+        bad.make_with(|| panic!("the refused pipeline should stay complete"));
+        assert!(matches!(bad.made.get(), Some(None)));
     }
 
     /// A pipeline left out on purpose (a ray-tracing resolve without the structure builder)

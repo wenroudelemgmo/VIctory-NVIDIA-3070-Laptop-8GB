@@ -1027,7 +1027,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f3
             Role::Air | Role::Miss => {}
         }
     }
-    let l = &list.list;
+    let l = list.recording();
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
@@ -1123,7 +1123,7 @@ pub(crate) fn cap_second(list: &HostList, views: &Views, multiple: f32) -> bool 
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[9] = multiple.to_bits();
-    let l = &list.list;
+    let l = list.recording();
     // SAFETY: as in `after`, whose root signature, depth and buffers are
     // still set in this list; the image's view is of the same heap.
     unsafe {
