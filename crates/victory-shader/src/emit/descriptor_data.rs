@@ -5,6 +5,12 @@ use super::{
     UsedResource, V, Val, Value, Why,
 };
 
+/// `VICTORY_NULL_VIEW_SIZE=0` keeps the host's zero counts before encoding.
+fn null_view_size() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_VIEW_SIZE").is_none_or(|v| v != "0"))
+}
+
 impl<'a> Lower<'a> {
     /// The kind of a view no instruction uses (in this program, or through
     /// another load of its address), by what the code reads of the
@@ -414,7 +420,17 @@ impl<'a> Lower<'a> {
                     _ => (field(self, 1), field(self, 2)),
                 };
                 let levels = if uav { one } else { field(self, 3) };
-                let less = |l: &mut Self, x: V| l.s.m.bin(c, Bin::Sub, x, one);
+                // A null host view reports zero; the console's empty descriptor
+                // has zero in its count-minus-one fields, not an underflow.
+                let floor = null_view_size();
+                let less = |l: &mut Self, x: V| {
+                    let x = if floor && x != one {
+                        l.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[x, one]) // UMax
+                    } else {
+                        x
+                    };
+                    l.s.m.bin(c, Bin::Sub, x, one)
+                };
                 let (w, height, depth, levels) = (
                     less(self, w),
                     less(self, height),

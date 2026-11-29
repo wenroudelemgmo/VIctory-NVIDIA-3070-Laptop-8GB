@@ -966,7 +966,9 @@ pub(crate) fn page_written(at: usize, len: usize) {
 
 /// Recent title memory mappings, unmaps and writes, shared by all view heaps.
 static REMAPPED: Mutex<RemapQueue> = Mutex::new(RemapQueue::new());
-const REMAP_LIMIT: usize = 1 << 15;
+// klbf-lab 74315e765: retain the bursts during world loading. A heap that
+// still falls behind takes the existing per-heap full rescan.
+const REMAP_LIMIT: usize = 1 << 20;
 
 struct RemapQueue {
     ranges: VecDeque<(u64, (u64, u64))>,
@@ -3544,6 +3546,8 @@ impl HostHeap {
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        // These ranges have been examined even when no slot needs a recheck.
+        *cursor = latest;
         if slots.is_empty() {
             return 0;
         }
@@ -3557,7 +3561,6 @@ impl HostHeap {
                 textures.changed(slot, frame, frame + 1);
             }
         }
-        *cursor = latest;
         drop(gone);
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
@@ -5175,6 +5178,36 @@ impl HostHeap {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
         };
+        if victory_shader::emit::constants_own_slot() {
+            // SAFETY: a live buffer.
+            let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+            let offset = gpu - base;
+            let elements = ((u64::from(desc.SizeInBytes).min(width.saturating_sub(offset)) / 4) as u32).max(1);
+            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: offset / 4,
+                        NumElements: elements,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            if desc.SizeInBytes == 0 || width <= offset {
+                null_buffer_view(self.at(index));
+            } else {
+                // SAFETY: a slot of our heap; the range lies in the live buffer.
+                unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), self.at(index)) };
+            }
+            self.put(index);
+            self.twin_made(index, false);
+            self.write_stride(index, 0);
+            self.keep_ref(index, holds.then_some(buffer));
+            return;
+        }
         // SAFETY: a slot of our heap; the memory is the caller's.
         unsafe {
             host.device
@@ -5184,16 +5217,18 @@ impl HostHeap {
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
-            // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            // SAFETY: a live buffer.
+            let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+            let offset = gpu - base;
+            let elements = ((u64::from(desc.SizeInBytes).min(width.saturating_sub(offset)) / 4) as u32).max(1);
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_SRV {
-                        FirstElement: first,
-                        NumElements: desc.SizeInBytes / 4,
+                        FirstElement: offset / 4,
+                        NumElements: elements,
                         StructureByteStride: 0,
                         Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                     },
@@ -5209,21 +5244,28 @@ impl HostHeap {
         self.keep_ref(index, holds.then_some(buffer));
     }
 
-    /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
-    /// one) show the constant buffer of `size` bytes at `gpu` of `buffer`
-    /// (title memory in place) with nothing copied: its raw twin a raw view
-    /// of those bytes, which translated shaders read; the slot itself a
-    /// constant buffer view of them where that can be (on 256 bytes), else a
-    /// null one. Whether the twin was made (`false`: the caller copies the
-    /// bytes as before).
     pub(crate) fn constant_raw_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
         let Some(host) = host() else { return false };
-        let Some(twin) = self.twin(index) else { return false };
+        let own = victory_shader::emit::constants_own_slot();
+        let twin = match self.twin(index) {
+            Some(twin) => twin,
+            None if own => self.at(index),
+            None => return false,
+        };
         // SAFETY: a live buffer.
         let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
         let Some((cbv, Some(raw))) = constant_descs(base, width, gpu, size) else {
             return false;
         };
+        if own {
+            // SAFETY: a slot of our heap; the range lies in the live buffer.
+            unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
+            self.put(index);
+            self.twin_made(index, false);
+            self.write_stride(index, 0);
+            self.keep(index, Some(buffer.clone()));
+            return true;
+        }
         // SAFETY: slots of our heaps; the ranges lie in the live buffer (a
         // zero location makes a null constant buffer view).
         unsafe {
@@ -5988,6 +6030,21 @@ fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
 /// these that could not be moved there (null).
 pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Whether `at` is a slot of this thread's own heaps the card does not see,
+/// where a descriptor is plain memory that [`move_raw`] may read and change:
+/// its staged twin slot ([`staged`]) or a slot of its list views
+/// ([`ListViews`], whose twins are copied into the heap after). Before, only
+/// the staged slot was taken, so every unaligned twin of a list's dynamic
+/// views was left null: about 870 a frame in the world on an RX 9070 XT
+/// (2026-11-28), among them the tree culling's batch lists.
+fn beside(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    staged(false, 1).is_some_and(|s| s.ptr == at.ptr)
+        || LIST_VIEW_SLOTS.with(|range| {
+            let (start, end) = range.get();
+            (start..end).contains(&at.ptr)
+        })
+}
+
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
 /// twin whose view begins between two multiples of 16, where the host makes
@@ -6138,7 +6195,7 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(beside(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -6262,7 +6319,7 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(beside(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -6314,6 +6371,18 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         format.0 = linear as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
+    // A typed unordered view in a format the host cannot store to
+    // (B5G5R5A1_UNORM on NVIDIA) removes the device when made, in the
+    // texture's own format too: the slot stays null, its writes dropped.
+    let typed = if view == 0 || !typeless { own } else { view };
+    let typed_store = host().is_none()
+        || (buffer_format_support(DXGI_FORMAT(typed as i32)).0
+            & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0
+            != 0);
+    if unordered && !(view == 0 && typeless) && !typed_store {
+        once!(view = typed, own, "an unordered view in a format the host cannot store");
+        return false;
+    }
     if view == 0 {
         return !typeless;
     }
@@ -6594,6 +6663,8 @@ fn make_twinned(
                     && let Some(desc) = &mut desc
                 {
                     from_base(desc, copy.base);
+                    // SAFETY: a live resource.
+                    clamp_view_mips(desc, u32::from(unsafe { texture.GetDesc() }.MipLevels));
                 }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
@@ -6747,6 +6818,38 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
         t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
     }
     t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
+}
+
+fn clamp_view_mips(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, levels: u32) {
+    fn clamp(first: &mut u32, count: &mut u32, levels: u32) {
+        let levels = levels.max(1);
+        *first = (*first).min(levels - 1);
+        if *count != u32::MAX {
+            *count = (*count).clamp(1, levels - *first);
+        }
+    }
+    // SAFETY: each arm reads/writes the union member matching `ViewDimension`.
+    unsafe {
+        match desc.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let t = &mut desc.Anonymous.Texture2D;
+                clamp(&mut t.MostDetailedMip, &mut t.MipLevels, levels);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let t = &mut desc.Anonymous.Texture2DArray;
+                clamp(&mut t.MostDetailedMip, &mut t.MipLevels, levels);
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let t = &mut desc.Anonymous.TextureCube;
+                clamp(&mut t.MostDetailedMip, &mut t.MipLevels, levels);
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let t = &mut desc.Anonymous.TextureCubeArray;
+                clamp(&mut t.MostDetailedMip, &mut t.MipLevels, levels);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Writes of a slot with another view of the placed texture it showed,
@@ -8083,6 +8186,58 @@ void main() {
             assert_eq!(moved[12..], before[12..]);
         } else {
             assert_eq!(words(), before);
+        }
+    }
+
+    /// A list's own view slots, like the staged twin slot, are slots whose
+    /// descriptors may be moved ([`beside`]); slots past them, and a slot of
+    /// a heap the card sees, are not.
+    #[test]
+    fn a_list_views_twin_slot_may_be_moved() {
+        let Some(views) = ListViews::new() else {
+            return; // no host GPU here
+        };
+        assert!(beside(views.slot(1)), "a twin of the list's views");
+        assert!(beside(views.slot(ListViews::SLOTS - 1)), "its last slot");
+        let past = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.slot(ListViews::SLOTS - 1).ptr + views.step };
+        assert!(!beside(past), "past its slots");
+        assert!(!beside(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }), "no slot");
+        if let Some(staged) = staged(false, 1) {
+            assert!(beside(staged), "the staged twin slot, as before");
+        }
+    }
+
+    /// A list's twin of a raw view 8 bytes off 16 is moved there, not left
+    /// null, on a card whose descriptors [`move_raw`] knows.
+    #[test]
+    fn a_list_views_unaligned_twin_is_moved() {
+        let (Some(host), Some(views)) = (host(), ListViews::new()) else {
+            return; // no host GPU here
+        };
+        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
+        let twin = views.slot(1);
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { FirstElement: 8, NumElements: 100, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+            },
+        };
+        // SAFETY: a slot of this thread's list views, a live buffer.
+        let start = unsafe {
+            host.device.CreateShaderResourceView(&buffer, Some(&desc), twin);
+            buffer.GetGPUVirtualAddress() + 32
+        };
+        let mut before = [0u8; 16];
+        assert!(crate::host::read_into(twin.ptr as *const u8, &mut before));
+        let known = before[..8] == start.to_le_bytes() && before[8..12] == 400u32.to_le_bytes();
+        assert_eq!(beside(twin) && move_raw(twin, start, 400, 8), known, "moved where the descriptor is known");
+        if known {
+            let mut after = [0u8; 16];
+            assert!(crate::host::read_into(twin.ptr as *const u8, &mut after));
+            assert_eq!(after[..8], (start + 8).to_le_bytes());
+            assert_eq!(after[8..12], 392u32.to_le_bytes());
         }
     }
 
@@ -10240,6 +10395,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            LIST_VIEW_SLOTS.with(|range| range.set((start, start + Self::SLOTS as usize * step)));
             Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
         }
     }
@@ -10252,6 +10408,9 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    /// The CPU addresses of this thread's [`ListViews`] slots ([`beside`]),
+    /// kept apart so they can be asked while `LIST_VIEWS` is borrowed.
+    static LIST_VIEW_SLOTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.

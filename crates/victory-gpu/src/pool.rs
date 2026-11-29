@@ -39,6 +39,18 @@ fn block_size() -> u64 {
             .unwrap_or(64 << 20)
     })
 }
+
+/// Texture block size (`VICTORY_TEXTURE_BLOCK_MB`, 4..=64 MiB power of two; defaults to `block_size()`).
+fn texture_block_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_BLOCK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb.is_power_of_two() && (4..=64).contains(&mb))
+            .map_or_else(block_size, |mb| mb << 20)
+    })
+}
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -129,7 +141,7 @@ fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usi
     if limit == 0 {
         return 0;
     }
-    let bs = block_size();
+    let bs = texture_block_size();
     match (memory, ripe_ahead) {
         (Some([budget, ..]), Some(ripe_ahead)) => {
             // Ripe::now and Pool::rested share SPARES. Keep the ripe target and the
@@ -353,15 +365,28 @@ struct Pool<B> {
     /// Blocks being made ahead by a thread outside the lock ([`take_from`]),
     /// counted as empty ones so that no two threads make the same one.
     making_ahead: usize,
+    textures: bool,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Self::with_budget(most, &SPARES)
+        Self::with_budget_kind(most, &SPARES, false)
+    }
+
+    const fn new_textures(most: usize) -> Pool<B> {
+        Self::with_budget_kind(most, &SPARES, true)
     }
 
     const fn with_budget(most: usize, budget: &'static AtomicUsize) -> Pool<B> {
-        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, retry_growth_at: 0, making_ahead: 0 }
+        Self::with_budget_kind(most, budget, false)
+    }
+
+    const fn with_budget_kind(most: usize, budget: &'static AtomicUsize, textures: bool) -> Pool<B> {
+        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, retry_growth_at: 0, making_ahead: 0, textures }
+    }
+
+    fn size(&self) -> u64 {
+        if self.textures { texture_block_size() } else { block_size() }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -413,25 +438,28 @@ impl<B: Clone> Pool<B> {
     fn cut(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Option<Option<(usize, u64)>> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        let bs = block_size();
+        let bs = self.size();
         if len == 0 || len > if ripe.ahead > 0 { bs } else { bs / 2 } {
             return None;
         }
         self.rested(now);
         let mut found = None;
-        // The fullest block with room first ([`fullest_first`]), else the
-        // first one with room.
+        // Blocks in use first, empty ones after, so empty ahead blocks are not
+        // consumed prematurely while existing blocks have free pieces.
         let mut order: Vec<usize> = (0..self.blocks.len()).collect();
         if fullest_first() {
             order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
         }
-        for i in order {
-            if let Some(block) = self.blocks[i].as_mut()
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        'look: for empty in [false, true] {
+            for &i in &order {
+                if let Some(block) = self.blocks[i].as_mut()
+                    && ripe.is(block)
+                    && block.free.whole(bs) == empty
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break 'look;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -469,7 +497,7 @@ impl<B: Clone> Pool<B> {
     /// Whether a block is to be made ahead: fewer are empty (or being made)
     /// than are wanted.
     fn short_ahead(&self, now: u64, ripe: Ripe) -> bool {
-        let bs = block_size();
+        let bs = self.size();
         ripe.ahead > 0
             && self.may_grow(now)
             && self.blocks.iter().flatten().filter(|b| b.free.whole(bs)).count() + self.making_ahead < ripe.ahead
@@ -499,7 +527,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        let bs = block_size();
+        let bs = self.size();
         self.blocks[i] = Some(Block { memory, free: Ranges::new(bs), used_to: 0, made, since: crate::host::now_ms(), held: 0 });
         self.free_bytes += bs;
         i
@@ -516,7 +544,7 @@ impl<B: Clone> Pool<B> {
     }
 
     fn reclaim_collecting(&mut self, now: u64, limit: usize, sweep: bool) -> Vec<B> {
-        let bs = block_size();
+        let bs = self.size();
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -563,7 +591,7 @@ impl<B: Clone> Pool<B> {
 
     /// What the blocks hold now, for [`stats`].
     fn census(&self) -> Census {
-        let bs = block_size();
+        let bs = self.size();
         let mut c = Census::default();
         for block in self.blocks.iter().flatten() {
             c.blocks += 1;
@@ -589,7 +617,7 @@ impl<B: Clone> Pool<B> {
     /// half, a half to three quarters, and more.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     fn fullness(&self) -> [u64; 4] {
-        let bs = block_size();
+        let bs = self.size();
         let mut n = [0u64; 4];
         for block in self.blocks.iter().flatten() {
             n[((block.held * 4 / bs) as usize).min(3)] += 1;
@@ -632,10 +660,10 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new_textures(SPARE_KEPT));
 /// Blocks of their own for the textures placed at multiples of 4 KiB
 /// ([`small_placement`], [`small_apart`]).
-static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new_textures(SPARE_KEPT));
 
 /// Whether the textures placed at multiples of 4 KiB are cut from blocks of
 /// their own, never beside a texture of 64 KiB multiples
@@ -781,10 +809,9 @@ pub(crate) fn texture_widest_free() -> u64 {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    let mb = block_size() >> 20;
     [
-        (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * mb,
-        lock(&STAGING).blocks() as u64 * mb,
+        (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * (texture_block_size() >> 20),
+        lock(&STAGING).blocks() as u64 * (block_size() >> 20),
     ]
 }
 
@@ -856,7 +883,7 @@ fn stats() {
          1 MiB ({} MB), {} to 4 MiB ({} MB), {} larger ({} MB); {} of them could lie at multiples of 4 KiB and would hold {} MB where \
          they hold {} MB",
         c.blocks,
-        mb(c.blocks * block_size()),
+        mb(c.blocks * texture_block_size()),
         mb(HELD.load(Ordering::Relaxed)),
         live.iter().map(|l| l[0]).sum::<u64>(),
         mb(c.free),
@@ -1221,10 +1248,14 @@ pub(crate) unsafe fn texture(
     // each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
+    d.Alignment = if small_placement() && small_alignment_might_fit(&d) {
+        u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)
+    } else {
+        0
+    };
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    if d.Alignment != 0 && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
         d.Alignment = 0;
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
@@ -1247,7 +1278,7 @@ pub(crate) unsafe fn texture(
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: block_size(),
+            SizeInBytes: texture_block_size(),
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::fresh(1),
@@ -1280,7 +1311,7 @@ pub(crate) unsafe fn texture(
             {
                 crate::book::made(&made, || "a texture in a block".into());
                 where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, block_size());
+                crate::book::block(&heap, &made, piece.start, texture_block_size());
                 crate::book::note(made.as_raw() as usize, || {
                     let block = lock(pool).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
@@ -1453,6 +1484,26 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         CpuBuffer::Shared => "a shared buffer in a block".into(),
     });
     Some((made, data.cast()))
+}
+
+/// Rule out descriptions that cannot use 4 KiB placement alignment (PR #158).
+fn small_alignment_might_fit(d: &D3D12_RESOURCE_DESC) -> bool {
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        || d.SampleDesc.Count != 1
+        || d.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
+        || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    {
+        return false;
+    }
+    let Some((bytes, block)) = crate::resource::element(d.Format.0 as u32) else {
+        return true;
+    };
+    d.Width
+        .div_ceil(block)
+        .checked_mul(u64::from(d.Height).div_ceil(block))
+        .and_then(|blocks| blocks.checked_mul(bytes))
+        .is_some_and(|minimum| minimum <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64)
 }
 
 #[cfg(test)]

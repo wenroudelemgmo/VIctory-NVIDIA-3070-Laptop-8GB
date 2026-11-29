@@ -1141,3 +1141,72 @@ fn divergent_broadcast_quad_read_is_guarded() {
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
 }
+
+#[test]
+fn force_unnormalized_checks_constant_and_mixed_sampler_phis() {
+    use super::force_unnormalized;
+    use crate::resource::Source;
+    let norm = Source::Constant(vec![0x0000_0092, 0x00FF_F000, 0x0400_0000, 0]);
+    let unorm = Source::Constant(vec![0x0000_8092, 0x00FF_F000, 0x0400_0000, 0]);
+    assert_eq!(force_unnormalized(&norm).unwrap(), Some(false));
+    assert_eq!(force_unnormalized(&unorm).unwrap(), Some(true));
+
+    let same_phi = Source::Phi {
+        block: 1,
+        args: vec![unorm.clone(), unorm.clone()],
+    };
+    assert_eq!(force_unnormalized(&same_phi).unwrap(), Some(true));
+
+    let mixed_phi = Source::Phi {
+        block: 1,
+        args: vec![norm, unorm],
+    };
+    let err = force_unnormalized(&mixed_phi).unwrap_err();
+    assert!(err.contains("unnormalized"), "unexpected error: {err}");
+}
+
+#[test]
+fn unnormalized_sample_d_scales_coordinates_and_gradients() {
+    // Texture descriptor table at s[0:1], immediate sampler in s[8:11],
+    // `image_sample_d` with result kept live by `ds_write_b32`.
+    let make_program = |sampler0: u32, unorm_bit: bool| {
+        let mut w = vec![
+            0xBE84_0300,
+            0xBE85_0380, // s[4:5] = s0 (table; s5 = 0)
+            0xF40C_0302,
+            0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0x0
+            0xBE88_03FF,
+            sampler0,    // s_mov_b32 s8, sampler0
+            0xBE89_03FF,
+            0x00FF_F000, // s9
+            0xBE8A_03FF,
+            0x0400_0000, // s10
+            0xBE8B_0380, // s11 = 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v0 = 0
+            0x7E02_0280, // v1 = 0
+            0x7E04_0280, // v2 = 0
+            0x7E06_0280, // v3 = 0
+            0x7E08_0280, // v4 = 0
+            0x7E0A_0280, // v5 = 0
+            if unorm_bit { 0xF088_1F08 } else { 0xF088_0F08 },
+            0x0043_0800, // image_sample_d v[8:11], v[0:5], s[12:19], s[8:11]
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xD834_0000,
+            0x0000_0800, // ds_write_b32 v0, v8
+            S_ENDPGM,
+        ];
+        w.shrink_to_fit();
+        w
+    };
+    let (layout, used) = texture_tables();
+
+    let norm = lower_with(&make_program(0x0092, false), layout.clone(), used.clone()).unwrap();
+    assert_eq!(norm.unnormalized_scales, 0);
+
+    let inst_unorm = lower_with(&make_program(0x0092, true), layout.clone(), used.clone()).unwrap();
+    assert_eq!(inst_unorm.unnormalized_scales, 6);
+
+    let samp_unorm = lower_with(&make_program(0x8092, false), layout, used).unwrap();
+    assert_eq!(samp_unorm.unnormalized_scales, 6);
+}

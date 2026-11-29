@@ -536,12 +536,17 @@ fn windows() -> bool {
 /// were declared to write since the pass ([`HostList::batch_written`])
 /// opens a new one. After a shader that stores by address (it may write
 /// anywhere) the batch ends as with 2.
+///
+/// `VICTORY_INDIRECT_BATCH=4` keeps a batch across a storing program only
+/// when its writes are proven to go through views declared by this bind
+/// (Mandy 120ffc2a4). An overlapping argument is clamped behind its writer.
 pub(crate) fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
         Ok("2") => 2,
         Ok("3") => 3,
+        Ok("4") => 4,
         _ => 1,
     })
 }
@@ -636,6 +641,8 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// This bind left a buffer UAV's writes unaccounted for in the batch log.
+    batch_untracked: bool,
     /// Nothing that writes through shaders, copies or clears was recorded
     /// in this host list since its last full wait ([`quiet_waits`]).
     quiet: bool,
@@ -2100,8 +2107,8 @@ impl State {
         self.targets_synced = false;
         self.last_depth_state = 0;
         self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
+        let mut views = Few::<_, 8>::default();
+        let mut keys = Few::<_, 8>::default();
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
@@ -2146,10 +2153,12 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record.key(), desc))
         });
-        let now = (keys, dsv.as_ref().map(|&(texture, key, _)| (texture.as_raw() as usize, key)));
+        let depth_key = dsv.as_ref().map(|&(texture, key, _)| (texture.as_raw() as usize, key));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
-            && self.host_targets.as_ref().is_some_and(|bound| bound.keys == now)
+            && self.host_targets.as_ref().is_some_and(|bound| {
+                bound.keys.0.as_slice() == &*keys && bound.keys.1 == depth_key
+            })
         {
             return;
         }
@@ -2160,7 +2169,7 @@ impl State {
                 None => (w, h),
             });
         };
-        for &(texture, ref desc) in &views {
+        for &(texture, ref desc) in views.iter() {
             if let Some(t) = texture
                 && let Some(b) = rtv_bounds(t, desc.as_ref())
             {
@@ -2173,8 +2182,8 @@ impl State {
         let bounds_changed = self.target_bounds != bounds;
         self.target_bounds = bounds;
         let bound = BoundTargets {
-            keys: now,
-            colour: views.into_iter().map(|(texture, desc)| (texture.cloned(), desc)).collect(),
+            keys: (keys.to_vec(), depth_key),
+            colour: views.iter().map(|&(texture, desc)| (texture.cloned(), desc)).collect(),
             depth: dsv.map(|(texture, _, desc)| (texture.clone(), desc)),
         };
         bound.restore(list, host);
@@ -2736,6 +2745,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("bind.heaps_root_pso", &mut mark);
+        self.batch_untracked = false;
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -4764,7 +4774,7 @@ impl State {
             let access = self.barstat_access(p, true);
             self.bar.dispatch(access, false);
         }
-        self.buffers_written();
+        self.buffers_written(p);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on(role)
@@ -4808,7 +4818,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, REFLECTIONS, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -4875,7 +4885,9 @@ impl State {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::Alpha => ALPHA,
             Role::Miss => MISS_LIGHT,
+            Role::ReflectHistory => REFLECTIONS,
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -5050,7 +5062,7 @@ impl State {
                 }
                 plain
             }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::Alpha | Role::ReflectHistory => image,
         };
         // The rays' image alone, for a miss program whose tables hold no depth
         // of the picture (`crate::ambient::without_depth`).
@@ -5106,7 +5118,7 @@ impl State {
             return bound;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve | Role::ReflectHistory) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // The miss program's image is of half the picture's size, its depth
         // (32-bit) of the whole.
@@ -5129,7 +5141,7 @@ impl State {
             }
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+        if of.Format.0 != format || !sizes || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             // The image is the rays', the depth found is not the picture's.
             if without_depth(&of, image) {
@@ -5538,16 +5550,16 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) -> bool {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
+            return false;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
         let Some(heap) = self.heap_of(handle) else {
-            return;
+            return false;
         };
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
-            return;
+            return false;
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TableEntries, 1);
@@ -5573,7 +5585,7 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TableEntriesSame, 1);
-                return;
+                return true;
             }
         }
         let depth_before = TESTED_DEPTH.get();
@@ -5593,7 +5605,7 @@ impl State {
                 host.make_again(index);
                 match host.mirror(index, handle, true) {
                     Some(again) => view = again,
-                    None => return,
+                    None => return false,
                 }
                 crate::shadow::GROWN[2].fetch_add(1, Ordering::Relaxed);
             }
@@ -5620,8 +5632,12 @@ impl State {
                     }
                 });
             }
-        } else if key.is_some() {
-            TESTED_DEPTH.set(depth_before);
+            true
+        } else {
+            if key.is_some() {
+                TESTED_DEPTH.set(depth_before);
+            }
+            false
         }
     }
 
@@ -5645,6 +5661,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
         let mut fresh = [0u64; 4];
+        let tracked = batches() == 4 && STORES.get();
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
@@ -5658,6 +5675,9 @@ impl State {
                 };
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                // Snapshot tables can bind a different view from the
+                // one in the title's records. Close the batch for these.
+                self.batch_untracked |= tracked && group.has_uav;
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -5665,7 +5685,10 @@ impl State {
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+                let u = &group.entries[e];
+                if !self.table_entry(list, u, compute) && tracked && u.kind == ResourceType::Uav {
+                    self.batch_untracked = true;
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -6327,12 +6350,27 @@ impl State {
 
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
-    fn buffers_written(&mut self) {
+    fn buffers_written(&mut self, p: &HostPipeline) {
         self.quiet = false;
+        if batches() == 4 && self.batch.is_some() && !self.batch_can_follow(p) {
+            self.batch = None;
+            return;
+        }
         match &mut self.batch {
             Some(batch) if batches() >= 2 => batch.wrote = true,
             batch => *batch = None,
         }
+    }
+
+    fn batch_can_follow(&self, p: &HostPipeline) -> bool {
+        !self.batch_untracked
+            && !crate::pipeline::is_builder(self.pipeline as This)
+            && p.stages.iter().all(|stage| {
+                let t = stage.translated();
+                !t.stores || (t.stores_bound
+                    && !t.host.root_srvs.contains(&victory_shader::emit::SLOT_STRIDES)
+                    && (stage.root_uavs.is_empty() || crate::pipeline::host::bounded_root_srvs()))
+            })
     }
 
     /// `VICTORY_BARRIER_STATS`: what a dispatch of `p` touches, from its bindings (`None`: not known).
@@ -6418,7 +6456,13 @@ impl State {
             self.bar.other_work();
         }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            if self.batch.is_some() && batches() == 4 && p.is_some_and(|p| self.batch_can_follow(p)) {
+                if let Some(batch) = &mut self.batch {
+                    batch.wrote = true;
+                }
+            } else {
+                self.batch = None;
+            }
         }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().writes)) {
             self.quiet = false;
@@ -6460,7 +6504,7 @@ impl State {
     pub(crate) fn synced(&mut self) {
         self.targets_synced = false;
         self.last_depth_state = 0;
-        if self.batch.as_ref().is_some_and(|b| b.wrote && (batches() != 3 || b.anywhere)) {
+        if self.batch.as_ref().is_some_and(|b| b.wrote && (batches() < 3 || b.anywhere)) {
             self.batch = None;
         }
     }
@@ -6488,7 +6532,7 @@ impl State {
         if kind != DISPATCH {
             self.synced();
         }
-        if batches() == 3 && self.batch.is_some() && list.batch_written(arguments, len) {
+        if batches() >= 3 && self.batch.is_some() && list.batch_written(arguments, len) {
             self.batch = None;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BatchArgsWritten, 1);
@@ -6508,7 +6552,7 @@ impl State {
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
-        if batches() == 3 {
+        if batches() >= 3 {
             list.batch_opened();
         }
         Some((scratch, at, SLOT, true))
@@ -6838,21 +6882,23 @@ impl State {
                 });
                 self.bar.dispatch(access, true);
             }
-            self.buffers_written();
+            self.buffers_written(p);
         } else {
             self.drew(Some(p));
         }
-        // The stand-in for reflections after the program that gives rays
-        // that found nothing the sky (`crate::ambient`, `Role::Miss`): the
-        // execution held back is recorded first. (Not after one joined to
-        // the run before: the tables noted are another program's.)
+        // Record a held indirect dispatch before its light pass. The packed
+        // history guard follows CS_UpdateHistory here as well as on Dispatch.
         if kind == DISPATCH
             && !joined
-            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::Alpha | crate::ambient::Role::ReflectHistory)) =
+                p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on(role)
         {
             unsettle_indirect(list);
             if self.ambient(list, p, role) {
+                if role == crate::ambient::Role::ReflectHistory {
+                    once!("the reflections' history guard followed an indirect dispatch");
+                }
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }

@@ -295,6 +295,34 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// The thread that prepares submissions stood with it in the line
+    /// ([`Recording::hurry`]).
+    hurried: AtomicBool,
+}
+
+/// Whether a recording was ever hurried: from then on the threads that
+/// translate look through [`READY`] for a hurried one first.
+static EVER_HURRIED: AtomicBool = AtomicBool::new(false);
+/// Since the last line of the log: recordings hurried, and the times a thread
+/// that translates was raised above normal for one ([`hurry_on`]).
+static HURRIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether what the thread that prepares submissions stands at is translated
+/// first, and above normal priority while it is (`VICTORY_HURRY`, on unless
+/// `0`: in turn, as before; `VICTORY_AB` can flip it while the title runs).
+pub(crate) fn hurry_on() -> bool {
+    crate::toggled!("VICTORY_HURRY")
+}
+
+/// The calling thread, one that translates, runs above normal (`on`) or at
+/// normal priority again, as these threads otherwise do ([`hurry_on`]).
+fn above_normal(on: bool) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    // SAFETY: the calling thread's own priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
 }
 
 #[derive(Default)]
@@ -326,7 +354,21 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            hurried: AtomicBool::new(false),
         }
+    }
+
+    /// The thread that prepares submissions stands with this in the line:
+    /// what is ready of it is translated before other recordings', and the
+    /// thread that translates it runs above normal until it leaves it
+    /// ([`hurry_on`]). Only that thread calls this.
+    pub(crate) fn hurry(&self) {
+        if self.done() || self.hurried.load(Relaxed) {
+            return;
+        }
+        self.hurried.store(true, Release);
+        EVER_HURRIED.store(true, Release);
+        HURRIED[0].fetch_add(1, Relaxed);
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -346,9 +388,17 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Translates what there is.
-    fn run(&self) {
+    /// Translates what there is. `raised`: the calling thread runs above
+    /// normal for a hurried recording ([`hurry_on`]); it is raised here once
+    /// this one is hurried, also while it is at it, and set back by the caller
+    /// when this returns.
+    fn run(&self, raised: &mut bool) {
         loop {
+            if !*raised && self.hurried.load(Relaxed) {
+                *raised = true;
+                above_normal(true);
+                HURRIED[1].fetch_add(1, Relaxed);
+            }
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
@@ -487,6 +537,17 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// The next recording for a thread that translates: the first hurried one
+/// in [`READY`], once there was one ([`hurry_on`]); else the oldest.
+fn take_ready(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
+    let hurried = if EVER_HURRIED.load(Relaxed) {
+        ready.iter().position(|r| r.hurried.load(Relaxed))
+    } else {
+        None
+    };
+    hurried.and_then(|i| ready.remove(i)).or_else(|| ready.pop_front())
+}
+
 fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
     for i in 0..threads {
@@ -497,15 +558,20 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
+                        match take_ready(&mut ready) {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
                     }
                 };
                 crate::timeline::point("recording dequeued", std::sync::Arc::as_ptr(&recording) as u64);
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                // (In this thread's own frame: no thread-local for it.)
+                let mut raised = false;
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run(&mut raised))).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
+                }
+                if raised {
+                    above_normal(false);
                 }
             }
         };
@@ -538,8 +604,9 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let [hurried, raised] = [0, 1].map(|i| HURRIED[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={}); repeated state calls left out {:.0}",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={}); repeated state calls left out {:.0}; hurried {hurried:.1}, a thread raised for them {raised:.1} times (VICTORY_HURRY={})",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -549,7 +616,8 @@ pub(crate) fn line(frames: f64) {
         s[4] * frames,
         s[5] / 1000.0,
         in_order(),
-        REPEATS.swap(0, Relaxed) as f64 / frames
+        REPEATS.swap(0, Relaxed) as f64 / frames,
+        u8::from(hurry_on())
     );
     #[cfg(feature = "diagnostics")]
     if repeat::on() {
@@ -1403,7 +1471,8 @@ mod tests {
                     match next {
                         Some(r) => {
                             std::thread::sleep(std::time::Duration::from_millis(20));
-                            r.run();
+                            let mut raised = false;
+                            r.run(&mut raised);
                         }
                         None if stop.load(Acquire) => break,
                         None => {}
@@ -1532,5 +1601,35 @@ mod tests {
         std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    /// A recording the line stands with is hurried, once; one translated to
+    /// its end is not.
+    #[test]
+    fn a_recording_is_hurried_once_and_not_when_done() {
+        let waited = Recording::new(0);
+        let before = HURRIED[0].load(Relaxed);
+        waited.hurry();
+        waited.hurry();
+        assert_eq!(HURRIED[0].load(Relaxed) - before, 1);
+        assert!(waited.hurried.load(Relaxed) && EVER_HURRIED.load(Relaxed));
+        let done = Recording::new(0);
+        done.done.store(true, Release);
+        done.hurry();
+        assert!(!done.hurried.load(Relaxed));
+    }
+
+    /// Once a recording was hurried, a thread that translates takes the first
+    /// hurried one before those ahead of it, and the others in their order.
+    #[test]
+    fn a_hurried_recording_is_taken_first() {
+        let [first, second, waited] = [0; 3].map(|_| Arc::new(Recording::new(0)));
+        // (As `Recording::hurry` marks it, without its count.)
+        waited.hurried.store(true, Release);
+        EVER_HURRIED.store(true, Release);
+        let mut ready = VecDeque::from([first.clone(), second.clone(), waited.clone()]);
+        let order: Vec<Arc<Recording>> = std::iter::from_fn(|| take_ready(&mut ready)).collect();
+        let at = |r: &Arc<Recording>| order.iter().position(|o| Arc::ptr_eq(o, r));
+        assert_eq!([at(&waited), at(&first), at(&second)], [Some(0), Some(1), Some(2)]);
     }
 }

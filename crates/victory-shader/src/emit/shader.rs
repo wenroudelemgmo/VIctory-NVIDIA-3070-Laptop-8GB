@@ -255,6 +255,28 @@ pub fn constants_raw() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Without raw twins (`raw_views() == 0` on capped view heaps like NVIDIA) and with
+/// [`constants_raw`], read table constant buffers as raw bytes through their own slot
+/// (`VICTORY_PORT_CBV_SLOT=0` disables).
+pub fn constants_own_slot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    constants_raw() && raw_views() == 0 && *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV_SLOT").map_or(true, |v| v.trim() != "0"))
+}
+
+thread_local! {
+    pub(crate) static CONSTANT_SITES: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+pub static CONSTANT_READS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub fn take_constant_sites() -> (u32, u32) {
+    let (raw, kept) = CONSTANT_SITES.replace((0, 0));
+    if raw > 0 && kept > 0 {
+        CONSTANT_READS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    (raw, kept)
+}
+
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]

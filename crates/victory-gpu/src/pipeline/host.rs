@@ -660,15 +660,17 @@ impl HostPipeline {
             super::samplers::primed_places(&all)
         };
         let _samplers = super::library::with_static_samplers(!samplers.is_empty(), places.as_deref());
-        let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+        let dxil = |i: usize| {
+            stages.get(i).and_then(|(s, _)| s.translated()).map_or(&[][..], |t| t.host.dxil.as_slice())
         };
+        let bytecode = |bytes: &[u8]| {
+            if bytes.is_empty() {
+                D3D12_SHADER_BYTECODE::default()
+            } else {
+                D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() }
+            }
+        };
+        let code = |i| bytecode(dxil(i));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -676,7 +678,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::library::name("compute", &root_blob, &[dxil(0)], "");
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
@@ -735,8 +737,8 @@ impl HostPipeline {
             let mesh_shader = &stages[0].0;
             let linked_ms;
             let linked_ps;
-            let mut ms = code(0);
-            let mut ps = code(1);
+            let mut ms = dxil(0);
+            let mut ps = dxil(1);
             if mesh_shader.translated()?.mesh_requires_link {
                 use crate::shader_cache::{linked_shader, MeshLink};
                 linked_ps = stages
@@ -754,22 +756,18 @@ impl HostPipeline {
                 linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
                     .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
                     .ok()?;
-                let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: bytes.as_ptr().cast(),
-                    BytecodeLength: bytes.len(),
-                };
-                ms = bytecode(&linked_ms.dxil);
+                ms = linked_ms.dxil.as_slice();
                 if let Some(shader) = &linked_ps {
-                    ps = bytecode(&shader.dxil);
+                    ps = shader.dxil.as_slice();
                 }
             }
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&ms), &code_bytes(&ps)],
+                &[ms, ps],
                 &state,
             );
-            let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, bytecode(ms), bytecode(ps), g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
@@ -844,13 +842,13 @@ impl HostPipeline {
             Some(gs) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[dxil(0), dxil(1), &gs[..]],
                 &state,
             ),
             None => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[dxil(0), dxil(1)],
                 &state,
             ),
         };
@@ -1103,15 +1101,6 @@ fn mesh_pipeline(
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
-}
-
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
 /// Whether host pipelines with identical root-signature descriptions on the
@@ -1910,6 +1899,7 @@ mod tests {
             tables: crate::draw::TablePlan::new(&[], &[]),
             stores,
             stores_by_address: false,
+            stores_bound: false,
             writes: stores,
             picks: Default::default(),
         }));

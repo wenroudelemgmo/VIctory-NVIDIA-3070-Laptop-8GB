@@ -63,6 +63,9 @@
 //! right after that program, the same estimate taken along the reflected
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
+//! `VICTORY_REFLECT_MOST=<multiple>` caps the packed history after
+//! `CS_UpdateHistory`, including indirect dispatches. Zero or unset leaves
+//! the history alone.
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -86,6 +89,10 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Filters the light of transparent surfaces and particles (`CS_SpatialFilterAlpha`).
+    Alpha,
+    /// Keeps the packed reflection history (`CS_UpdateHistory`).
+    ReflectHistory,
 }
 
 /// The program's part in this, by its name in the container.
@@ -97,6 +104,10 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
+    } else if has(b"CS_UpdateHistory_") {
+        Some(Role::ReflectHistory)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -120,6 +131,10 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where `CS_SpatialFilterAlpha` writes the light of transparent surfaces and particles.
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
+/// The packed R9G9B9E5 history UAV (R32_UINT), as used by Leonida ce55bf1c0.
+pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -157,7 +172,10 @@ fn set() -> Set {
 /// pipelines).
 pub(crate) fn on(role: Role) -> bool {
     let set = set();
-    if set == Set::Off && specular().is_none() {
+    if role == Role::ReflectHistory {
+        return matches!(set, Set::Estimate(_)) && reflect_most() > 0.0 && !crate::pipeline::builder_runs();
+    }
+    if set == Set::Off && specular().is_none() && alpha() == 0.0 {
         return false;
     }
     let builder = crate::pipeline::builder_runs();
@@ -271,6 +289,21 @@ fn specular() -> Option<Specular> {
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
 }
 
+fn reflect_most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    let cap = *SET.get_or_init(|| {
+        std::env::var("VICTORY_REFLECT_MOST").ok()
+            .and_then(|text| text.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_REFLECT_MOST") {
+        return if !on { 0.0 } else if cap > 0.0 { cap } else { 0.5 };
+    }
+    cap
+}
+
 /// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
 /// title's own lighting put there, not of the stand-in's too.
 ///
@@ -297,6 +330,15 @@ fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+    })
+}
+
+/// Bounds transparent-surface/particle volume light indoors (`VICTORY_AMBIENT_ALPHA=<multiple>`; 0: off).
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_default();
         set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
     })
 }
@@ -551,8 +593,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
-RWTexture2D<uint> light : register(u0);
+#if defined(RAISE) || defined(REFLECT_HISTORY)
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
@@ -565,6 +606,29 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#endif
+
+#ifdef REFLECT_HISTORY
+RWTexture2D<uint> history : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void guard_reflection_history(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    history.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float3 c = unpack(history[at.xy]);
+    float y = dot(c, LUMA);
+    float peak = max(c.r, max(c.g, c.b));
+    c = lerp(c, y.xxx, saturate((peak / max(y, 1e-6) - 2.0) * 0.5));
+    // This entry point uses the otherwise unused air word as the multiplier.
+    float cap = air * max(dot(cells[CELLS].rgb, LUMA), 0.05);
+    if (y > cap) c *= cap / y;
+    history[at.xy] = pack(c);
+}
+#endif
+
+#ifdef RAISE
+RWTexture2D<uint> light : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -696,6 +760,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    reflect_history: Option<ID3D12PipelineState>,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
@@ -739,6 +804,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     };
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let reflect_history = pipeline("REFLECT_HISTORY", s!("guard_reflection_history"))
+        .inspect_err(|e| tracing::warn!(error = %e, "could not build the reflections' history guard"))
+        .ok();
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
@@ -752,6 +820,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        reflect_history,
         bound,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
@@ -1132,6 +1201,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let (level, constant) = match (role, set(), specular()) {
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
+        (Role::Alpha, _, _) if alpha() > 0.0 => (0.0, 0.0),
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
         (_, Set::Off, _) => return false,
         (_, Set::Estimate(level), _) => (level, 0.0f32),
@@ -1147,6 +1217,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
+        return false;
+    }
+    let history_cap = if role == Role::ReflectHistory {
+        let cap = reflect_most();
+        if cap == 0.0 || constant > 0.0 || pass.reflect_history.is_none() {
+            return false;
+        }
+        cap
+    } else {
+        0.0
+    };
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -1168,7 +1250,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[MOST] = most.to_bits();
-    words[10] = air().to_bits();
+    words[10] = match role {
+        Role::Alpha => alpha(),
+        Role::ReflectHistory => history_cap,
+        _ => air(),
+    }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
@@ -1180,7 +1266,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.depth);
+        if role != Role::ReflectHistory {
+            l.SetComputeRootDescriptorTable(1, views.depth);
+        }
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
@@ -1195,7 +1283,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air | Role::Alpha => {
+                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
+            }
+            Role::ReflectHistory => {
+                if let Some(pso) = &pass.reflect_history {
+                    run(pso, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
+            }
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
@@ -1459,6 +1554,9 @@ mod tests {
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+        assert_eq!(role(b"..indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped.."), Some(Role::Alpha));
+        assert_eq!(role(b"..CS_UpdateHistory_1234_Wrapped.."), Some(Role::ReflectHistory));
+        assert_eq!(role(b"..CS_VarianceFilterAlpha_b92710bc_Wrapped.."), None);
     }
 
     /// In dark interiors or menus, the near air cap must not exceed the local
