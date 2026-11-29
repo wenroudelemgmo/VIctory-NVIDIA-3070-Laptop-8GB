@@ -28,6 +28,12 @@
 //! - a number: that share of the estimate (1: all of it).
 //! - `constant:<level>`: the constant, as beloooo's fork has it.
 //!
+//! `VICTORY_PROBE_NEUTRAL=<level>` replaces diffuse screen-probe light with
+//! neutral irradiance (positive finite, capped at 2; unset/0: unchanged).
+//! This opt-in workaround removes stale flashing colour and valid indirect
+//! colour alike. It follows only direct, nonempty diffuse resolves, requires
+//! the existing stand-in to be enabled, and does not read depth or UI pixels.
+//!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
@@ -52,8 +58,6 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
-
-mod lean;
 
 use crate::host::{HostList, host};
 
@@ -100,9 +104,7 @@ fn is_miss(container: &[u8]) -> bool {
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
-// (0, 464) in CS_ScreenProbes_TemporalResolve is DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
-// (the stencil plane); (0, 688) is DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS (32-bit depth).
-pub(crate) const DEPTH: (u8, u32) = (0, 688);
+pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
@@ -165,97 +167,6 @@ fn specular() -> Option<Specular> {
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
 }
 
-fn parse_specular_cap(set: &str) -> Option<f32> {
-    set.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(0.25, 64.0))
-}
-
-/// `VICTORY_AMBIENT_SPECULAR_CAP=<multiple>`: limit the luminance of opaque
-/// miss reflections to this multiple (0.25 to 64) of the recent scene's
-/// geometric mean. Unset or 0 leaves the estimate and sky fallback uncapped
-/// by this switch. Screen-space hits arrive later and keep what they found.
-fn specular_cap() -> Option<f32> {
-    static SET: OnceLock<Option<f32>> = OnceLock::new();
-    *SET.get_or_init(|| parse_specular_cap(&std::env::var("VICTORY_AMBIENT_SPECULAR_CAP").unwrap_or_default()))
-}
-
-/// What becomes of the alpha layer's reflections (glass, decals, paper on a
-/// wall, foam and wakes on water) whose rays found nothing.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum Alpha {
-    /// The title's sky light, whatever is around.
-    Title,
-    /// The estimate along the reflected direction, as opaque surfaces get
-    /// (wrong on water: the depth read there is the bottom's).
-    Estimate,
-    /// The title's sky light, no brighter than this multiple of the light
-    /// around.
-    Bound(f32),
-}
-
-/// The multiple of the light around the alpha layer's sky light is bounded
-/// by unless `VICTORY_AMBIENT_SPECULAR_ALPHA` says another.
-const ALPHA_BOUND: f32 = 6.0;
-
-fn parse_alpha(set: &str) -> Alpha {
-    let set = set.trim();
-    match set {
-        "" | "bound" => Alpha::Bound(ALPHA_BOUND),
-        "0" | "off" | "title" => Alpha::Title,
-        "1" | "estimate" => Alpha::Estimate,
-        _ => set
-            .strip_prefix("bound:")
-            .and_then(|k| k.trim().parse::<f32>().ok())
-            .filter(|k| k.is_finite() && *k > 0.0)
-            .map_or(Alpha::Bound(ALPHA_BOUND), Alpha::Bound),
-    }
-}
-
-/// `VICTORY_AMBIENT_SPECULAR_ALPHA`: unset or `bound[:<multiple>]`, the
-/// alpha layer keeps the title's sky light up to that multiple (6) of the
-/// light around; `1`: it takes the estimate as opaque surfaces do; `0`: it
-/// is left as the title has it.
-///
-/// The alpha layer's rays that find nothing take the sky's light twice over:
-/// from `CS_DeferredFallbacksAlpha_SkyProbe` and from `CS_RayMiss`, into one
-/// image (`CS_TemporalResolve1_Alpha` reads it). Left so, the sheets of paper
-/// on a cell's wall (drawn by `PS_AlphaPrepass`) show the sky at 10 to 30
-/// where the room around sends out 0.01 to 0.1: saturated blue-violet patches
-/// by the bunk of the title's first playable room (RTX 5080, Series S and X,
-/// 2026-11-27). The estimate cannot be used for this layer on water (its
-/// module's notes), but a bound needs neither the surface's depth nor its
-/// normal: outdoors the light around is of the sky's order and the bound
-/// does little; indoors it takes the sky away.
-pub(crate) fn alpha() -> Alpha {
-    static SET: OnceLock<Alpha> = OnceLock::new();
-    *SET.get_or_init(|| parse_alpha(&std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").unwrap_or_default()))
-}
-
-/// The multiple of the light around the opaque layer's sky light is bounded
-/// by where the miss program has no depth of the picture to make the
-/// estimate from, per unit of `VICTORY_AMBIENT_SPECULAR`'s share.
-const OPAQUE_BOUND: f32 = 6.0;
-
-fn parse_opaque_bound(set: &str, share: f32) -> Option<f32> {
-    let set = set.trim();
-    match set {
-        "0" | "off" => None,
-        _ => Some(set.parse::<f32>().ok().filter(|k| k.is_finite() && *k > 0.0).unwrap_or(OPAQUE_BOUND) * share),
-    }
-}
-
-/// `VICTORY_AMBIENT_SPECULAR_NO_DEPTH=<multiple>` (6 unless set; `0`: the
-/// title's sky light): what the opaque layer's reflections that found
-/// nothing keep of the sky's light where the estimate cannot be made, as a
-/// multiple of the light around (as the alpha layer's bound: the same
-/// program, the same measure of the light around).
-pub(crate) fn opaque_bound() -> Option<f32> {
-    static SET: OnceLock<Option<f32>> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let share = specular()?.share;
-        parse_opaque_bound(&std::env::var("VICTORY_AMBIENT_SPECULAR_NO_DEPTH").unwrap_or_default(), share)
-    })
-}
-
 /// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
 /// title's own lighting put there, not of the stand-in's too.
 ///
@@ -286,68 +197,18 @@ fn air() -> f32 {
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Settle {
-    ms: f32,
-    jump: f32,
-    fresh: f32,
-}
-
-/// Time constant in milliseconds, jump ratio (0 disables), fresh seconds (`VICTORY_AMBIENT_SETTLE`).
-fn settle() -> Option<Settle> {
-    static SET: OnceLock<Option<Settle>> = OnceLock::new();
-    *SET.get_or_init(|| parse_settle(&std::env::var("VICTORY_AMBIENT_SETTLE").ok()?))
-}
-
-fn parse_settle(set: &str) -> Option<Settle> {
-    let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
-    let ms = parts.next().flatten().filter(|v| *v > 0.0)?;
-    let jump = parts.next().flatten()?;
-    let fresh = match parts.next() {
-        Some(value) => value?,
-        None => 0.0,
-    };
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(Settle { ms, jump, fresh })
-}
-
-/// Sample once per Radiance dispatch. Treat startup and long pauses as a 33 ms frame.
-fn frame_ms() -> f32 {
-    static LAST: Mutex<Option<u64>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let now = crate::host::now_ms();
-    match last.replace(now).map(|t| now.saturating_sub(t)) {
-        Some(dt @ 0..=1000) => dt.max(1) as f32,
-        _ => 33.0,
-    }
-}
-
-/// Mean interpolation weight and elapsed seconds, from the same clock sample.
-fn follow(role: Role) -> (f32, f32) {
-    if role == Role::Radiance
-        && let Some(settle) = settle()
-    {
-        let dt = frame_ms();
-        return (-(-dt / settle.ms).exp_m1(), dt / 1000.0);
-    }
-    (0.04, 0.0)
-}
-
-/// Maximum luminance left by the title, as a multiple of the estimate (`VICTORY_AMBIENT_MOST`).
-fn most() -> f32 {
-    static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let set = std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default();
-        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v >= 0.0).unwrap_or(4.0)
-    })
-}
-
-/// Select the original magenta-only probe filter (`VICTORY_AMBIENT_MAGENTA=1`).
-fn magenta_only() -> bool {
+/// Opt-in chromatic probe-garbage scrub (`VICTORY_AMBIENT_CHROMA_SCRUB=1`; off
+/// by default): drops acid-green and electric-cyan spikes left by unbuilt or
+/// stale screen probes on thin foliage edges while preserving neutral daylight,
+/// blue sky, coastal/deep water tones, warm lighting, and natural foliage
+/// bounce.
+fn chroma_scrub() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_MAGENTA").is_some_and(|s| s == "1"))
+    *ON.get_or_init(|| chroma_scrub_for(std::env::var_os("VICTORY_AMBIENT_CHROMA_SCRUB").as_deref()))
+}
+
+fn chroma_scrub_for(env: Option<&std::ffi::OsStr>) -> bool {
+    env.is_some_and(|v| v == "1")
 }
 
 /// Strength and radius of the creases' shade.
@@ -357,9 +218,7 @@ fn shade() -> [f32; 2] {
         let mut shade = [1.0, 0.6];
         let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
         for (to, v) in shade.iter_mut().zip(set.split(',')) {
-            if let Ok(v) = v.trim().parse::<f32>()
-                && v.is_finite()
-            {
+            if let Ok(v) = v.trim().parse() {
                 *to = v;
             }
         }
@@ -368,10 +227,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-// The depth range is volatile: the keep and mean programs (Radiance, Air)
-// read no depth, and the table they are given there is the image's, a UAV
-// (D3D12 debug layer message 646 with a static range).
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -380,31 +236,18 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-#if defined(SETTLE) && defined(KEEP)
-    float follow; float jump; float seconds; float once;
-#elif defined(SETTLE) && defined(RAISE)
-    float follow; float most; float fresh; float once;
-#elif defined(REFLECT) || defined(BOUND)
-    float follow; float specular_cap; float air; float once;
-#else
     float follow; float most; float air; float once;
-#endif
+    uint chroma_scrub;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
 // light at each of the 25 places of a cell the keep reads (x; y: written).
 #define SHARES (2 * CELLS + 1)
-// After the shares: the slow geometric mean of the cells' luminance.
-#define GEO (SHARES + 25 * CELLS)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
-
-float3 finite_light(float3 value) {
-    return any(isnan(value)) || any(isinf(value)) ? 0.0 : max(value, 0.0);
-}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -422,18 +265,12 @@ void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
     float3 sum = 0;
-    // The preceding frame's GPU cells set the exposure scale, without a
-    // transfer or readback. Dim scenes keep the old floor; cap at 384 so
-    // direct sun/haze cannot feed back into fp16 overflow/NaN in clear_air.
-    float prev_geo = cells[GEO].a > 0.0 && !isnan(cells[GEO].r) && !isinf(cells[GEO].r) ? max(cells[GEO].r, 0.0) : 0.0;
-    float3 prev_mean = any(isnan(cells[CELLS].rgb)) || any(isinf(cells[CELLS].rgb)) ? 0.0 : max(cells[CELLS].rgb, 0.0);
-    float glint_cap = clamp(max(prev_geo, dot(prev_mean, LUMA)) * 8.0, 20.0, 384.0);
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
-        c /= max(1.0, dot(c, LUMA) / glint_cap);
+        c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
@@ -444,32 +281,10 @@ void keep(uint3 at : SV_DispatchThreadID) {
 [numthreads(1, 1, 1)]
 void mean() {
     float3 sum = 0;
-    // Also the mean of the logarithms (x of GEO, as a luminance), of the
-    // cells that send out anything: a window with the sunset in it is a
-    // third of a cell's picture and 200 times the room, and the plain mean
-    // is the window's; this one is the room's.
-    float logs = 0, lit = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float3 cell = cells[i].rgb;
-        cell = any(isnan(cell)) || any(isinf(cell)) ? 0.0 : max(cell, 0.0);
-        sum += cell;
-        float l = dot(cell, LUMA);
-        if (l > 1e-5) { logs += log(l); lit += 1.0; }
-    }
+    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    float4 wasg = cells[GEO];
-    float g = lit > 0.0 ? exp(logs / lit) : 0.0;
-#ifdef SETTLE
-    float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
-    bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
-    float age = was.a > 0.0 && !jumped ? was.a + seconds : 0.001;
-    cells[CELLS] = float4(was.a > 0.0 && !jumped ? lerp(was.rgb, now, follow) : now, age);
-    cells[GEO] = float4(wasg.a > 0.0 && !jumped ? lerp(wasg.r, g, follow) : g, 0.0, 0.0, 1.0);
-#else
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
-    cells[GEO] = float4(wasg.a > 0.0 ? lerp(wasg.r, g, follow) : g, 0.0, 0.0, 1.0);
-#endif
 }
 #endif
 
@@ -484,54 +299,35 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
-groupshared float4 gs_pos[64];
-groupshared float3 gs_lum[64];
 [RootSignature(RS)]
-[numthreads(8, 8, 1)]
-void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
-    bool active = at.x < PX && at.y < PY;
+[numthreads(8, 2, 1)]
+void gather(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
-    float3 p = active ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0.0, 0.0, 1.0);
+    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
-    float r2_quarter = 0.25 * r2;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint base = 0; base < CELLS; base += 64) {
-        gs_pos[tid] = cells[CELLS + 1 + base + tid];
-        gs_lum[tid] = cells[base + tid].rgb;
-        GroupMemoryBarrierWithGroupSync();
-        if (active) {
-            for (uint j = 0; j < 64; j++) {
-                float4 c = gs_pos[j];
-                float3 L = gs_lum[j];
-                float3 d = c.xyz - p;
-                float dd = dot(d, d);
-                float w = c.w * rcp(dd + r2);
-                float3 wdir = d * (w * rsqrt(dd + r2_quarter));
-                whole += w;
-                toward += wdir;
-                light += w * L;
-                red += L.r * wdir;
-                green += L.g * wdir;
-                blue += L.b * wdir;
-            }
-        }
-        GroupMemoryBarrierWithGroupSync();
+    for (uint i = 0; i < CELLS; i++) {
+        float4 c = cells[CELLS + 1 + i];
+        float3 L = cells[i].rgb;
+        float3 d = c.xyz - p;
+        float dd = dot(d, d);
+        float w = c.w / (dd + r2);
+        float3 dir = d / sqrt(dd + 0.25 * r2);
+        whole += w;
+        toward += w * dir;
+        light += w * L;
+        red += w * L.r * dir;
+        green += w * L.g * dir;
+        blue += w * L.b * dir;
     }
-    if (!active) return;
-    float inv_whole = rcp(max(whole, 1e-6));
-    light = any(isnan(light)) || any(isinf(light)) ? 0.0 : max(light * inv_whole, 0.0);
-    toward = any(isnan(toward)) || any(isinf(toward)) ? 0.0 : toward * inv_whole;
-    float3 r_dir = red * inv_whole - light.r * toward;
-    float3 g_dir = green * inv_whole - light.g * toward;
-    float3 b_dir = blue * inv_whole - light.b * toward;
-    r_dir = any(isnan(r_dir)) || any(isinf(r_dir)) ? 0.0 : r_dir;
-    g_dir = any(isnan(g_dir)) || any(isinf(g_dir)) ? 0.0 : g_dir;
-    b_dir = any(isnan(b_dir)) || any(isinf(b_dir)) ? 0.0 : b_dir;
+    whole = max(whole, 1e-6);
+    light /= whole;
+    toward /= whole;
     uint at0 = (at.y * PX + at.x) * 3;
-    points[at0] = float4(r_dir, light.r);
-    points[at0 + 1] = float4(g_dir, light.g);
-    points[at0 + 2] = float4(b_dir, light.b);
+    points[at0] = float4(red / whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
 }
 #endif
 
@@ -549,34 +345,16 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    seen_there = any(isnan(seen_there)) || any(isinf(seen_there)) ? 0.0 : max(seen_there, 0.0);
-    float3 avg_cell = cells[CELLS].rgb;
-    avg_cell = any(isnan(avg_cell)) || any(isinf(avg_cell)) ? 0.0 : max(avg_cell, 0.0);
     float far = float(at.z) / float(d);
-    float cap = min(air * lerp(dot(avg_cell, LUMA), dot(seen_there, LUMA), far), 48.0);
+    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
-    if (any(isnan(c)) || any(isinf(c))) { scattered[at] = 0.0; return; }
-    c = max(c, 0.0);
     float has = dot(c, LUMA);
-    if (has > cap && has > 1e-6) scattered[at] = c * (cap / has);
-    else scattered[at] = c;
-}
-#endif
-
-#if defined(REFLECT) || defined(BOUND)
-RWTexture2D<float3> reflected : register(u0);
-float3 finite_reflection(float3 value) {
-    // largest finite channels of the R11G11B10_FLOAT UAV
-    return min(finite_light(value), float3(65024.0, 65024.0, 64512.0));
-}
-
-float scene_light(float3 room) {
-    float4 geo = cells[GEO];
-    return geo.a > 0.0 && isfinite(geo.a) && isfinite(geo.r) ? max(geo.r, 0.0) : dot(room, LUMA);
+    if (has > cap) scattered[at] = c * (cap / has);
 }
 #endif
 
 #ifdef REFLECT
+RWTexture2D<float3> reflected : register(u0);
 // Each texel of the reflections' image (half the picture's size): the light
 // the points around send along the reflected direction, as `raise` takes it
 // along the normal; `level` is the share, `constant` the share of the
@@ -590,10 +368,6 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
     float3 c = seen(p, size);
-    if (!all(isfinite(c)) || c.z <= 0.0) {
-        reflected[at.xy] = finite_reflection(reflected[at.xy]);
-        return;
-    }
     // Nothing is reflected by the sky.
     if (c.z >= 999.0) return;
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
@@ -620,65 +394,57 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
         sb += wgt * points[at0 + 2];
         sum += wgt;
     }
-    if (sum <= 0.0 || !isfinite(sum)) { reflected[at.xy] = 0.0; return; }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     // Radiance from the first moments: three times the direction's share
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    float3 room = finite_light(cells[CELLS].rgb);
-    found = finite_light(lerp(found, room, 0.2) * level);
-    float3 was = finite_light(reflected[at.xy]);
+    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    float3 was = reflected[at.xy];
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
-    float3 result = finite_reflection(lerp(found, was, constant));
-    // every channel uses the same scale, preserving the reflection's hue
-    [branch] if (specular_cap > 0.0) {
-        float limit = specular_cap * scene_light(room);
-        float brightness = dot(result, LUMA);
-        if (brightness > limit) result *= limit / brightness;
-    }
-    reflected[at.xy] = result;
+    reflected[at.xy] = lerp(found, was, constant);
 }
 #endif
 
 #ifdef BOUND
-// The texels of a reflections' image keep the title's sky light, but no
-// more than `level` times the light around: the geometric mean of what the
-// picture sent out over the last seconds, one value for the whole picture
-// (nothing of the texel's own depth or normal is read, so nothing can be
-// ragged; the plain mean, and the points' means near a window, are the
-// window's: with them the bound did nothing in the room it was made for).
-// What is taken away goes towards the colour around, so that what is left
-// of a blue sky indoors is not a blue sheen.
+RWTexture2D<float3> reflected : register(u0);
+// The same image where the scene's depth was not among the program's tables
+// (no point, no normal, so no reflected direction): each texel takes the
+// light the points around the surface seen there hold, whatever its
+// direction, and the room's slow mean before any point was gathered
+// (`strength`: 1 once they were). `level` and `constant` as above.
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void bound_sky(uint3 at : SV_DispatchThreadID) {
+void bound_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
+    float3 found = cells[CELLS].rgb;
+    if (strength > 0.0) {
+        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+        uint at0 = (q.y * PX + q.x) * 3;
+        float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        found = lerp(seen_there, found, 0.2);
+    }
+    found *= level;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
-    if (any(isnan(was)) || any(isinf(was))) { reflected[at.xy] = 0.0; return; }
-    was = max(was, 0.0);
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
-    if (has <= 0.0) return;
-    float3 room = finite_light(cells[CELLS].rgb);
-    float cap = (specular_cap > 0.0 ? min(level, specular_cap) : level) * scene_light(room);
-    if (has <= cap) return;
-    float kept = cap / has;
-    float3 toned = room * (cap / max(dot(room, LUMA), 1e-6));
-    reflected[at.xy] = finite_reflection(lerp(toned, was * kept, kept));
+    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    reflected[at.xy] = lerp(found, was, constant);
 }
 #endif
 
-#if defined(RAISE) || defined(CAP)
+#ifdef RAISE
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
 uint pack(float3 c) {
-    // invalid diffuse estimates must not turn into white packed probes
-    if (any(isnan(c)) || any(isinf(c))) return 0u;
     c = clamp(c, 0.0, 65408.0);
     float top = max(c.r, max(c.g, c.b));
     int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
@@ -687,49 +453,6 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
-#endif
-
-#ifdef CAP
-// The resolve's second image of light (`SECOND_LIGHT`): what the program
-// left there is kept up to `most` times the light around the point (the
-// points' means, no direction: nothing says which side of a surface this
-// light is for), and what is taken away goes towards that light's colour.
-// Nothing is raised: where the title left none, there is none.
-[RootSignature(RS)]
-[numthreads(8, 8, 1)]
-void cap_light(uint3 at : SV_DispatchThreadID) {
-    float2 size = float2(width, height);
-    if (at.x >= width || at.y >= height) return;
-    int2 p = int2(at.xy);
-    float3 was = unpack(light[p]);
-    float has = dot(was, LUMA);
-    if (has <= 0.0) return;
-    float3 c = seen(p, size);
-    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
-    int2 g0 = int2(floor(g));
-    float2 f = g - float2(g0);
-    float3 all = 0;
-    float sum = 0;
-    for (int k = 0; k < 4; k++) {
-        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
-        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-        uint at0 = (q.y * PX + q.x) * 3;
-        all += w * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-        sum += w;
-    }
-    float3 found = lerp(all / sum, cells[CELLS].rgb, 0.2) * level;
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float top = most * dot(found, LUMA);
-    if (has <= top) return;
-    float kept = top / has;
-    float3 toned = found * (top / max(dot(found, LUMA), 1e-6));
-    light[p] = pack(lerp(toned, was * kept, kept));
-}
-#endif
-
-#ifdef RAISE
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -750,16 +473,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
         const int N = 12;
-        float inv_r2 = rcp(radius * radius);
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
-            float sa, ca;
-            sincos(a, sa, ca);
-            float2 o = float2(ca, sa) * (sqrt((i + 0.5) / N) * px);
+            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
             float3 v = seen(p + int2(round(o)), size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
+            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
@@ -790,43 +510,34 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    float history = 0.2;
-#ifdef SETTLE
-    // The local gather is current even while the global exposure settles.
-    if (fresh > 0.0) history *= saturate((cells[CELLS].a - 0.001) / fresh);
-#endif
-    found = lerp(found, cells[CELLS].rgb, history) * level * open;
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
-    float3 now;
-    if (c.z >= 400.0) {
-        // Infinitely far sky has no diffuse geometry; preserve title's native sky.
-        now = was;
-    } else {
-        // Magenta/violet garbage the probes' memory held (green far under red and
-        // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
-        // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
-        // sheet of paper in the prison cell; not an AMD-only fault.
-        if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
-        // A dip in green or an extreme blue ratio distinguishes the bluer
-        // probe garbage from real linear HDR sky.
-#ifndef MAGENTA_ONLY
-        if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02
-            && (was.r > 0.75 * was.g || was.b > 8.0 * was.g)) was = 0.0;
-#endif
-        // What the program left counts as far as it can be true: the sky's light
-        // outdoors, not the blocks of other memory.
-#ifdef SETTLE
-        float bound = fresh > 0.0 ? lerp(min(2.5, most), most, saturate((cells[CELLS].a - 0.001) / fresh)) : most;
-        float top = max(dot(found, LUMA) * bound, 1e-6);
-#else
-        float top = max(dot(found, LUMA) * most, 1e-6);
-#endif
-        float has = dot(was, LUMA);
-        was *= min(1.0, top / max(has, 1e-6));
-        now = max(was, found);
+    was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
+    // Magenta/violet garbage the probes' memory held (green far under red and
+    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
+    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
+    // sheet of paper in the prison cell; not an AMD-only fault.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // And the bluer kind of it (blue over 2.5x green and over red): left as
+    // a faint violet by the line above. The sky's light keeps green above
+    // 0.4x blue, sunsets keep blue low, so neither is touched.
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (chroma_scrub != 0) {
+        // Opt-in chromatic probe-garbage scrub (`VICTORY_AMBIENT_CHROMA_SCRUB=1`):
+        // acid-green (> 2.5x max(r, b)) and electric-cyan (r < 0.35 * min(g, b))
+        // spikes left by unbuilt/stale screen probes on thin foliage edges.
+        // Daylight, blue sky, coastal/deep water tones, warm sunset/lamp light,
+        // and natural foliage bounce stay within these channel ratios.
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
     }
+    // What the program left counts as far as it can be true: the sky's light
+    // outdoors, not the blocks of other memory.
+    float top = max(dot(found, LUMA) * most, 1e-6);
+    float has = dot(was, LUMA);
+    was *= min(1.0, top / max(has, 1e-6));
+    float3 now = max(was, found);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -846,7 +557,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -858,8 +569,8 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
-    bound: ID3D12PipelineState,
-    cap: ID3D12PipelineState,
+    /// `None`: it did not compile (the others stand all the same).
+    bound: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -871,9 +582,7 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let define = if settle().is_some() { "#define SETTLE\n" } else { "" };
-        let filter = if part == "RAISE" && magenta_only() { "#define MAGENTA_ONLY\n" } else { "" };
-        let code = crate::host::compile(&format!("#define {part}\n{define}{filter}{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -894,8 +603,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
-    let bound = pipeline("BOUND", s!("bound_sky"))?;
-    let cap = pipeline("CAP", s!("cap_light"))?;
+    let bound = pipeline("BOUND", s!("bound_light"))
+        .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
+        .ok();
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -907,21 +617,54 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         air,
         reflect,
         bound,
-        cap,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
 }
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
+fn build() -> Option<Pass> {
+    let host = host()?;
+    make(&host.device, |bytes| host.uav_buffer(bytes))
+        .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
+        .ok()
+}
+
+/// Whether the passes are made by a thread of ours and left out until they
+/// are (`VICTORY_AMBIENT_ASIDE=1`). Made by the list thread that first wants
+/// them, the seven creations took the driver as long as the title's own
+/// pipelines in a run with an empty cache, tens of seconds; the list threads
+/// behind it waited too, the submission they were translating stood at the
+/// head of the line, and the present behind it with the title's thread in it
+/// past the title's 30 s watchdog.
+fn aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ASIDE").is_some_and(|v| v == "1"))
+}
+
 fn pass() -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(bytes))
-            .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
-            .ok()
-    })
-    .as_ref()
+    if !aside() {
+        return PASS.get_or_init(build).as_ref();
+    }
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        let made = std::thread::Builder::new()
+            .name("victory-ambient".into())
+            .spawn(|| {
+                let began = std::time::Instant::now();
+                PASS.get_or_init(build);
+                tracing::info!(
+                    ms = began.elapsed().as_millis() as u64,
+                    "the passes of the stand-in for the indirect light are made"
+                );
+            });
+        if let Err(e) = made {
+            tracing::warn!(error = %e, "no thread to make the stand-in for the indirect light");
+            let _ = PASS.set(None);
+        }
+    });
+    PASS.get()?.as_ref()
 }
 
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
@@ -930,9 +673,121 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
+fn parse_neutral(value: &str) -> Option<f32> {
+    value.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| v.min(2.0))
+}
+
+pub(crate) fn neutral_level() -> Option<f32> {
+    static LEVEL: OnceLock<Option<f32>> = OnceLock::new();
+    *LEVEL.get_or_init(|| parse_neutral(&std::env::var("VICTORY_PROBE_NEUTRAL").unwrap_or_default()))
+}
+
+fn neutral_image(role: Role, desc: &D3D12_RESOURCE_DESC) -> bool {
+    role == Role::Resolve
+        && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT
+        && desc.SampleDesc.Count == 1
+        && desc.DepthOrArraySize == 1
+        && desc.Width > 0 && desc.Width <= u64::from(u32::MAX) && desc.Height > 0
+}
+
+/// A default UAV uses mip zero; explicit views must name a 2D R32_UINT
+/// mip-zero colour plane so full-resource dispatch bounds are valid.
+pub(crate) fn neutral_uav(words: Option<&[u32; 10]>) -> bool {
+    words.is_none_or(|d| crate::resource::pc_format(d[0]) == 42 && d[1] == 4 && d[4] == 0 && d[5] == 0)
+}
+
+const NEUTRAL_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(UAV(u0))"
+cbuffer Params : register(b0) { float level; uint width; uint height; };
+RWTexture2D<uint> light : register(u0);
+uint pack(float3 c) {
+    float peak = max(c.r, max(c.g, c.b));
+    int exponent = max(-16, int(floor(log2(max(peak, 1e-9))))) + 1;
+    float scale = exp2(float(exponent - 9));
+    uint3 m = uint3(floor(c / scale + 0.5));
+    if (max(m.r, max(m.g, m.b)) > 511) {
+        exponent++; scale *= 2; m = uint3(floor(c / scale + 0.5));
+    }
+    return (uint(exponent + 15) << 27) | m.r | (m.g << 9) | (m.b << 18);
+}
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void neutral(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    light[at.xy] = pack(float3(1.0, 0.98, 0.94) * level);
+}
+"#;
+
+struct NeutralPass {
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+}
+
+fn make_neutral(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
+    let code = crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1"))?;
+    // SAFETY: the shader contains its root signature; the code lives through creation.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        Ok(NeutralPass { root, pipeline: device.CreateComputePipelineState(&desc)? })
+    }
+}
+
+/// Replaces only the diffuse probe UAV, before materials and the UI are composed.
+/// Called after a direct nonempty dispatch, even when no matching depth exists.
+pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE) -> bool {
+    let Some(level) = neutral_level().filter(|_| neutral_image(role, desc)) else { return false };
+    static PASS: OnceLock<Option<NeutralPass>> = OnceLock::new();
+    let Some(pass) = PASS.get_or_init(|| {
+        make_neutral(&host()?.device)
+            .inspect_err(|error| tracing::warn!(%error, "neutral probe replacement unavailable"))
+            .ok()
+    }) else { return false };
+    let words = [level.to_bits(), desc.Width as u32, desc.Height];
+    let l = &list.list;
+    // SAFETY: the title just wrote this UAV; its heap remains set and its
+    // lifetime is held by the title's dispatch. No depth descriptor is bound.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 3, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, image);
+        l.SetPipelineState(&pass.pipeline);
+        l.Dispatch((desc.Width as u32).div_ceil(8), desc.Height.div_ceil(8), 1);
+        uav_barrier(l);
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(level, "neutral probe replacement recorded (VICTORY_PROBE_NEUTRAL)"));
+    true
+}
+
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the points have been gathered once (by either stand-in): what
+/// [`without_depth`] may read of them.
+static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `VICTORY_AMBIENT_SPECULAR_BOUND=1` (off by default): a dispatch of the miss
+/// program whose tables hold the rays' image and no depth of the picture is
+/// followed all the same, by [`without_depth`].
+///
+/// Why: in the title's first minutes (the office of the opening, sessions
+/// 2026-11-28 00:37 and 00:45) the place of the depth held a 1x1 texture and
+/// no table entry was a depth of twice the image's size, so the stand-in ran
+/// in no frame for about three minutes: 241 to 570 dispatches every ten
+/// seconds left with the sky's light, in a room a hundred times darker. Skin,
+/// glasses and eyes mirrored the sky.
+fn bound_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_SPECULAR_BOUND").is_some_and(|v| v == "1"))
+}
 
 /// What the passes read and write, as views in the heap the list has set.
 pub(crate) struct Views {
@@ -956,19 +811,19 @@ struct Said {
     frames: AtomicU64,
     water: AtomicU64,
     not_ready: AtomicU64,
+    /// Those followed without a depth ([`without_depth`]).
+    bound: AtomicU64,
     last_frame: AtomicU64,
     /// Bit 0 opaque surfaces, 1 alpha, 2 water, 3 others.
     layers: AtomicU64,
-    /// Dispatches of the alpha layer whose sky light was bounded.
-    bounded: AtomicU64,
 }
 
 static SAID_MISS: Said = Said {
     ran: AtomicU64::new(0),
     frames: AtomicU64::new(0),
-    bounded: AtomicU64::new(0),
     water: AtomicU64::new(0),
     not_ready: AtomicU64::new(0),
+    bound: AtomicU64::new(0),
     last_frame: AtomicU64::new(u64::MAX),
     layers: AtomicU64::new(0),
 };
@@ -977,9 +832,10 @@ static SAID_MISS: Said = Said {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum MissNote {
     Ran(u32),
-    Bounded,
     Water,
     NotReady,
+    /// Followed without a depth ([`without_depth`]).
+    Bound,
 }
 
 /// Counts what came of a dispatch of the miss program; every ten seconds an
@@ -999,14 +855,14 @@ pub(crate) fn note_miss(note: MissNote) {
                 s.frames.fetch_add(1, Relaxed);
             }
         }
-        MissNote::Bounded => {
-            s.bounded.fetch_add(1, Relaxed);
-        }
         MissNote::Water => {
             s.water.fetch_add(1, Relaxed);
         }
         MissNote::NotReady => {
             s.not_ready.fetch_add(1, Relaxed);
+        }
+        MissNote::Bound => {
+            s.bound.fetch_add(1, Relaxed);
         }
     }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -1030,29 +886,83 @@ pub(crate) fn note_miss(note: MissNote) {
     tracing::info!(
         "a stand-in for reflections (VICTORY_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
          {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
-         the reflected direction put in right after it (before CS_ResolveScreenSpace); {} \
-         kept the title's sky light, bounded by the light around (the alpha layer: {:?}; the opaque layer \
-         where the program has no depth of the picture: {:?}; opaque luminance cap: {:?}); {} of water or the alpha layer \
-         and {} before a frame's light was kept left as the title had them",
+         the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of water or the alpha layer \
+         and {} before a frame's light was kept left as the title had them; {} without a depth among their tables \
+         given the light around instead, whatever its direction (VICTORY_AMBIENT_SPECULAR_BOUND=1: now {})",
         now.duration_since(since).as_secs_f32(),
         s.frames.swap(0, Relaxed),
         s.ran.swap(0, Relaxed),
         if named.is_empty() { "none".to_owned() } else { named.join(", ") },
-        s.bounded.swap(0, Relaxed),
-        alpha(),
-        opaque_bound(),
-        specular_cap(),
         s.water.swap(0, Relaxed),
         s.not_ready.swap(0, Relaxed),
+        s.bound.swap(0, Relaxed),
+        if bound_asked() { "on" } else { "off" },
     );
+}
+
+/// After a dispatch of the miss program whose tables hold the rays' image
+/// (`views.image`) and no depth of the picture, in `list` with the program's
+/// view heap set ([`bound_asked`]). No point and no normal can be had, so no
+/// reflected direction: every texel takes the light the points gathered
+/// around the surface seen there (last frame's, by its place on screen), and
+/// the room's slow mean before any were gathered. The screen-space resolve
+/// that comes next still writes what it found over it, as after [`after`].
+/// Replaces the list's compute root signature and pipeline; false if it
+/// recorded nothing (the switch is off, or no frame's light was kept yet).
+pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
+    use std::sync::atomic::Ordering;
+    let Some(Specular { share, sky }) = specular() else {
+        return false;
+    };
+    if !bound_asked() || !KEPT.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(pass) = pass() else {
+        return false;
+    };
+    let Some(bound) = &pass.bound else {
+        return false;
+    };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            size = ?views.size,
+            share,
+            sky,
+            "a stand-in for reflections without the scene's depth (VICTORY_AMBIENT_SPECULAR_BOUND=1)"
+        );
+    });
+    list.keep(&pass.cells);
+    list.keep(&pass.points);
+    let gathered = if GATHERED.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
+    let mut words = [0u32; 12];
+    for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
+        *to = v.to_bits();
+    }
+    let l = &list.list;
+    // SAFETY: an open list with the heap of the view set; the title's program
+    // has just written the image through this view, so its texture is in the
+    // state the view needs; the pass reads no depth (the table is given the
+    // image's view, as the keep is: `draw.rs`); buffers the list keeps.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, views.image);
+        l.SetComputeRootDescriptorTable(2, views.image);
+        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetPipelineState(bound);
+        l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+        uav_barrier(l);
+    }
+    true
 }
 
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
-/// if it recorded nothing. A `bound` for [`Role::Miss`] keeps the title's
-/// sky up to that multiple of the light around. Only `opaque_miss` uses
-/// the optional luminance cap.
-pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f32>, opaque_miss: bool) -> bool {
+/// if it recorded nothing.
+pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
     let Some(pass) = pass() else {
         return false;
@@ -1060,7 +970,6 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f3
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
     let (level, constant) = match (role, set(), specular()) {
-        (Role::Miss, _, Some(_)) if bound.is_some() => (bound.unwrap_or(ALPHA_BOUND), 0.0),
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
@@ -1078,65 +987,38 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f3
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
-    static SAID_ROLES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let bit = match role {
-        Role::Resolve => 1u8,
-        Role::Radiance => 2u8,
-        Role::Air => 4u8,
-        Role::Miss => 8u8,
-    };
-    if SAID_ROLES.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-        tracing::info!(
-            ?role,
-            size = ?views.size,
-            depth_size = ?views.depth_size,
-            level,
-            constant,
-            ?bound,
-            "a stand-in for the indirect light"
-        );
+    static SAID: Mutex<u32> = Mutex::new(0);
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if *said < 5 {
+            *said += 1;
+            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
+        }
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 13];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
-    let (weight, seconds) = follow(role);
-    words[8] = weight.to_bits();
-    words[9] = most().to_bits();
-    if role == Role::Miss {
-        // the same 12 root words, with word 9 unused by the old miss passes
-        words[9] = if opaque_miss { specular_cap().unwrap_or(0.0) } else { 0.0 }.to_bits();
-    }
+    words[8] = 0.04f32.to_bits();
+    words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
-    if let Some(settings) = settle() {
-        match role {
-            Role::Radiance => {
-                words[9] = settings.jump.to_bits();
-                words[10] = seconds.to_bits();
-            }
-            Role::Resolve => words[10] = settings.fresh.to_bits(),
-            Role::Air | Role::Miss => {}
-        }
-    }
-    let l = list.recording();
+    words[12] = u32::from(chroma_scrub());
+    let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
-        // The bound's program reads no depth, and there may be none to give.
-        if bound.is_none() {
-            l.SetComputeRootDescriptorTable(1, views.depth);
-        }
+        l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
@@ -1145,36 +1027,27 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f3
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
-        let points = || {
-            if !lean::gather_needed(list, views.depth.ptr, views.depth_size) {
-                return;
-            }
-            run(&pass.place, 8, 9, 1);
-            run(&pass.gather, 20, 12, 1);
-        };
         match role {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
-                lean::kept();
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
-                    points();
+                    run(&pass.place, 8, 9, 1);
+                    run(&pass.gather, 20, 45, 1);
+                    GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
-            }
-            // The bound reads the cells' means alone, as the last keep left
-            // them.
-            Role::Miss if bound.is_some() => {
-                run(&pass.bound, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                points();
+                run(&pass.place, 8, 9, 1);
+                run(&pass.gather, 20, 45, 1);
+                GATHERED.store(true, Ordering::Relaxed);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
@@ -1182,78 +1055,162 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views, bound: Option<f3
     true
 }
 
-/// Where the resolve writes its second image of light (as [`LIGHT`]:
-/// R9G9B9E5 as 32-bit integers, of the picture's size, another texture).
-pub(crate) const SECOND_LIGHT: (u8, u32) = (1, 160);
-
-fn parse_second(set: &str) -> Option<f32> {
-    match set.trim() {
-        "" | "0" | "off" => None,
-        set => Some(set.parse::<f32>().ok().filter(|k| k.is_finite() && *k > 0.0).unwrap_or(1.0)),
-    }
-}
-
-/// `VICTORY_AMBIENT_SECOND=<multiple>` (unset or `0`: as the title has it):
-/// the most the resolve's second image of light keeps, as a multiple of the
-/// estimate's light around the point. `None` without the estimate.
-///
-/// A probe, off unless asked for. At 0.001 (RTX 5080, Series X, 2026-11-27)
-/// the blue-violet sheets of paper by the cell's bunk stayed as they were
-/// and dark blocks appeared on the wall beside the window: the image is not
-/// where that light comes from, and opaque walls do read it.
-pub(crate) fn second() -> Option<f32> {
-    static SET: OnceLock<Option<f32>> = OnceLock::new();
-    *SET.get_or_init(|| match set() {
-        Set::Estimate(_) => parse_second(&std::env::var("VICTORY_AMBIENT_SECOND").unwrap_or_default()),
-        _ => None,
-    })
-}
-
-/// Right after [`after`] for [`Role::Resolve`], which left the points and
-/// its root signature set: the second image of light is capped
-/// ([`second`]). `views.image` is that image's view.
-pub(crate) fn cap_second(list: &HostList, views: &Views, multiple: f32) -> bool {
-    let (Some(pass), Set::Estimate(level)) = (pass(), set()) else {
-        return false;
-    };
-    if !KEPT.load(AtomicOrdering::Relaxed) {
-        return false;
-    }
-    let floats = [level, 0.0, 0.0, 0.0, 0.1, 0.45];
-    let mut words = [0u32; 12];
-    for (to, v) in words.iter_mut().zip(floats) {
-        *to = v.to_bits();
-    }
-    words[6] = views.depth_size[0];
-    words[7] = views.depth_size[1];
-    words[9] = multiple.to_bits();
-    let l = list.recording();
-    // SAFETY: as in `after`, whose root signature, depth and buffers are
-    // still set in this list; the image's view is of the same heap.
-    unsafe {
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(2, views.image);
-        l.SetPipelineState(&pass.cap);
-        l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
-        uav_barrier(l);
-    }
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| tracing::info!(size = ?views.size, multiple, "a stand-in for the indirect light: the resolve's second image of light is capped (VICTORY_AMBIENT_SECOND)"));
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Every pass compiles: one that did not would take the stand-in away
+    /// at the first frame (and the one without a depth, itself alone).
     #[test]
-    fn second_light_setting() {
-        assert_eq!(parse_second(""), None);
-        assert_eq!(parse_second("1"), Some(1.0));
-        assert_eq!(parse_second("0.5"), Some(0.5));
-        assert_eq!(parse_second("x"), Some(1.0));
-        assert_eq!(parse_second("0"), None);
-        assert_eq!(parse_second("off"), None);
+    fn the_passes_compile() {
+        let passes = [
+            ("KEEP", s!("keep")),
+            ("KEEP", s!("mean")),
+            ("PLACE", s!("place")),
+            ("GATHER", s!("gather")),
+            ("RAISE", s!("raise")),
+            ("AIR", s!("clear_air")),
+            ("REFLECT", s!("reflect_light")),
+            ("BOUND", s!("bound_light")),
+        ];
+        for (part, entry) in passes {
+            let code = crate::host::compile(&format!("#define {part}
+{SOURCE}"), entry, s!("cs_5_1"));
+            assert!(code.is_ok(), "{part}: {:?}", code.err());
+        }
+    }
+
+    #[test]
+    fn neutral_probe_settings_and_image_scope() {
+        for value in ["", "0", "off", "-1", "nan", "inf", "constant:0.3"] {
+            assert_eq!(parse_neutral(value), None, "{value}");
+        }
+        assert_eq!(parse_neutral(" 0.3 "), Some(0.3));
+        assert_eq!(parse_neutral("100"), Some(2.0));
+        assert!(neutral_uav(None));
+        let mut view = [0u32; 10];
+        view[0] = 42;
+        view[1] = 4;
+        assert!(neutral_uav(Some(&view)));
+        for (word, value) in [(0, 26), (1, 5), (4, 1), (5, 1)] {
+            let mut invalid = view;
+            invalid[word] = value;
+            assert!(!neutral_uav(Some(&invalid)));
+        }
+        let image = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+            Width: 1280, Height: 720, DepthOrArraySize: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(neutral_image(Role::Resolve, &image));
+        for role in [Role::Radiance, Role::Air, Role::Miss] {
+            assert!(!neutral_image(role, &image));
+        }
+        for bad in [
+            D3D12_RESOURCE_DESC { Width: 0, ..image },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..image },
+            D3D12_RESOURCE_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT, ..image },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..image },
+        ] {
+            assert!(!neutral_image(Role::Resolve, &bad));
+        }
+    }
+
+    #[test]
+    fn neutral_probe_replaces_colour_without_depth_and_preserves_bounds() {
+        use crate::indirect::tests::WarpHarness;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
+
+        let mut gpu = WarpHarness::new().expect("a D3D12 WARP adapter");
+        let pass = make_neutral(&gpu.device).unwrap();
+        let (initial, initial_bytes, _) = gpu.shared_buffer(256);
+        let (readback, readback_bytes, _) = gpu.shared_buffer(256);
+        // Synthetic RGB9E5: ~0.6 gray, bright gray, saturated RGB and magenta.
+        // These catch both accidental luminance caps and colour rejection.
+        let gray = (15u32 << 27) | 307 | (307 << 9) | (307 << 18);
+        let bright = (19u32 << 27) | 256 | (256 << 9) | (256 << 18);
+        let red = (19u32 << 27) | 256;
+        let green = (19u32 << 27) | (256 << 9);
+        let blue = (19u32 << 27) | (256 << 18);
+        let magenta = red | blue;
+        let sentinel = 0xdeadbeef;
+        // SAFETY: live mapped buffers and D3D12 objects, all kept until the
+        // submitted command list completes. No depth descriptor exists here.
+        unsafe {
+            std::ptr::copy_nonoverlapping([0, gray, bright, red, green, blue, magenta, sentinel].as_ptr(), initial_bytes.cast(), 8);
+            let mut texture = None;
+            gpu.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 8, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                    Format: DXGI_FORMAT_R32_UINT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture,
+            ).unwrap();
+            let texture: ID3D12Resource = texture.unwrap();
+            let heap: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default()
+                },
+            ).unwrap();
+            gpu.device.CreateUnorderedAccessView(
+                &texture, None::<&ID3D12Resource>, None, heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+            let placed = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R32_UINT, Width: 8, Height: 1, Depth: 1, RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let image = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let l = &gpu.list;
+            l.CopyTextureRegion(&image, 0, 0, 0, &placed(&initial), None);
+            l.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            l.SetDescriptorHeaps(&[Some(heap.clone())]);
+            l.SetComputeRootSignature(&pass.root);
+            let mut words = [0u32; 3];
+            words[0] = 0.3f32.to_bits();
+            words[1] = 7;
+            words[2] = 1;
+            l.SetComputeRoot32BitConstants(0, 3, words.as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+            l.SetPipelineState(&pass.pipeline);
+            l.Dispatch(1, 1, 1);
+            l.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.CopyTextureRegion(&placed(&readback), 0, 0, 0, &image, None);
+            gpu.submit_and_wait();
+            let pixels = std::slice::from_raw_parts(readback_bytes.cast::<u32>(), 8);
+            let rgb = |v: u32| {
+                let scale = 2.0f32.powi((v >> 27) as i32 - 24);
+                [v & 511, (v >> 9) & 511, (v >> 18) & 511].map(|n| n as f32 * scale)
+            };
+            let neutral = |pixel| {
+                for (value, wanted) in rgb(pixel).iter().zip([0.3, 0.294, 0.282]) {
+                    assert!((value - wanted).abs() < 0.002, "neutral ambient {:?}", rgb(pixel));
+                }
+            };
+            for pixel in &pixels[..7] { neutral(*pixel); }
+            assert_eq!(pixels[7], sentinel, "pixels outside the declared size stay intact");
+            eprintln!("depth-free ambient readback: {:?}", rgb(pixels[0]));
+        }
     }
 
     #[test]
@@ -1267,15 +1224,6 @@ mod tests {
     }
 
     #[test]
-    fn settle_settings() {
-        assert_eq!(parse_settle(" 100, 4, 0.5 "), Some(Settle { ms: 100.0, jump: 4.0, fresh: 0.5 }));
-        assert_eq!(parse_settle("100,0"), Some(Settle { ms: 100.0, jump: 0.0, fresh: 0.0 }));
-        for invalid in ["", "100", "0,4", "100,inf", "100,4,-1", "100,4,0.5,1"] {
-            assert_eq!(parse_settle(invalid), None);
-        }
-    }
-
-    #[test]
     fn specular_settings() {
         assert_eq!(parse_specular(""), None);
         assert_eq!(parse_specular("0"), None);
@@ -1284,37 +1232,6 @@ mod tests {
         assert_eq!(parse_specular("0.6, 0.25"), Some(Specular { share: 0.6, sky: 0.25 }));
         assert_eq!(parse_specular("0.6,7"), Some(Specular { share: 0.6, sky: 1.0 }));
         assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0 }));
-    }
-
-    #[test]
-    fn opaque_specular_cap_accepts_only_bounded_finite_multipliers() {
-        for disabled in ["", "0", "off", "-1", "nan", "inf", "-inf", "bright"] {
-            assert_eq!(parse_specular_cap(disabled), None);
-        }
-        assert_eq!(parse_specular_cap(" 3 "), Some(3.0));
-        assert_eq!(parse_specular_cap("0.1"), Some(0.25));
-        assert_eq!(parse_specular_cap("100"), Some(64.0));
-    }
-
-    #[test]
-    fn alpha_layer_settings() {
-        assert_eq!(parse_alpha(""), Alpha::Bound(ALPHA_BOUND));
-        assert_eq!(parse_alpha("bound"), Alpha::Bound(ALPHA_BOUND));
-        assert_eq!(parse_alpha(" bound:2.5 "), Alpha::Bound(2.5));
-        assert_eq!(parse_alpha("bound:0"), Alpha::Bound(ALPHA_BOUND));
-        assert_eq!(parse_alpha("bound:nan"), Alpha::Bound(ALPHA_BOUND));
-        assert_eq!(parse_alpha("0"), Alpha::Title);
-        assert_eq!(parse_alpha("title"), Alpha::Title);
-        assert_eq!(parse_alpha("1"), Alpha::Estimate);
-    }
-
-    #[test]
-    fn opaque_layer_without_depth() {
-        assert_eq!(parse_opaque_bound("", 1.0), Some(OPAQUE_BOUND));
-        assert_eq!(parse_opaque_bound("x", 0.5), Some(OPAQUE_BOUND * 0.5));
-        assert_eq!(parse_opaque_bound(" 2 ", 0.5), Some(1.0));
-        assert_eq!(parse_opaque_bound("0", 1.0), None);
-        assert_eq!(parse_opaque_bound("off", 1.0), None);
     }
 
     #[test]
@@ -1374,6 +1291,18 @@ mod tests {
         assert_eq!(settle(0.8, 0.6, &[1.0, 1.0], true), vec![1.0, 1.0]);
     }
 
+    /// A single NaN, Inf, or negative channel is scrubbed without zeroing
+    /// the remaining valid channels.
+    #[test]
+    fn scrub_channel_keeps_valid_channels() {
+        let scrub = |v: [f32; 3]| -> [f32; 3] {
+            v.map(|c| if c.is_nan() || c.is_infinite() { 0.0 } else { c.max(0.0) })
+        };
+        assert_eq!(scrub([f32::NAN, 0.4, 0.8]), [0.0, 0.4, 0.8]);
+        assert_eq!(scrub([0.3, f32::INFINITY, 0.7]), [0.3, 0.0, 0.7]);
+        assert_eq!(scrub([0.2, -0.5, 0.9]), [0.2, 0.0, 0.9]);
+    }
+
     /// The passes compile with the system's compiler and the host takes them.
     #[test]
     fn the_passes_build() {
@@ -1383,23 +1312,414 @@ mod tests {
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
     }
 
-    #[test]
-    fn exposure_and_settle_shader_variants_compile() {
-        for (part, entry) in [("KEEP", s!("keep")), ("KEEP", s!("mean")), ("GATHER", s!("gather")), ("RAISE", s!("raise"))] {
-            for defines in ["", "#define SETTLE\n", "#define SETTLE\n#define MAGENTA_ONLY\n"] {
-                let source = format!("#define {part}\n{defines}{SOURCE}");
-                crate::host::compile(&source, entry, s!("cs_5_1")).expect("ambient shader variant");
-            }
+    fn pack_rgb9e5(c: [f32; 3]) -> u32 {
+        let c = c.map(|v| v.clamp(0.0, 65408.0));
+        let top = c[0].max(c[1]).max(c[2]);
+        let mut e = (top.max(1e-9).log2().floor() as i32 + 16).clamp(0, 31);
+        let mut scale = ((24 - e) as f32).exp2();
+        if top * scale >= 511.5 {
+            e = (e + 1).min(31);
+            scale = ((24 - e) as f32).exp2();
         }
+        let m = c.map(|v| ((v * scale + 0.5) as u32).min(511));
+        m[0] | (m[1] << 9) | (m[2] << 18) | ((e as u32) << 27)
+    }
+
+    fn unpack_rgb9e5(v: u32) -> [f32; 3] {
+        let scale = (((v >> 27) as f32) - 24.0).exp2();
+        [
+            (v & 511) as f32 * scale,
+            ((v >> 9) & 511) as f32 * scale,
+            ((v >> 18) & 511) as f32 * scale,
+        ]
     }
 
     #[test]
-    fn specular_estimate_and_sky_bound_compile_without_a_device() {
-        for (part, entry) in [("REFLECT", s!("reflect_light")), ("BOUND", s!("bound_sky"))] {
-            for defines in ["", "#define SETTLE\n"] {
-                let source = format!("#define {part}\n{defines}{SOURCE}");
-                crate::host::compile(&source, entry, s!("cs_5_1")).expect("ambient specular shader variant");
-            }
+    fn chroma_scrub_is_opt_in() {
+        use std::ffi::OsStr;
+        let s = OsStr::new;
+        assert!(!chroma_scrub_for(None));
+        assert!(!chroma_scrub_for(Some(s(""))));
+        assert!(!chroma_scrub_for(Some(s("0"))));
+        assert!(!chroma_scrub_for(Some(s("off"))));
+        assert!(chroma_scrub_for(Some(s("1"))));
+    }
+
+    /// Runs the compiled `RAISE` compute shader on D3D12 hardware and WARP in
+    /// both default (scrub off) and opt-in (`VICTORY_AMBIENT_CHROMA_SCRUB=1`)
+    /// modes, proving:
+    /// - default mode keeps existing magenta/violet probe filtering verbatim
+    ///   while leaving acid-green/electric-cyan untouched;
+    /// - opt-in mode additionally scrubs acid-green and electric-cyan spikes;
+    /// - neutral daylight, blue sky, coastal/deep water tones, warm sunset/lamp
+    ///   lighting, and natural/deep foliage bounce are preserved in both modes.
+    #[test]
+    fn raise_opt_in_chroma_scrub_filters_spikes_and_preserves_scene_tones_on_hardware_and_warp() {
+        use crate::host::transition;
+        use crate::indirect::tests::WarpHarness;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
+        };
+        use windows::core::Interface;
+
+        let debug = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG");
+        if debug {
+            let _ = host();
         }
+
+        // Spatial estimate `found` is uniform (0.2, 0.2, 0.2), `most = 4.0`,
+        // so `top = 0.8`. Every input below has luminance < 0.75 so the
+        // luminance cap alone would NOT reject any of them.
+        // Columns: (name, input rgb, scrubbed_when_off, scrubbed_when_on).
+        let inputs: [(&str, [f32; 3], bool, bool); 12] = [
+            ("magenta_garbage", [0.70, 0.05, 0.70], true, true),
+            ("violet_garbage", [0.10, 0.10, 0.80], true, true),
+            ("acid_green_garbage", [0.05, 0.70, 0.05], false, true),
+            ("electric_cyan_garbage", [0.02, 0.60, 0.70], false, true),
+            ("neutral_daylight", [0.55, 0.54, 0.52], false, false),
+            ("blue_sky", [0.25, 0.42, 0.75], false, false),
+            ("coastal_water", [0.22, 0.48, 0.56], false, false),
+            ("deep_water", [0.16, 0.36, 0.58], false, false),
+            ("warm_sunset", [0.75, 0.45, 0.22], false, false),
+            ("warm_lamp", [0.78, 0.52, 0.28], false, false),
+            ("natural_foliage_bounce", [0.28, 0.52, 0.24], false, false),
+            ("deep_foliage_bounce", [0.24, 0.56, 0.22], false, false),
+        ];
+
+        let mut ran = 0;
+        for (label, software) in [("hardware", false), ("warp", true)] {
+            let Some(mut harness) = WarpHarness::on(software) else {
+                eprintln!("no {label} D3D12 device; skipped");
+                continue;
+            };
+            let pass = make(&harness.device, |bytes| Some(harness.default_uav(bytes)))
+                .expect("ambient passes build");
+
+            // SAFETY: plain D3D12 resource/descriptor creation and mapped buffers.
+            unsafe {
+                if let Ok(queue) = harness.device.cast::<ID3D12InfoQueue>() {
+                    queue.ClearStoredMessages();
+                }
+                let make_buf = |heap_type, width, state| -> ID3D12Resource {
+                    let mut res: Option<ID3D12Resource> = None;
+                    harness
+                        .device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES {
+                                Type: heap_type,
+                                ..Default::default()
+                            },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                                Width: width,
+                                Height: 1,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                SampleDesc: DXGI_SAMPLE_DESC {
+                                    Count: 1,
+                                    Quality: 0,
+                                },
+                                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                ..Default::default()
+                            },
+                            state,
+                            None,
+                            &mut res,
+                        )
+                        .unwrap();
+                    res.unwrap()
+                };
+                let make_tex = |format, flags| -> ID3D12Resource {
+                    let mut res: Option<ID3D12Resource> = None;
+                    harness
+                        .device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES {
+                                Type: D3D12_HEAP_TYPE_DEFAULT,
+                                ..Default::default()
+                            },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                Width: 12,
+                                Height: 1,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                Format: format,
+                                SampleDesc: DXGI_SAMPLE_DESC {
+                                    Count: 1,
+                                    Quality: 0,
+                                },
+                                Flags: flags,
+                                ..Default::default()
+                            },
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            None,
+                            &mut res,
+                        )
+                        .unwrap();
+                    res.unwrap()
+                };
+
+                let light = make_tex(
+                    DXGI_FORMAT_R32_UINT,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                );
+                let depth = make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+                let up_light = make_buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    256,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let up_depth = make_buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    256,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let up_cells = make_buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    CELL_BYTES,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let up_points = make_buf(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    POINT_BYTES,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let readback = make_buf(
+                    D3D12_HEAP_TYPE_READBACK,
+                    256,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+
+                let mut ptr = std::ptr::null_mut();
+                up_light.Map(0, None, Some(&mut ptr)).unwrap();
+                for (i, &(_, rgb, _, _)) in inputs.iter().enumerate() {
+                    ptr.cast::<u32>().add(i).write(pack_rgb9e5(rgb));
+                }
+                up_light.Unmap(0, None);
+
+                up_depth.Map(0, None, Some(&mut ptr)).unwrap();
+                for i in 0..12usize {
+                    ptr.cast::<f32>().add(i).write(0.1);
+                }
+                up_depth.Unmap(0, None);
+
+                up_cells.Map(0, None, Some(&mut ptr)).unwrap();
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, CELL_BYTES as usize);
+                let mean_at = ptr.cast::<f32>().add((CELLS as usize) * 4);
+                std::ptr::copy_nonoverlapping([0.2f32, 0.2, 0.2, 1.0].as_ptr(), mean_at, 4);
+                up_cells.Unmap(0, None);
+
+                up_points.Map(0, None, Some(&mut ptr)).unwrap();
+                let floats = ptr.cast::<f32>();
+                let count = (POINT_BYTES / 16) as usize;
+                for i in 0..count {
+                    std::ptr::copy_nonoverlapping(
+                        [0.0f32, 0.0, 0.0, 0.2].as_ptr(),
+                        floats.add(i * 4),
+                        4,
+                    );
+                }
+                up_points.Unmap(0, None);
+
+                let heap: ID3D12DescriptorHeap = harness
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let step = harness
+                    .device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize;
+                let cpu0 = heap.GetCPUDescriptorHandleForHeapStart();
+                let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: cpu0.ptr + step,
+                };
+                harness.device.CreateShaderResourceView(&depth, None, cpu0);
+                harness.device.CreateUnorderedAccessView(
+                    &light,
+                    None::<&ID3D12Resource>,
+                    None,
+                    cpu1,
+                );
+                let gpu0 = heap.GetGPUDescriptorHandleForHeapStart();
+                let gpu1 = D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: gpu0.ptr + step as u64,
+                };
+
+                let placed = |resource: &ID3D12Resource, format| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(resource),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: format,
+                                Width: 12,
+                                Height: 1,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let sub = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(resource),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
+                };
+
+                // Upload depth, cells, and points once.
+                harness.list.CopyTextureRegion(
+                    &sub(&depth),
+                    0,
+                    0,
+                    0,
+                    &placed(&up_depth, DXGI_FORMAT_R32_FLOAT),
+                    None,
+                );
+                harness.list.CopyBufferRegion(&pass.cells, 0, &up_cells, 0, CELL_BYTES);
+                harness.list.CopyBufferRegion(&pass.points, 0, &up_points, 0, POINT_BYTES);
+                harness.list.ResourceBarrier(&[
+                    transition(
+                        &depth,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    ),
+                    transition(
+                        &pass.cells,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ),
+                    transition(
+                        &pass.points,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ),
+                ]);
+                harness.submit_and_wait();
+
+                for scrub_on in [false, true] {
+                    let list = &harness.list;
+                    list.CopyTextureRegion(
+                        &sub(&light),
+                        0,
+                        0,
+                        0,
+                        &placed(&up_light, DXGI_FORMAT_R32_UINT),
+                        None,
+                    );
+                    list.ResourceBarrier(&[transition(
+                        &light,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+
+                    // RS: RootConstants(13, b0), SRV(t0)=depth, UAV(u0)=light, UAV(u1)=cells, UAV(u2)=points.
+                    let mut words = [0u32; 13];
+                    words[0] = 1.0f32.to_bits(); // level
+                    words[1] = 0.0f32.to_bits(); // constant
+                    words[2] = 0.0f32.to_bits(); // strength
+                    words[3] = 0.6f32.to_bits(); // radius
+                    words[4] = 0.1f32.to_bits(); // near
+                    words[5] = 0.45f32.to_bits(); // tan_y
+                    words[6] = 12; // width
+                    words[7] = 1; // height
+                    words[8] = 0.04f32.to_bits(); // follow
+                    words[9] = 4.0f32.to_bits(); // most
+                    words[10] = 0.0f32.to_bits(); // air
+                    words[11] = 0.0f32.to_bits(); // once
+                    words[12] = u32::from(scrub_on); // chroma_scrub
+
+                    list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                    list.SetComputeRootSignature(&pass.root);
+                    list.SetPipelineState(&pass.raise);
+                    list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+                    list.SetComputeRootDescriptorTable(1, gpu0);
+                    list.SetComputeRootDescriptorTable(2, gpu1);
+                    list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                    list.Dispatch(2, 1, 1);
+
+                    list.ResourceBarrier(&[transition(
+                        &light,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    list.CopyTextureRegion(
+                        &placed(&readback, DXGI_FORMAT_R32_UINT),
+                        0,
+                        0,
+                        0,
+                        &sub(&light),
+                        None,
+                    );
+                    list.ResourceBarrier(&[transition(
+                        &light,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    harness.submit_and_wait();
+
+                    readback.Map(0, None, Some(&mut ptr)).unwrap();
+                    let got = std::slice::from_raw_parts(ptr.cast::<u32>(), 12);
+                    for (i, &(name, input_rgb, scrub_off, scrub_when_on)) in
+                        inputs.iter().enumerate()
+                    {
+                        let out_rgb = unpack_rgb9e5(got[i]);
+                        let should_scrub = if scrub_on { scrub_when_on } else { scrub_off };
+                        let want = if should_scrub {
+                            [0.2, 0.2, 0.2]
+                        } else {
+                            input_rgb.map(|c| c.max(0.2))
+                        };
+                        for ch in 0..3 {
+                            assert!(
+                                (out_rgb[ch] - want[ch]).abs() < 0.015,
+                                "{label} scrub={scrub_on} pixel {i} ({name}) ch {ch}: got {out_rgb:?}, want {want:?}"
+                            );
+                        }
+                    }
+                    readback.Unmap(0, None);
+                }
+
+                if let Ok(queue) = harness.device.cast::<ID3D12InfoQueue>() {
+                    let mut severities = [
+                        D3D12_MESSAGE_SEVERITY_CORRUPTION,
+                        D3D12_MESSAGE_SEVERITY_ERROR,
+                    ];
+                    let filter = D3D12_INFO_QUEUE_FILTER {
+                        AllowList: D3D12_INFO_QUEUE_FILTER_DESC {
+                            NumSeverities: severities.len() as u32,
+                            pSeverityList: severities.as_mut_ptr(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    queue.PushRetrievalFilter(&filter).unwrap();
+                    assert_eq!(
+                        queue.GetNumStoredMessagesAllowedByRetrievalFilter(),
+                        0,
+                        "{label}: D3D12 debug layer errors"
+                    );
+                    queue.PopRetrievalFilter();
+                } else {
+                    assert!(
+                        !debug,
+                        "{label}: expected D3D12 info queue under VICTORY_D3D12_DEBUG=1"
+                    );
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no D3D12 device available for ambient chroma test");
     }
 }

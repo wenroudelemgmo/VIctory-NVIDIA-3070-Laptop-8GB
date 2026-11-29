@@ -68,65 +68,14 @@ const LOW: u64 = 1 << 32;
 /// while the heap stands.
 const MOST: u64 = 512 << 20;
 
-/// `VICTORY_PORT_CONSTANTS`: `1` turns renderer port #1 on in direct PCIe
-/// in-place mode; `dma` (or `VICTORY_INPLACE_CONSTANTS=dma`) enables Hybrid
-/// GPU-DMA mode (zero-copy view -> GDDR6 VRAM mirror + GPU diff-patch
-/// writeback); unset or anything else: off.
-pub(crate) fn mode() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let port = std::env::var("VICTORY_PORT_CONSTANTS").ok();
-        match port.as_deref().map(str::trim) {
-            Some("1") => 1,
-            Some("dma") => 2,
-            _ => match std::env::var("VICTORY_INPLACE_CONSTANTS").ok().as_deref().map(str::trim) {
-                Some("dma") => 2,
-                _ => 0,
-            },
-        }
-    })
-}
-
+/// `VICTORY_PORT_CONSTANTS`: `1` turns renderer port #1 on (title buffers
+/// and windows of title memory in the title's 32-bit graphics memory, view
+/// memory that is one stretch of a section, used in place); unset or
+/// anything else: off, everything as before.
 pub(crate) fn on() -> bool {
-    mode() != 0
-}
-
-pub(crate) fn is_dma() -> bool {
-    mode() == 2
-}
-
-/// `VICTORY_DMA_NO_WRITEBACK=1`: in DMA mode shader stores stay in the
-/// card's copy. CPU writes still go up from the title's shared staging.
-/// Off by default, since CPU reads of GPU stores need DMA writeback.
-pub(crate) fn dma_no_writeback() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let value = std::env::var("VICTORY_DMA_NO_WRITEBACK").ok();
-        dma_no_writeback_for(is_dma(), value.as_deref())
-    })
-}
-
-fn dma_no_writeback_for(dma: bool, value: Option<&str>) -> bool {
-    dma && value.map(str::trim) == Some("1")
-}
-
-#[cfg(test)]
-#[test]
-fn card_tests_dma_no_writeback_requires_dma_and_explicit_opt_in() {
-    assert!(!dma_no_writeback_for(false, Some("1")));
-    assert!(!dma_no_writeback_for(true, None));
-    assert!(!dma_no_writeback_for(true, Some("0")));
-    assert!(!dma_no_writeback_for(true, Some("true")));
-    assert!(dma_no_writeback_for(true, Some("1")));
-}
-
-/// In hybrid GPU-DMA mode (`VICTORY_PORT_CONSTANTS=dma`), skip adding the
-/// 174 MiB constants heap to `line.written` / `shadow.pending` since GPU
-/// diff-patch writeback runs in queue order (`VICTORY_DMA_SKIP_WRITTEN=0` to
-/// restore legacy flight tracking).
-pub(crate) fn dma_skip_written() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_DMA_SKIP_WRITTEN").map_or(true, |v| v.trim() != "0"))
+    // Read once, here: the switch of renderer port #1.
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.
@@ -134,7 +83,6 @@ struct Region {
     start: u64,
     end: u64,
     heap: ID3D12Heap,
-    view: usize,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -216,8 +164,7 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    let view = (region.view + (start - region.start) as usize) as *mut u8;
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, view })
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
@@ -265,12 +212,11 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
                 section = format_args!("{section:#x}"),
                 offset = format_args!("{offset:#x}"),
                 view = format_args!("{view:#x}"),
-                dma = is_dma(),
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
             // shortcut: the view stays mapped for good (the heap holds its
             // pages while anything names it).
-            Ok(Region { start: first, end: first + bytes, heap, view })
+            Ok(Region { start: first, end: first + bytes, heap })
         }
         Err(e) => {
             unmap();
@@ -345,9 +291,8 @@ pub(crate) fn log(frames: f64) {
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let per: Vec<f64> = STATS[9..].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    let tag = if is_dma() { "dma" } else { "1" };
     tracing::info!(
-        "renderer port 1 (VICTORY_PORT_CONSTANTS={tag}): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
+        "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
          touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
          forgotten (other pages mapped there)",
@@ -381,7 +326,7 @@ mod tests {
         let low = |at: u64, len: u64| at.checked_add(len).is_some_and(|end| end <= LOW && len > 0);
         assert!(low(0x34e1_0000, 0xae0_0000));
         assert!(!low(0xffff_0000, 0x2_0000));
-        assert!(!low(0xe1c80_0000, 0x1000));
+        assert!(!low(0x000e_1c80_0000, 0x1000));
         assert!(!low(u64::MAX, 2));
     }
 

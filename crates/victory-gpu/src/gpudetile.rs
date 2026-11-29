@@ -35,42 +35,24 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// `VICTORY_GPU_DETILE`: 0 (unset) off; 1 on; `alt` twenty seconds with,
 /// twenty without, in turn, each change said in the log. Asked when a
 /// texture's staging is made: a texture keeps the way it was made with.
-fn mode() -> u8 {
+pub(crate) fn on() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_GPU_DETILE").as_deref() {
+    match *MODE.get_or_init(|| match std::env::var("VICTORY_GPU_DETILE").as_deref() {
         Ok("1") => 1,
         Ok("alt") => 2,
         _ => 0,
-    })
-}
-
-pub(crate) fn configured() -> bool {
-    mode() != 0
-}
-
-pub(crate) fn on() -> bool {
-    match mode() {
+    }) {
         0 => false,
         1 => true,
         _ => {
             static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-            let on = (EPOCH
-                .get_or_init(std::time::Instant::now)
-                .elapsed()
-                .as_secs()
-                / 20)
-                % 2
-                == 1;
+            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
             static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
             if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
                 tracing::info!(
                     "title textures made from now on are detiled {} (VICTORY_GPU_DETILE=alt)",
-                    if on {
-                        "ON THE CARD"
-                    } else {
-                        "on the PC, as usual"
-                    }
+                    if on { "ON THE CARD" } else { "on the PC, as usual" }
                 );
             }
             on
@@ -200,63 +182,46 @@ pub(crate) fn make(device: &ID3D12Device) -> windows::core::Result<Detiler> {
     if let Err(e) = compiled {
         if let Some(errors) = errors {
             // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast::<u8>(),
-                    errors.GetBufferSize(),
-                )
-            };
-            tracing::warn!(
-                "the texture detile shader: {}",
-                String::from_utf8_lossy(text)
-            );
+            let text = unsafe { std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize()) };
+            tracing::warn!("the texture detile shader: {}", String::from_utf8_lossy(text));
         }
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
     // SAFETY: the blob's own bytes; the root signature is inside the shader.
     unsafe {
-        let bytes =
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-        let pso: ID3D12PipelineState =
-            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: bytes.as_ptr().cast(),
-                    BytecodeLength: bytes.len(),
-                },
-                ..Default::default()
-            })?;
+        let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            },
+            ..Default::default()
+        })?;
         Ok(Detiler { root, pso })
     }
 }
 
-static DETILER: OnceLock<Detiler> = OnceLock::new();
-
-/// Starts the single compute pipeline on a worker as soon as the host
-/// device exists. Recording threads use CPU staging until it is ready.
-pub(crate) fn start(device: &ID3D12Device) {
-    if !configured() {
-        return;
-    }
-    let device = device.clone();
-    let worker = std::thread::Builder::new().name("victory-detile-pipeline".into()).spawn(move || {
-        match make(&device) {
-            Ok(detiler) => {
-                let _ = DETILER.set(detiler);
-                tracing::info!("the texture detile pipeline is ready (VICTORY_GPU_DETILE)");
-            }
-            Err(error) => tracing::warn!(%error, "the texture detile pipeline could not be made; using CPU detiling"),
-        }
-    });
-    if let Err(error) = worker {
-        tracing::warn!(%error, "the texture detile worker could not start; using CPU detiling");
-    }
-}
-
+/// The host's detiler, made at the first ask; `None` (said once) if the
+/// shader could not be made: textures are then detiled on the PC.
 pub(crate) fn detiler() -> Option<&'static Detiler> {
-    DETILER.get()
+    static MADE: OnceLock<Option<Detiler>> = OnceLock::new();
+    MADE.get_or_init(|| {
+        let host = crate::host::host()?;
+        match make(&host.device) {
+            Ok(d) => {
+                tracing::info!("title textures are detiled on the card (VICTORY_GPU_DETILE)");
+                Some(d)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "VICTORY_GPU_DETILE: the detile shader could not be made; textures are detiled on the PC");
+                None
+            }
+        }
+    })
+    .as_ref()
 }
 
 /// Where things lie in a texture's staging buffer on the card's way: the
@@ -306,11 +271,7 @@ pub(crate) unsafe fn write_tables(layout: &Layout, raw: &Raw, data: *mut u8) {
 /// As [`write_tables`].
 pub(crate) unsafe fn write_mask(raw: &Raw, data: *mut u8, held: u32) {
     // SAFETY: inside the buffer, by the caller's word.
-    unsafe {
-        data.add(raw.mask_at as usize)
-            .cast::<u32>()
-            .write_unaligned(held)
-    };
+    unsafe { data.add(raw.mask_at as usize).cast::<u32>().write_unaligned(held) };
 }
 
 /// One subresource's dispatch: its constants and its groups.
@@ -389,40 +350,21 @@ pub(crate) fn jobs(
 /// texture take it (a buffer is promoted to the copy source state by the
 /// copy itself). Leaves the list's compute root signature and pipeline
 /// set to the detiler's.
-pub(crate) fn record(
-    list: &ID3D12GraphicsCommandList,
-    d: &Detiler,
-    raw: &ID3D12Resource,
-    linear: &ID3D12Resource,
-    jobs: &[Job],
-) {
+pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12Resource, linear: &ID3D12Resource, jobs: &[Job]) {
     use crate::host::transition;
     // SAFETY: an open list; live buffers the caller keeps until the list
     // has run; the detiler's own root signature.
     unsafe {
-        list.ResourceBarrier(&[transition(
-            linear,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )]);
+        list.ResourceBarrier(&[transition(linear, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         list.SetComputeRootSignature(&d.root);
         list.SetPipelineState(&d.pso);
         list.SetComputeRootShaderResourceView(1, raw.GetGPUVirtualAddress());
         list.SetComputeRootUnorderedAccessView(2, linear.GetGPUVirtualAddress());
         for job in jobs {
-            list.SetComputeRoot32BitConstants(
-                0,
-                CONSTANTS as u32,
-                job.constants.as_ptr().cast(),
-                0,
-            );
+            list.SetComputeRoot32BitConstants(0, CONSTANTS as u32, job.constants.as_ptr().cast(), 0);
             list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
         }
-        list.ResourceBarrier(&[transition(
-            linear,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COMMON,
-        )]);
+        list.ResourceBarrier(&[transition(linear, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
     }
 }
 
@@ -430,8 +372,7 @@ pub(crate) fn record(
 /// dispatches, the bytes the PC copied into staging buffers whole for
 /// them, and the microseconds that copying took; textures whose staging
 /// was made for the card's way, and those that could not take it.
-pub(crate) static STATS: [std::sync::atomic::AtomicU64; 6] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub(crate) static STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 #[cfg(test)]
 mod tests {
@@ -471,28 +412,14 @@ mod tests {
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 let device = device?;
                 let queue: ID3D12CommandQueue = device
-                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                        ..Default::default()
-                    })
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
                     .ok()?;
-                let allocator: ID3D12CommandAllocator = device
-                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                    .ok()?;
-                let list: ID3D12GraphicsCommandList = device
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
-                    .ok()?;
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
-                Some(Rig {
-                    device,
-                    queue,
-                    allocator,
-                    list,
-                    fence,
-                    event,
-                    submitted: 0,
-                })
+                Some(Rig { device, queue, allocator, list, fence, event, submitted: 0 })
             }
         }
 
@@ -506,14 +433,8 @@ mod tests {
                 let run: ID3D12CommandList = windows::core::Interface::cast(&self.list).unwrap();
                 self.queue.ExecuteCommandLists(&[Some(run)]);
                 self.queue.Signal(&self.fence, self.submitted).unwrap();
-                self.fence
-                    .SetEventOnCompletion(self.submitted, self.event)
-                    .unwrap();
-                assert_eq!(
-                    WaitForSingleObject(self.event, 60_000),
-                    WAIT_OBJECT_0,
-                    "the software adapter did not finish"
-                );
+                self.fence.SetEventOnCompletion(self.submitted, self.event).unwrap();
+                assert_eq!(WaitForSingleObject(self.event, 60_000), WAIT_OBJECT_0, "the software adapter did not finish");
                 let removed = self.device.GetDeviceRemovedReason();
                 assert!(removed.is_ok(), "device lost: {removed:?}");
                 self.allocator.Reset().unwrap();
@@ -521,45 +442,22 @@ mod tests {
             }
         }
 
-        fn buffer(
-            &self,
-            kind: D3D12_HEAP_TYPE,
-            flags: D3D12_RESOURCE_FLAGS,
-            state: D3D12_RESOURCE_STATES,
-            bytes: u64,
-        ) -> ID3D12Resource {
-            let heap = D3D12_HEAP_PROPERTIES {
-                Type: kind,
-                ..Default::default()
-            };
+        fn buffer(&self, kind: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES, bytes: u64) -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
                 Width: bytes.max(1),
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                 Flags: flags,
                 ..Default::default()
             };
             let mut out: Option<ID3D12Resource> = None;
             // SAFETY: plain buffer creation.
-            unsafe {
-                self.device
-                    .CreateCommittedResource(
-                        &heap,
-                        D3D12_HEAP_FLAG_NONE,
-                        &desc,
-                        state,
-                        None,
-                        &mut out,
-                    )
-                    .unwrap()
-            };
+            unsafe { self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out).unwrap() };
             out.unwrap()
         }
     }
@@ -601,42 +499,22 @@ mod tests {
         let layout = texture.planes[0].layout.clone();
         let three_d = case.dimension == Dimension::Tex3d;
         let host_desc = D3D12_RESOURCE_DESC {
-            Dimension: if three_d {
-                D3D12_RESOURCE_DIMENSION_TEXTURE3D
-            } else {
-                D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            },
+            Dimension: if three_d { D3D12_RESOURCE_DIMENSION_TEXTURE3D } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D },
             Width: u64::from(case.width),
             Height: case.height,
             DepthOrArraySize: case.depth as u16,
             MipLevels: case.mips as u16,
             Format: case.format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
-        let count = if three_d {
-            case.mips
-        } else {
-            case.mips * case.depth
-        };
+        let count = if three_d { case.mips } else { case.mips * case.depth };
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
         let mut rows = vec![0u32; count as usize];
         let mut total = 0u64;
         // SAFETY: outputs for `count` subresources.
         unsafe {
-            rig.device.GetCopyableFootprints(
-                &host_desc,
-                0,
-                count,
-                0,
-                Some(footprints.as_mut_ptr()),
-                Some(rows.as_mut_ptr()),
-                None,
-                Some(&mut total),
-            );
+            rig.device.GetCopyableFootprints(&host_desc, 0, count, 0, Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total));
         }
         // The title's bytes.
         let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(case.width * 31 + case.height);
@@ -661,20 +539,12 @@ mod tests {
                 linear.fill(0);
                 continue;
             }
-            layout
-                .detile(&tiled, mip, slice, linear, pitch, pitch * r as usize)
-                .unwrap();
+            layout.detile(&tiled, mip, slice, linear, pitch, pitch * r as usize).unwrap();
         }
         // The card's way.
         let raw = raw_layout(&layout);
-        let jobs =
-            jobs(&layout, &footprints, &rows, case.mips, &raw).expect("detilable on the card");
-        let upload = rig.buffer(
-            D3D12_HEAP_TYPE_UPLOAD,
-            D3D12_RESOURCE_FLAG_NONE,
-            D3D12_RESOURCE_STATE_GENERIC_READ,
-            raw.bytes,
-        );
+        let jobs = jobs(&layout, &footprints, &rows, case.mips, &raw).expect("detilable on the card");
+        let upload = rig.buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, raw.bytes);
         let data = map(&upload);
         // SAFETY: the mapping holds `raw.bytes`.
         unsafe {
@@ -682,18 +552,8 @@ mod tests {
             write_tables(&layout, &raw, data);
             write_mask(&raw, data, held);
         }
-        let linear = rig.buffer(
-            D3D12_HEAP_TYPE_DEFAULT,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COMMON,
-            total,
-        );
-        let back = rig.buffer(
-            D3D12_HEAP_TYPE_READBACK,
-            D3D12_RESOURCE_FLAG_NONE,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            total,
-        );
+        let linear = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, total);
+        let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, total);
         rig.run(|list| {
             record(list, d, &upload, &linear, &jobs);
             // SAFETY: an open list; the buffers outlive the run. The linear
@@ -713,9 +573,7 @@ mod tests {
             let f = footprint.Footprint;
             for z in 0..m.depth as usize {
                 for y in 0..m.height as usize {
-                    let at = footprint.Offset as usize
-                        + z * f.RowPitch as usize * r as usize
-                        + y * f.RowPitch as usize;
+                    let at = footprint.Offset as usize + z * f.RowPitch as usize * r as usize + y * f.RowPitch as usize;
                     let own = m.width as usize * n;
                     if cpu[at..at + own] != card[at..at + own] {
                         if same {
@@ -743,15 +601,7 @@ mod tests {
             return;
         };
         let d = make(&rig.device).expect("the detile shader compiles");
-        let t2 = |width, height, mips, format, swizzle| Case {
-            dimension: Dimension::Tex2d,
-            width,
-            height,
-            depth: 1,
-            mips,
-            format,
-            swizzle,
-        };
+        let t2 = |width, height, mips, format, swizzle| Case { dimension: Dimension::Tex2d, width, height, depth: 1, mips, format, swizzle };
         let cases = [
             t2(1024, 1024, 11, DXGI_FORMAT_BC7_UNORM, Swizzle::SW_64KB_S),
             t2(512, 256, 10, DXGI_FORMAT_BC1_UNORM, Swizzle::SW_64KB_S),
@@ -761,41 +611,15 @@ mod tests {
             t2(129, 65, 8, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_4KB_S),
             t2(97, 61, 7, DXGI_FORMAT_R8_UNORM, Swizzle::SW_64KB_S),
             t2(77, 33, 7, DXGI_FORMAT_R16_UNORM, Swizzle::SW_4KB_D),
-            t2(
-                64,
-                64,
-                7,
-                DXGI_FORMAT_R16G16B16A16_FLOAT,
-                Swizzle::SW_64KB_D,
-            ),
-            t2(
-                50,
-                30,
-                6,
-                DXGI_FORMAT_R32G32B32A32_FLOAT,
-                Swizzle::SW_256B_S,
-            ),
+            t2(64, 64, 7, DXGI_FORMAT_R16G16B16A16_FLOAT, Swizzle::SW_64KB_D),
+            t2(50, 30, 6, DXGI_FORMAT_R32G32B32A32_FLOAT, Swizzle::SW_256B_S),
             t2(33, 17, 6, DXGI_FORMAT_R8_UNORM, Swizzle::SW_256B_D),
             t2(130, 70, 8, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::LINEAR),
             t2(61, 3, 6, DXGI_FORMAT_R8_UNORM, Swizzle::LINEAR),
-            Case {
-                depth: 6,
-                ..t2(128, 128, 8, DXGI_FORMAT_BC1_UNORM, Swizzle::SW_4KB_S)
-            },
-            Case {
-                depth: 3,
-                ..t2(70, 70, 4, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_64KB_S)
-            },
-            Case {
-                dimension: Dimension::Tex3d,
-                depth: 16,
-                ..t2(64, 32, 7, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_4KB_S)
-            },
-            Case {
-                dimension: Dimension::Tex3d,
-                depth: 40,
-                ..t2(33, 20, 6, DXGI_FORMAT_R16_UNORM, Swizzle::SW_64KB_S)
-            },
+            Case { depth: 6, ..t2(128, 128, 8, DXGI_FORMAT_BC1_UNORM, Swizzle::SW_4KB_S) },
+            Case { depth: 3, ..t2(70, 70, 4, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_64KB_S) },
+            Case { dimension: Dimension::Tex3d, depth: 16, ..t2(64, 32, 7, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_4KB_S) },
+            Case { dimension: Dimension::Tex3d, depth: 40, ..t2(33, 20, 6, DXGI_FORMAT_R16_UNORM, Swizzle::SW_64KB_S) },
         ];
         let mut all = true;
         for case in &cases {
@@ -804,10 +628,7 @@ mod tests {
         // Levels on demand: levels 0 and 1 not the title's (zeros), the rest held.
         all &= both(&mut rig, &d, &cases[0], !0b11);
         all &= both(&mut rig, &d, &cases[4], !0b1);
-        assert!(
-            all,
-            "the card's detiling differs from the CPU's (see above)"
-        );
+        assert!(all, "the card's detiling differs from the CPU's (see above)");
     }
 
     /// The costs this replaces, on this PC (run alone, in release:
@@ -837,15 +658,12 @@ mod tests {
             // Copies of the title's bytes past the CPU's caches (some 200
             // MB), read in turn: cold, as title memory is.
             let copies = ((200usize << 20) / layout.size as usize).clamp(2, 64);
-            let tiled: Vec<Vec<u8>> = (0..copies)
-                .map(|c| (0..layout.size).map(|i| (i * 7 + c as u64) as u8).collect())
-                .collect();
+            let tiled: Vec<Vec<u8>> = (0..copies).map(|c| (0..layout.size).map(|i| (i * 7 + c as u64) as u8).collect()).collect();
             // Linear rows of 256-byte aligned pitch, subresources 512 aligned.
             let mut places = vec![];
             let mut total = 0usize;
             for m in &layout.mips {
-                let pitch =
-                    (m.width as usize * layout.desc.element_bytes as usize).next_multiple_of(256);
+                let pitch = (m.width as usize * layout.desc.element_bytes as usize).next_multiple_of(256);
                 places.push((total, pitch, m.height as usize));
                 total = (total + pitch * m.height as usize).next_multiple_of(512);
             }
@@ -855,12 +673,7 @@ mod tests {
                 use windows_sys::Win32::System::Memory::*;
                 // SAFETY: a fresh allocation of our own, never freed (a test).
                 unsafe {
-                    let at = VirtualAlloc(
-                        std::ptr::null(),
-                        bytes,
-                        MEM_COMMIT | MEM_RESERVE,
-                        PAGE_READWRITE | PAGE_WRITECOMBINE,
-                    );
+                    let at = VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_WRITECOMBINE);
                     assert!(!at.is_null());
                     std::slice::from_raw_parts_mut(at.cast::<u8>(), bytes)
                 }
@@ -876,9 +689,7 @@ mod tests {
             };
             let detile = time(&mut |t| {
                 for (mip, &(at, pitch, h)) in places.iter().enumerate() {
-                    layout
-                        .detile(t, mip as u32, 0, &mut linear[at..], pitch, pitch * h)
-                        .unwrap();
+                    layout.detile(t, mip as u32, 0, &mut linear[at..], pitch, pitch * h).unwrap();
                 }
             });
             let copy = time(&mut |t| {

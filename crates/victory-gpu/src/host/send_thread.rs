@@ -1,9 +1,9 @@
-//! `VICTORY_SEND_THREAD=1` (step 5a; the recording on the thread is not
-//! built: any other value is off). A submission sent ahead (`Host::submit`
-//! with `late`) used to end, on the submitting thread (the one named
+//! `VICTORY_SEND_THREAD=1` (the recording on the thread is not built: any
+//! other value is off). A submission sent ahead (`Host::submit` with
+//! `late`) used to end, on the submitting thread (the one named
 //! victory-submit in queue/behind.rs), with ExecuteCommandLists of its
 //! lists, the Signal of its fence value, `awake::sent`, the timeline stamp
-//! and `Host::card_sent`. With the switch the thread hands that tail to one
+//! and `Host::queue_send`. With the switch the thread hands that tail to one
 //! thread of ours, `victory-send`, and goes on to prepare the next
 //! submission. The inline path calls the same [`Job::run`], so the old
 //! behaviour is this code.

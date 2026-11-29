@@ -47,23 +47,134 @@ pub(crate) struct Pending {
     screen: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
-    /// One-shot head blend-shape map (`61e54e90adccaf6a`): prequeued and waited
-    /// for up to 2 s on first dispatch (`VICTORY_HEAD_MAP_WAIT=0`: off).
-    head_map: bool,
-    wait_for_head_map: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
-    /// When a draw or dispatch first asked for it ([`stamp`]; 0: none has),
-    /// and when it was put on [`Queue::requested`] (0: it was not). Both for
-    /// [`skip_wait`].
-    asked_ms: AtomicU64,
-    queued_ms: AtomicU64,
+    /// The last title frame a draw asked for it and found it not made
+    /// ([`newest`]).
+    asked_frame: AtomicU64,
 }
 
-/// Whether a compute shader of the pipeline carries `name`, a pipeline from
-/// pieces by the book's record of its program (`Shader::has_name`).
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
-    shaders.iter().any(|s| s.stage == "compute" && s.has_name(name))
+    shaders
+        .iter()
+        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+}
+
+/// Compute shader classes that only feed or walk ray-tracing structures and
+/// produce unused work when the structure builder is off and every ray misses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeadRtKind {
+    /// `CSComputeSkinning*`: poses animated meshes solely for BVH input.
+    /// Non-RT skinning (`CS_PedStandardSkinning*`, `CS_PosOnlyLodSkinning*`,
+    /// `computeclothSkinning`) uses different names and never matches.
+    Skin,
+    /// `CSGenerateHairVB`: generates hair geometry for BVH input.
+    Hair,
+    /// `CS_ScreenProbes_TraceRays*_BVH*`: traces screen probes against BVH
+    /// (voxel and fallback forms do not walk BVH and must keep running).
+    ProbeTraceBvh,
+    /// `CS_RaytraceVBuffer*` (non-Voxels, non-Fallback): traces reflections
+    /// against BVH.
+    RaytraceVBuffer,
+    /// `CS_Primary_GatherCopy`: primary probe gather/copy (opt-in skip via
+    /// `VICTORY_RT_SKIP_GATHER_COPY=1`).
+    PrimaryGatherCopy,
+}
+
+fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
+    let has = |needle: &[u8]| container.windows(needle.len()).any(|w| w == needle);
+    if has(b"CSComputeSkinning") {
+        Some(DeadRtKind::Skin)
+    } else if has(b"CSGenerateHairVB") {
+        Some(DeadRtKind::Hair)
+    } else if has(b"CS_ScreenProbes_TraceRays")
+        && has(b"_BVH")
+        && !has(b"Voxels")
+        && !has(b"Fallback")
+    {
+        Some(DeadRtKind::ProbeTraceBvh)
+    } else if has(b"CS_RaytraceVBuffer") && !has(b"Voxels") && !has(b"Fallback") {
+        Some(DeadRtKind::RaytraceVBuffer)
+    } else if has(b"CS_Primary_GatherCopy") {
+        Some(DeadRtKind::PrimaryGatherCopy)
+    } else {
+        None
+    }
+}
+
+/// Configuration for opt-in skipping of ray-tracing compute passes while the
+/// structure builder is off. Independently selectable from `VICTORY_BVH_NO_HIT`
+/// so miss-only shaders and skipped producers can be A/B compared separately
+/// against the same baseline; always off when `VICTORY_BVH_BUILDER=1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeadRtPolicy {
+    skip_dead: bool,
+    skip_gather_copy: bool,
+}
+
+impl DeadRtPolicy {
+    fn from_env(
+        builder_env: Option<&std::ffi::OsStr>,
+        skip_dead_env: Option<&std::ffi::OsStr>,
+        skip_gather_copy_env: Option<&std::ffi::OsStr>,
+    ) -> Self {
+        let builder_on = builder_env.is_some_and(|v| v == "1");
+        let skip_dead = !builder_on && skip_dead_env.is_some_and(|v| v == "1");
+        let skip_gather_copy = !builder_on && skip_gather_copy_env.is_some_and(|v| v == "1");
+        Self {
+            skip_dead,
+            skip_gather_copy,
+        }
+    }
+
+    fn current() -> Self {
+        static POLICY: OnceLock<DeadRtPolicy> = OnceLock::new();
+        *POLICY.get_or_init(|| {
+            let policy = Self::from_env(
+                std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
+                std::env::var_os("VICTORY_RT_SKIP_DEAD").as_deref(),
+                std::env::var_os("VICTORY_RT_SKIP_GATHER_COPY").as_deref(),
+            );
+            if policy.skip_dead || policy.skip_gather_copy {
+                tracing::info!(
+                    skip_dead = policy.skip_dead,
+                    skip_gather_copy = policy.skip_gather_copy,
+                    "opt-in ray-tracing compute pass skipping enabled while BVH builder is off"
+                );
+            }
+            policy
+        })
+    }
+}
+
+fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'static str> {
+    if !policy.skip_dead && !policy.skip_gather_copy {
+        return None;
+    }
+    for shader in shaders {
+        if shader.stage != "compute" {
+            continue;
+        }
+        match dead_rt_kind(&shader.container) {
+            Some(DeadRtKind::Skin) if policy.skip_dead => {
+                return Some("ray-tracing skinning pass without BVH, left out");
+            }
+            Some(DeadRtKind::Hair) if policy.skip_dead => {
+                return Some("ray-tracing hair geometry pass without BVH, left out");
+            }
+            Some(DeadRtKind::ProbeTraceBvh) if policy.skip_dead => {
+                return Some("screen-probe BVH trace pass without BVH, left out");
+            }
+            Some(DeadRtKind::RaytraceVBuffer) if policy.skip_dead => {
+                return Some("ray-tracing vbuffer pass without BVH, left out");
+            }
+            Some(DeadRtKind::PrimaryGatherCopy) if policy.skip_gather_copy => {
+                return Some("primary probe gather-copy pass without BVH, left out");
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Shader hashes whose pipelines are left out in every build
@@ -72,9 +183,6 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
 /// `CS_DefragHeap_ComputeRelocations` (02384a60fda6f2d0), translatable for
 /// 32-lane hosts through host waves that meet by spinning, took 11.85 ms of
 /// the card a frame in the first gameplay area (timing run, 2026-11-26).
-/// The hashes are those of the title's own containers, and a pipeline made
-/// from pieces (`VICTORY_PIPELINE_PIECES=1`) is left out when the title's
-/// container of the same program is named (`Shader::is`).
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
@@ -94,69 +202,30 @@ fn leave_out() -> &'static [String] {
 /// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
 /// runs r_water1 and r_water3 of 2026-11-26: 25 fps with them, 30 without, the blocks gone;
 /// fxceless/victory-fork's README of 2026-11-27 names the same two programs and form). Left
-/// out there, the water has no light of its own depth (darker, bluer) and no blocks;
-/// `VICTORY_WATER_LIGHT=1` runs them as before.
+/// out there, the water has no light of its own depth (darker, bluer) and no blocks.
+/// foxhound 0.2.0-pre.3 fixed the blocks (64-lane programs on 32-lane waves:
+/// `VICTORY_LOOPS_WAVE`, `VICTORY_LDS_FIRST_INIT`), so they run now unless
+/// `VICTORY_WATER_LIGHT=0` (an empty value, an earlier version's saved OFF, runs them too).
 const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    !*ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1"))
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0"))
         && victory_shader::emit::host_settings()[0] == 32
-        && shaders.iter().any(|s| WATER_LIGHT.iter().any(|h| s.is(h)))
+        && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
-/// Whether the title's own ray tracing is asked for: its structure builder
-/// runs (`VICTORY_BVH_BUILDER=1`), which `VICTORY_RT_NATIVE=1` asks for as
-/// well (the title's calls of the builder then also go through
-/// `victory_hle::modules::bvh_builder`). With neither, nothing changes.
-pub(super) fn builder_asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| {
-        ["VICTORY_BVH_BUILDER", "VICTORY_RT_NATIVE"]
-            .iter()
-            .any(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
-    })
-}
-
-pub(super) const DEAD_RT_NAMES: [&[u8]; 10] = [
-    b"CS_ScreenProbes_GenerateShaderBins",
-    b"CS_ScreenProbes_GenerateRayBins",
-    b"CS_ClearRayBins",
-    b"CS_GenerateRayBinOffsets",
-    b"CS_ScreenProbes_EvaluateRayRequests_RayBinning",
-    b"CS_ScreenProbes_TraceRays_BVH",
-    b"CS_DeferredFallback_BVH",
-    b"CS_CalcRTClassificationListCounts",
-    b"CS_ShadowTileBalanceRTCost",
-    b"CS_WriteRTClassificationResults",
-];
-
-/// `VICTORY_SKIP_DEAD_RT=1` skips all ten passes without a BVH builder.
-/// `bins` skips only the first four bin passes, keeping ray-request
-/// evaluation for the miss path. Unset or 0 leaves the passes enabled.
-pub(super) fn dead_rt_passes() -> &'static [&'static [u8]] {
-    static NAMES: OnceLock<&[&[u8]]> = OnceLock::new();
-    NAMES.get_or_init(|| dead_rt_passes_for(builder_asked(), std::env::var("VICTORY_SKIP_DEAD_RT").ok().as_deref()))
-}
-
-fn dead_rt_passes_for(builder: bool, mode: Option<&str>) -> &'static [&'static [u8]] {
-    match (builder, mode) {
-        (false, Some("1")) => &DEAD_RT_NAMES,
-        (false, Some("bins")) => &DEAD_RT_NAMES[..4],
-        _ => &[],
-    }
-}
-
-fn left_out(shaders: &[Arc<Shader>], dead_rt: &[&[u8]]) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().iter().any(|h| s.is(h))) {
+fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
+    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
     if water_light_left_out(shaders) {
-        return Some("the water's tiled light on a host of 32-lane waves (dark blocks; VICTORY_WATER_LIGHT=1 runs it), left out");
+        return Some("the water's tiled light on a host of 32-lane waves, left out (VICTORY_WATER_LIGHT=0)");
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
-        if builder_asked() {
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        if builder {
             return false;
         }
         // Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while
@@ -166,48 +235,50 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: &[&[u8]]) -> Option<&'static str> 
     if skip_rt && named(shaders, b"CS_RaytracingResolve") {
         return Some("shades ray-tracing hits without BVH, left out");
     }
+    // The screen probes' ray activation runs without the structure builder
+    // too: left out, the probes kept stale values and surfaces lit mostly by
+    // them took a magenta or violet cast (papers on a wall, irises), at no
+    // frame-rate gain (bisected and measured by a tester, issue #2 of the
+    // public repository, 2026-11-27). `VICTORY_ACTIVATE_RAYS=0`: left out,
+    // as before.
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
-    let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
-        if builder_asked() {
-            return std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0");
-        }
-        std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
-    });
+    let skip_activate =
+        *SKIP_ACTIVATE_RAYS.get_or_init(|| std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0"));
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
-    if dead_rt.iter().any(|name| named(shaders, name)) {
-        return Some("BVH-only ray work (VICTORY_SKIP_DEAD_RT), left out");
+    if let Some(reason) = dead_rt_left_out(shaders, dead_rt) {
+        return Some(reason);
     }
     None
 }
 
-/// The programs of the first scene's producers, by the hashes of the title's
-/// own containers (`Shader::is` also matches them when made from pieces).
-const SCENE_INPUT: [&str; 6] = [
-    "970c4fbb3b017c0e",
-    "068c90badc86f1fd",
-    "e4a7e088c7780ce8",
-    "ebe4e53f031f5249",
-    "2cc4c197ee29e291",
-    "369cbe906ea72764",
-];
-
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
 /// launch so cutscene lighting, tiling, and bakes never miss their first frame.
+///
+/// `61e54e90adccaf6a` is the compute program that builds the heads' blend-shape
+/// map, which the title dispatches once: a dispatch dropped while its pipeline
+/// was still being made left the faces without their skin, eyes and teeth
+/// floating (the pipeline was made 29.8 s after its first bind on an RTX 4090,
+/// TaynanGT/Vice-Tay#372; avatarmanz/VIctory-7900XTX#166). Made at creation it
+/// was ready 48 s before that bind there.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
-        SCENE_INPUT
-            .iter()
-            .chain(crate::draw::BAKE_PIXEL_SHADERS.iter())
-            .any(|h| s.is(h))
+        matches!(
+            s.hash.as_str(),
+            "970c4fbb3b017c0e"
+                | "068c90badc86f1fd"
+                | "e4a7e088c7780ce8"
+                | "ebe4e53f031f5249"
+                | "2cc4c197ee29e291"
+                | "369cbe906ea72764"
+                | HEAD_BLEND_SHAPE_MAP
+        ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
     })
 }
 
-fn head_map_wait() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAD_MAP_WAIT").is_none_or(|v| v != "0"))
-}
+/// The compute program that builds the heads' blend-shape map ([`scene_input`]).
+const HEAD_BLEND_SHAPE_MAP: &str = "61e54e90adccaf6a";
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
@@ -217,36 +288,37 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
+        Self::new_with(shaders, graphics, DeadRtPolicy::current())
+    }
+
+    fn new_with(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        dead_rt: DeadRtPolicy,
+    ) -> Pending {
         let mut key = blake3::Hasher::new();
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
-        // Losing this one-shot producer leaves eyes and teeth without surrounding skin.
-        let head_map = graphics.is_none()
-            && matches!(&shaders[..], [shader] if shader.stage == "compute" && shader.is("61e54e90adccaf6a"));
-        let wait_for_head_map = head_map && head_map_wait();
-        let scene_input = wait_for_head_map || scene_input(&shaders);
+        let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
-        let left_out = left_out(&shaders, dead_rt_passes());
+        let left_out = left_out(&shaders, dead_rt);
         Pending {
             screen,
             scene_input,
-            head_map,
-            wait_for_head_map,
             left_out,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            asked_frame: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
-            asked_ms: AtomicU64::new(0),
-            queued_ms: AtomicU64::new(0),
         }
     }
 
@@ -364,73 +436,9 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
-fn wait_for_made<T>(made: &OnceLock<T>, started: Instant, allowance: Duration) -> Option<&T> {
-    if let Some(result) = made.get() {
-        return Some(result);
-    }
-    if started.elapsed() >= allowance {
-        return made.get();
-    }
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while made.get().is_none() {
-        let left = allowance.saturating_sub(started.elapsed());
-        if left.is_zero() {
-            break;
-        }
-        held = done.wait_timeout(held, left).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    made.get()
-}
-
-struct HeadMapWait {
-    allowance: Duration,
-    timed_out: AtomicBool,
-}
-
-impl HeadMapWait {
-    const fn new(allowance: Duration) -> Self {
-        Self { allowance, timed_out: AtomicBool::new(false) }
-    }
-
-    fn wait<'a>(&self, pipeline: &'a Pending) -> Option<&'a Option<HostPipeline>> {
-        if self.timed_out.load(Ordering::Acquire) {
-            return pipeline.made.get();
-        }
-        let made = wait_for_made(&pipeline.made, Instant::now(), self.allowance);
-        if made.is_none() && !self.timed_out.swap(true, Ordering::AcqRel) {
-            tracing::warn!(
-                key = pipeline.key,
-                frame = crate::frame::current(),
-                budget_ms = self.allowance.as_millis() as u64,
-                "head blend-shape map pipeline still pending at its dispatch deadline"
-            );
-        }
-        made
-    }
-}
-
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    ready_as(p, false)
-}
-
-/// A compute dispatch may run only once on a scene change. Wait for its
-/// worker to finish so that the next passes get the data it produces.
-pub(crate) fn ready_dispatch(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    ready_as(p, true)
-}
-
-/// `VICTORY_PIPELINE_COMPUTE_WAIT=0` restores the frame budget and the
-/// separate two-second allowance for the head blend-shape map.
-fn compute_waits() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
-}
-
-fn ready_as(p: &Arc<Pending>, dispatch: bool) -> Option<&HostPipeline> {
-    static HEAD_MAP_WAIT: HeadMapWait = HeadMapWait::new(Duration::from_secs(2));
     if p.left_out.is_some() {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -440,110 +448,80 @@ fn ready_as(p: &Arc<Pending>, dispatch: bool) -> Option<&HostPipeline> {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
     }
-    let mut made = p.made.get();
-    if made.is_none() {
-        let first = p.asked_ms.load(Ordering::Relaxed) == 0
-            && p.asked_ms.compare_exchange(0, stamp(), Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if p.made.get().is_none() {
+        let frame = crate::frame::current();
+        p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
-        made = if dispatch && p.graphics.is_none() && compute_waits() {
-            Some(p.made.wait())
-        } else if dispatch && p.wait_for_head_map {
-            HEAD_MAP_WAIT.wait(p)
+        if p.graphics.is_none() && compute_waits() && compute_room(frame) {
+            // Made here, or waited for while a worker makes it.
+            let began = Instant::now();
+            p.make();
+            compute_spent(frame, began.elapsed());
         } else {
-            wait(p, crate::frame::current(), first);
-            p.made.get()
-        };
+            wait(p, crate::frame::current());
+        }
     }
-    made?.as_ref()
+    p.made.get()?.as_ref()
 }
 
-/// [`crate::host::now_ms`], never 0 (its first call returns 0): 0 stands for
-/// "never" where these are kept.
-fn stamp() -> u64 {
-    crate::host::now_ms().max(1)
-}
-
-/// How long ago `then` ([`stamp`]) was; `None` for 0.
-fn since(then: u64, now: u64) -> Option<Duration> {
-    (then != 0).then(|| Duration::from_millis(now.saturating_sub(then)))
-}
-
-/// Why [`wait`] does not wait ([`skip_wait`]).
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum Skip {
-    /// It was first asked for longer ago than a frame's budget.
-    Old,
-    /// No worker has it, and the oldest requested pipeline no worker has
-    /// taken has stood for longer than a frame's budget.
-    Behind,
-}
-
-/// Whether a wait for a pipeline can be given up before it begins, because it
-/// cannot end within `budget`: `in_hand` is whether a worker is making it,
-/// `front` how long the oldest entry of [`Queue::requested`] has stood there
-/// (`None`: the list is empty), `asked` how long ago it was first asked for
-/// (`None`: just now).
+/// Whether a dispatch waits for its compute pipeline until it is made,
+/// whatever the frame's budget ([`wait_budget`]); a draw still waits within
+/// the budget and is dropped while its pipeline is not there.
 ///
-/// A pipeline that was asked for a whole budget ago was waited for then (or
-/// was skipped for the reason below) and is still not made: a wait in every
-/// later frame only holds the list. And while the front of the line has stood
-/// a whole budget with no worker free for it, one behind it that no worker has
-/// begun cannot be made in a budget either. A burst of new pipelines on a warm
-/// cache has a young front (the workers take them within milliseconds), so its
-/// first uses keep their waits; the length of the line says nothing of that
-/// and is not asked.
-fn skip_wait(in_hand: bool, front: Option<Duration>, asked: Option<Duration>, budget: Duration) -> Option<Skip> {
-    if asked.is_some_and(|asked| asked > budget) {
-        Some(Skip::Old)
-    } else if !in_hand && front.is_some_and(|front| front > budget) {
-        Some(Skip::Behind)
-    } else {
-        None
+/// A dropped draw is drawn again in the next frame. A dropped dispatch may
+/// not be: the title runs some compute passes once, when a scene changes
+/// (a buffer reset or cleared), and what they leave is read for as long as
+/// the scene lasts. In the prison corridor a compute program met for the
+/// first time took 4.4 s to make on a 16 GB machine; its one dispatch was
+/// dropped after the half second of budget, and the windows of the room
+/// before stayed blended over the whole picture for minutes (run 195).
+/// A wait of seconds once (the pipeline library has it on the next run)
+/// against a picture wrong until the scene ends.
+/// On by default; `VICTORY_PIPELINE_COMPUTE_WAIT=0`: within the budget, as
+/// before.
+fn compute_waits_most() -> Duration {
+    static MOST: OnceLock<Duration> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let ms = std::env::var("VICTORY_PIPELINE_COMPUTE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000);
+        Duration::from_millis(ms)
+    })
+}
+
+/// The frame [`compute_spent`] counts for, and what its dispatches waited
+/// for their compute pipelines so far.
+static COMPUTE_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+
+/// Whether a dispatch of `frame` may still wait for its compute pipeline
+/// until it is made: a frame waits at most [`compute_waits_most`] for all of
+/// them together (`VICTORY_PIPELINE_COMPUTE_WAIT_MS`, 3000), then within the
+/// ordinary budget. On a first run, with nothing in the pipeline library,
+/// one frame of the prologue met dozens of compute programs and made them
+/// one after the other for over 30 s; the title's own watchdog ends the game
+/// when its frames stop that long (the access violation at
+/// `+0x23cf683`, #1031, #1428).
+fn compute_room(frame: u64) -> bool {
+    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    if spent.0 != frame {
+        *spent = (frame, Duration::ZERO);
+    }
+    spent.1 < compute_waits_most()
+}
+
+/// `took` was waited by a dispatch of `frame` for its compute pipeline.
+fn compute_spent(frame: u64, took: Duration) {
+    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    if spent.0 != frame {
+        *spent = (frame, Duration::ZERO);
+    }
+    spent.1 += took;
+    if spent.1 >= compute_waits_most() && spent.1 - took < compute_waits_most() {
+        tracing::info!(frame, waited_ms = spent.1.as_millis() as u64, "compute pipelines: this frame waited its most for them; the rest are made by the workers");
     }
 }
 
-/// When the oldest entry of [`Queue::requested`] was put there ([`stamp`]; 0:
-/// the list is empty). Written under [`QUEUE`]'s lock, read by [`wait`]
-/// without it.
-static FRONT_MS: AtomicU64 = AtomicU64::new(0);
-
-/// Whether [`wait`] counts what it does and says so every few seconds:
-/// `VICTORY_PIPELINE_WAIT_ONCE=1` or `=count` (the latter changes nothing
-/// else, for the run to compare with).
-fn waits_counted() -> bool {
+fn compute_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_some_and(|v| v == "1" || v == "count"))
-}
-
-/// Since the last line of [`waits_said`]: waits begun, microseconds waited,
-/// waits that ended with the budget and no pipeline, waits not begun for
-/// [`Skip::Old`], for [`Skip::Behind`], and those of the latter that were the
-/// pipeline's first use.
-static WAITS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-
-/// One line of [`WAITS`] at most every five seconds, from the thread that
-/// ends a wait then (a list thread of ours, or a recording thread).
-fn waits_said() {
-    static SAID_MS: AtomicU64 = AtomicU64::new(0);
-    let (now, last) = (stamp(), SAID_MS.load(Ordering::Relaxed));
-    if now.saturating_sub(last) < 5_000 || SAID_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
-        return;
-    }
-    let n: Vec<u64> = WAITS.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
-    tracing::info!(
-        "waits for host pipelines by draws and dispatches in the last {:.1} s: {} begun, {} ms waited in all, {} ended with \
-         the budget and no pipeline; not waited for: {} first asked for longer ago than the budget, {} behind a line that \
-         stood longer than the budget ({} of them a first use); {} being made (VICTORY_PIPELINE_WAIT_ONCE=1 leaves those \
-         waits out, =count only counts)",
-        now.saturating_sub(last) as f64 / 1e3,
-        n[0],
-        n[1] / 1000,
-        n[2],
-        n[3],
-        n[4],
-        n[5],
-        waiting(),
-    );
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -569,25 +547,6 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
-/// Queues `p` for the workers at once, ahead of any draw or dispatch: for
-/// pipelines that are all needed in the same instant (the structure
-/// builder's, which run all or none). Nothing waits here; [`now`] waits
-/// for one a worker has begun and makes one no worker has taken yet.
-///
-/// The builder's were made by [`now`] alone at first: one after the other
-/// on the title's recording thread at the first builder dispatch, some
-/// fifty programs at two to four a second on a cache that had none of
-/// them. The frame stood for 32 s and the title's own watchdog (30 s)
-/// ended the run.
-pub(super) fn ahead(p: &Arc<Pending>) {
-    // (One left out on purpose is never made; one without shaders has
-    // nothing to make.)
-    if p.left_out.is_some() || p.shaders.is_empty() {
-        return;
-    }
-    start(p, REQUESTED);
-}
-
 /// Whether the frame's budget is one for all threads together: a thread
 /// that waits takes what is left of it and gives back what it did not
 /// use. Counted only when a wait had ended, the budget was one per thread:
@@ -601,72 +560,12 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
-/// `VICTORY_PIPELINE_WAIT_BACKLOG=n` (read once, unset by default): past
-/// `n` pipelines queued, a draw's pipeline is not waited for at all and the
-/// draw is dropped at once, as it is when the budget runs out. Unset, every
-/// draw waits as before.
-fn backlog() -> Option<u64> {
-    static MOST: OnceLock<Option<u64>> = OnceLock::new();
-    *MOST.get_or_init(|| {
-        let most = std::env::var("VICTORY_PIPELINE_WAIT_BACKLOG").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        if let Some(most) = most {
-            tracing::info!(most, "host pipelines are not waited for while more than this many are queued");
-        }
-        most
-    })
-}
-
-/// Waits for `p` while frame `frame` has budget left; `first` is whether this
-/// is the first time a draw or dispatch asks for it.
-fn wait(p: &Pending, frame: u64, first: bool) {
+/// Waits for `p` while frame `frame` has budget left.
+fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
         return;
-    }
-    // with more queued than the workers can make within the budget, the
-    // pipeline asked for here will not arrive in time, and waiting only
-    // costs the frame: run 5 spent the whole 500 ms in every frame for two
-    // minutes while 470 were queued (about 290 ms a frame, two frames in
-    // the line), run 10 sat at 3 fps with 600 queued. passes over the
-    // screen keep their own budget and workers.
-    if !screen && backlog().is_some_and(|most| WAITING.load(Ordering::Relaxed) > most) {
-        return;
-    }
-    // `VICTORY_PIPELINE_WAIT_ONCE=1` (off by default): a wait that cannot end
-    // within the budget is not begun ([`skip_wait`]). Without it a thread
-    // takes what is left of the frame's budget in every frame in which a
-    // pipeline it draws with is unmade, whether or not a worker has it: the
-    // list stands, the line behind it does, and the title waits at its
-    // present. Up to about 215 ms a frame while pipelines asked for long ago
-    // are unmade (run of 2026-11-26 with the title's ray tracing, the same
-    // place before and after its queue ran empty: list threads 780 to 260 ms a
-    // frame, the title at its presents 258 to 41 ms). A cold pipeline first
-    // asked for while the workers keep up still costs one wait of up to the
-    // budget, as before: of the two rules only the one about the line applies
-    // to a first use, and a pass the title runs once is never asked for a
-    // second time, so the rule about age cannot lose it. Passes over the
-    // screen keep their own budget. Compiled and tested, not yet seen in a
-    // run; the line of [`waits_said`] is what a run shows it by.
-    let counted = !screen && waits_counted();
-    if !screen && p.made.get().is_none() && crate::asked_for!("VICTORY_PIPELINE_WAIT_ONCE") {
-        let now = stamp();
-        let skip = skip_wait(
-            p.queue_state.load(Ordering::Relaxed) == MAKING,
-            since(FRONT_MS.load(Ordering::Relaxed), now),
-            since(p.asked_ms.load(Ordering::Relaxed), now),
-            budget,
-        );
-        if let Some(skip) = skip {
-            if counted {
-                WAITS[if skip == Skip::Old { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
-                if skip == Skip::Behind && first {
-                    WAITS[5].fetch_add(1, Ordering::Relaxed);
-                }
-                waits_said();
-            }
-            return;
-        }
     }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
@@ -699,14 +598,6 @@ fn wait(p: &Pending, frame: u64, first: bool) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
-    if counted {
-        WAITS[0].fetch_add(1, Ordering::Relaxed);
-        WAITS[1].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-        if p.made.get().is_none() {
-            WAITS[2].fetch_add(1, Ordering::Relaxed);
-        }
-        waits_said();
-    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -792,12 +683,9 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.wait_for_head_map {
-            self.screen.push_front(p.clone());
-        } else if priority == REQUESTED && p.screen && screens_first() {
+        if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
-            p.queued_ms.store(stamp(), Ordering::Relaxed);
             self.requested.push_back(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
@@ -814,7 +702,7 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = newest(&mut self.requested).or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -827,25 +715,28 @@ impl Queue {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
     }
+}
 
-    /// For a thread of [`slow_extras`]: the first slow pipeline still
-    /// unclaimed, only while nothing is requested and no pass over the
-    /// screen waits. It does not count in `slow_now` and is not marked
-    /// `was_slow`: the workers' own limit and places stay as they are.
-    fn take_slow(&mut self) -> Option<Arc<Pending>> {
-        if !self.requested.is_empty() || !self.screen.is_empty() {
-            return None;
-        }
-        // (One promoted since it was queued is skipped, as in `pop`.)
-        let p = std::iter::from_fn(|| self.slow.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)?;
-        p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+/// `VICTORY_PIPELINE_NOW_FIRST=1`: of the requested pipelines, the first
+/// one a draw of this frame or the one before asked for, else the oldest.
+/// In the order asked alone, a cold library had the world's requests waiting
+/// 10 to 175 s behind requests of scenes the title had already left, and the
+/// frame on screen got none of its own until those were made. Off: in the
+/// order asked, as before.
+fn now_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_NOW_FIRST").is_some_and(|v| v == "1"))
+}
+
+fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
+    if !now_first() {
+        return list.pop_front();
     }
-
-    /// When the oldest requested pipeline no worker has taken was queued
-    /// ([`FRONT_MS`]).
-    fn front_ms(&self) -> u64 {
-        self.requested.front().map_or(0, |p| p.queued_ms.load(Ordering::Relaxed))
+    let since = crate::frame::current().saturating_sub(1);
+    let at = list.iter().position(|p| p.asked_frame.load(Ordering::Relaxed) >= since);
+    match at {
+        Some(at) => list.remove(at),
+        None => list.pop_front(),
     }
 }
 
@@ -872,7 +763,6 @@ fn start(p: &Arc<Pending>, priority: u8) {
         // (One woken could be a worker that takes passes over the screen
         // alone: it would leave the pipeline to nobody.)
         AVAILABLE.notify_all();
-        FRONT_MS.store(queue.front_ms(), Ordering::Relaxed);
     }
 }
 
@@ -883,70 +773,10 @@ fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop(screens_only, slow_limit()) {
-            FRONT_MS.store(queue.front_ms(), Ordering::Relaxed);
-            // Nothing asked for is left: the extra threads may take slow
-            // ones now ([`slow_extras`]).
-            if EXTRAS.load(Ordering::Relaxed) > 0
-                && queue.requested.is_empty()
-                && queue.screen.is_empty()
-                && !queue.slow.is_empty()
-            {
-                AVAILABLE.notify_all();
-            }
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
-}
-
-/// For a thread of [`slow_extras`]: the next slow pipeline, waited for.
-fn next_slow() -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if let Some(p) = queue.take_slow() {
-            return p;
-        }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
-    }
-}
-
-/// The threads of [`slow_extras`] that were started.
-static EXTRAS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// More threads that make early pipelines known to take long, only while
-/// nothing is requested (`VICTORY_PIPELINE_SLOW_WORKERS=<n>`, 0 by
-/// default): at most `processors - workers - 4`, none where the PC's memory
-/// is short or [`slow_limit`] puts nothing on the slow list. They take
-/// nothing a draw asks for and do not count in the workers' slow limit, so
-/// the workers keep their places for requested work.
-///
-/// It helps when the slow list is known but its pipelines are not cheap in
-/// this run yet: after the shaders were translated again, a driver change,
-/// or a run that ended before they were made. Runs that showed the queue
-/// at the world's first frame (2026-11-26): -221426, -222450, -223904 and
-/// -224808, 485 and 526 queued in the last two, where four workers took
-/// slow ones while twelve stood idle through menu and loading; runs with
-/// settled caches showed none (-220729, -225818, -230328, -231606), and
-/// there the extra threads stay idle. Expected from the measured 3.5-4 a
-/// second with sixteen threads: the queue at the world's first frame falls
-/// to between 0 and about 150; not verified in a run. The risk to measure
-/// in a pair of runs on an unsettled cache: in the world up to `n` slow
-/// compiles run beside the workers at the same priority; if requested
-/// pipelines come later with the switch ("dropped N without a host
-/// pipeline", the time to "host pipelines all made"), the extras need a
-/// further gate before this is recommended.
-fn slow_extras(workers: usize, processors: usize) -> usize {
-    if crate::residency::limited_host_ram() || slow_limit() == usize::MAX {
-        return 0;
-    }
-    let asked = std::env::var("VICTORY_PIPELINE_SLOW_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
-    extras_for(asked, workers, processors)
-}
-
-/// `asked` extra threads, capped at the processors left after `workers`
-/// and four more.
-fn extras_for(asked: usize, workers: usize, processors: usize) -> usize {
-    asked.min(processors.saturating_sub(workers + 4))
 }
 
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
@@ -987,6 +817,9 @@ fn workers() -> bool {
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
                     let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+                    if !screens_only {
+                        crate::cores::keep_off_the_frames_cores("victory-pipelines");
+                    }
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
@@ -1011,45 +844,8 @@ fn workers() -> bool {
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "no pipeline worker");
             } else {
-                running |= !screens_only;
+                running = true;
             }
-        }
-        // Read once, here ([`slow_extras`]); none with it unset. the screen
-        // workers count among the threads already making pipelines.
-        let extras = if running { slow_extras(workers + screens, std::thread::available_parallelism().map_or(2, |n| n.get())) } else { 0 };
-        for i in 0..extras {
-            let spawned = std::thread::Builder::new().name(format!("victory-pipelines-slow-{i}")).spawn(|| {
-                let lowest = std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                // SAFETY: a plain call on our own thread.
-                unsafe {
-                    use windows::Win32::System::Threading::*;
-                    let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                    let _ = SetThreadPriority(GetCurrentThread(), priority);
-                }
-                loop {
-                    let p = next_slow();
-                    p.make();
-                    // As the workers do: "(N being made)" comes back to zero
-                    // and the cache is saved.
-                    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                        drained();
-                    } else {
-                        super::library::save(false);
-                    }
-                }
-            });
-            match spawned {
-                Ok(_) => {
-                    EXTRAS.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) => tracing::warn!(error = %e, "no extra pipeline thread for slow ones"),
-            }
-        }
-        if extras > 0 {
-            tracing::info!(
-                extras = EXTRAS.load(Ordering::Relaxed),
-                "threads that make slow pipelines while nothing is requested (VICTORY_PIPELINE_SLOW_WORKERS)"
-            );
         }
         running
     })
@@ -1067,7 +863,6 @@ fn drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
-            slow_this_run = super::library::SLOW_NOW.load(Ordering::Relaxed),
             "host pipelines all made"
         );
     }
@@ -1077,44 +872,6 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dead_rt_skips_only_the_selected_bvh_passes() {
-        let shader = |stage, name: &[u8]| Arc::new(Shader {
-            stage,
-            hash: String::new(),
-            container: name.to_vec(),
-            ambient: None,
-            program: None,
-            stock: OnceLock::new(),
-            translated: OnceLock::new(),
-        });
-        let all = dead_rt_passes_for(false, Some("1"));
-        let bins = dead_rt_passes_for(false, Some("bins"));
-        let bin = [shader("compute", b"CS_ScreenProbes_GenerateShaderBins")];
-        let evaluate = [shader("compute", b"CS_ScreenProbes_EvaluateRayRequests_RayBinning")];
-        assert!(dead_rt_passes_for(false, None).is_empty());
-        assert!(dead_rt_passes_for(false, Some("0")).is_empty());
-        assert!(left_out(&bin, dead_rt_passes_for(true, Some("1"))).is_none());
-        assert!(left_out(&bin, all).is_some());
-        assert!(left_out(&bin, bins).is_some());
-        assert!(left_out(&evaluate, all).is_some());
-        assert!(left_out(&evaluate, bins).is_none());
-        for name in DEAD_RT_NAMES {
-            assert!(left_out(&[shader("compute", name)], all).is_some());
-            assert!(left_out(&[shader("pixel", name)], all).is_none());
-        }
-        for name in [
-            b"CS_RayMiss".as_slice(),
-            b"CS_ScreenProbes_TemporalResolve",
-            b"CS_Gather_Classified",
-            b"CS_FinalGather",
-            b"ShadowRender",
-            b"CS_GenerateShadowMasks",
-        ] {
-            assert!(left_out(&[shader("compute", name)], all).is_none());
-        }
-    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
@@ -1186,6 +943,28 @@ mod tests {
         );
     }
 
+    /// The heads' blend-shape map is a first-scene producer: started when the
+    /// title creates its pipeline, first in the workers' queue, and its dispatch
+    /// waits with the passes over the screen's budget, not the ordinary one.
+    #[test]
+    fn the_head_blend_shape_map_is_made_at_creation() {
+        let shader = |hash: &str| {
+            Arc::new(Shader {
+                stage: "compute",
+                hash: hash.to_owned(),
+                container: Vec::new(),
+                #[cfg(windows)]
+                ambient: None,
+                #[cfg(windows)]
+                translated: OnceLock::new(),
+            })
+        };
+        let head = Pending::new(vec![shader(HEAD_BLEND_SHAPE_MAP)], None);
+        assert!(head.scene_input && head.screen, "made at creation, with the screen passes' budget");
+        let other = Pending::new(vec![shader("0123456789abcdef")], None);
+        assert!(!other.scene_input && !other.screen);
+    }
+
     #[test]
     fn pending_pipeline_is_recorded_for_the_next_launch() {
         let mut p = Pending::new(Vec::new(), None);
@@ -1195,7 +974,15 @@ mod tests {
         let p = Arc::new(p);
 
         assert!(!super::super::library::wanted_early(&p.key));
-        assert!(ready(&p).is_none());
+        let r = ready(&p);
+        if compute_waits() {
+            // A compute pipeline is made on the asking thread (#243,
+            // `VICTORY_PIPELINE_COMPUTE_WAIT`, on by default): nothing waits
+            // for the next launch.
+            assert!(p.made.get().is_some());
+            return;
+        }
+        assert!(r.is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
     }
@@ -1243,94 +1030,6 @@ mod tests {
         assert!(queue.pop(false, 1).is_none());
     }
 
-    /// An extra thread takes a slow pipeline only while nothing is requested
-    /// and no pass over the screen waits, skips one promoted since, and
-    /// leaves the workers' slow count alone; the extras are capped at the
-    /// processors left.
-    #[test]
-    fn extra_threads_take_slow_ones_only_when_nothing_is_asked_for() {
-        let new = || Arc::new(Pending::new(Vec::new(), None));
-        let (long, promoted, longer, asked) = (new(), new(), new(), new());
-        let mut queue = Queue::new();
-        for p in [&long, &promoted, &longer] {
-            assert_eq!(queue.push_as(p, EARLY, true), Some(true));
-        }
-        assert_eq!(queue.push_as(&asked, REQUESTED, false), Some(true));
-        assert!(queue.take_slow().is_none());
-        assert!(Arc::ptr_eq(&queue.pop(false, 0).unwrap(), &asked));
-        let screen = {
-            let mut p = Pending::new(Vec::new(), None);
-            p.screen = true;
-            Arc::new(p)
-        };
-        if screens_first() {
-            assert_eq!(queue.push(&screen, REQUESTED), Some(true));
-            assert!(queue.take_slow().is_none());
-            assert!(Arc::ptr_eq(&queue.pop(true, 0).unwrap(), &screen));
-        }
-        assert!(Arc::ptr_eq(&queue.take_slow().unwrap(), &long));
-        assert_eq!(long.queue_state.load(Ordering::Relaxed), MAKING);
-        assert!(!long.was_slow.load(Ordering::Relaxed));
-        assert_eq!(queue.slow_now, 0);
-        // A draw asked for this one meanwhile, and a worker has it.
-        assert_eq!(queue.push_as(&promoted, REQUESTED, true), Some(false));
-        assert!(Arc::ptr_eq(&queue.pop(false, 0).unwrap(), &promoted));
-        assert!(Arc::ptr_eq(&queue.take_slow().unwrap(), &longer));
-        assert!(queue.take_slow().is_none());
-        assert_eq!(queue.slow_now, 0);
-        assert_eq!(extras_for(12, 16, 32), 12);
-        assert_eq!(extras_for(20, 16, 32), 12);
-        assert_eq!(extras_for(4, 16, 8), 0);
-        assert_eq!(extras_for(0, 2, 32), 0);
-    }
-
-    /// A wait is given up before it begins only when it cannot end within
-    /// the budget: the pipeline was first asked for longer ago than that, or
-    /// no worker has it and the front of the line has stood that long.
-    #[test]
-    fn a_wait_that_cannot_end_in_the_budget_is_not_begun() {
-        let budget = Duration::from_millis(500);
-        let (young, old) = (Some(Duration::from_millis(20)), Some(Duration::from_millis(501)));
-        // A first use on a warm cache: the front is young, the wait is kept.
-        assert_eq!(skip_wait(false, young, Some(Duration::ZERO), budget), None);
-        assert_eq!(skip_wait(false, None, None, budget), None);
-        // In a worker's hands and asked for within the budget: kept, whatever the line.
-        assert_eq!(skip_wait(true, old, young, budget), None);
-        assert_eq!(skip_wait(true, old, Some(budget), budget), None);
-        // Asked for longer ago than the budget: not begun, in hand or not.
-        assert_eq!(skip_wait(true, young, old, budget), Some(Skip::Old));
-        assert_eq!(skip_wait(false, None, old, budget), Some(Skip::Old));
-        // No worker has it and the front has stood a budget: not begun, a first use too.
-        assert_eq!(skip_wait(false, old, Some(Duration::ZERO), budget), Some(Skip::Behind));
-        assert_eq!(skip_wait(false, old, None, budget), Some(Skip::Behind));
-        // A time never noted is "just now", not "long ago".
-        assert_eq!(since(0, 10_000), None);
-        assert_eq!(since(1, 601), Some(Duration::from_millis(600)));
-        assert_eq!(since(700, 601), Some(Duration::ZERO));
-        assert_eq!(skip_wait(true, None, since(0, 10_000), budget), None);
-    }
-
-    /// The front of the requested line is the oldest entry no worker took.
-    #[test]
-    fn the_front_of_the_line_is_the_oldest_requested_one() {
-        let new = || Arc::new(Pending::new(Vec::new(), None));
-        let (early, first, second) = (new(), new(), new());
-        let mut queue = Queue::new();
-        assert_eq!(queue.front_ms(), 0);
-        assert_eq!(queue.push_as(&early, EARLY, false), Some(true));
-        assert_eq!(queue.front_ms(), 0);
-        assert_eq!(queue.push_as(&first, REQUESTED, false), Some(true));
-        first.queued_ms.store(7, Ordering::Relaxed);
-        assert_eq!(queue.push_as(&second, REQUESTED, false), Some(true));
-        second.queued_ms.store(9, Ordering::Relaxed);
-        assert_eq!(queue.front_ms(), 7);
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &first));
-        assert_eq!(queue.front_ms(), 9);
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &second));
-        assert_eq!(queue.front_ms(), 0);
-        assert_eq!(early.queued_ms.load(Ordering::Relaxed), 0);
-    }
-
     /// Passes over the screen go before all others, and workers of their own
     /// take nothing else.
     #[test]
@@ -1347,5 +1046,196 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn dead_rt_container_matcher_skips_only_rt_passes_and_never_non_rt_skinning() {
+        assert_eq!(
+            dead_rt_kind(b"..\0CSComputeSkinningRigidVelocity_1c34db0a_Wrapped\0.."),
+            Some(DeadRtKind::Skin)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CSComputeSkinningTreeAnimVelocity_a1b2c3d4_Wrapped\0.."),
+            Some(DeadRtKind::Skin)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CSComputeSkinningPedSecMotionVelocity_deadbeef_Wrapped\0.."),
+            Some(DeadRtKind::Skin)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CSGenerateHairVB_c88a8f19_Wrapped\0.."),
+            Some(DeadRtKind::Hair)
+        );
+
+        // Non-RT raster/cloth skinning passes must NEVER match.
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_PedStandardSkinning_3_00aa11bb_Wrapped\0.."),
+            None
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_PosOnlyLodSkinning_01234567_Wrapped\0.."),
+            None
+        );
+        assert_eq!(dead_rt_kind(b"..\0computeclothSkinning\0.."), None);
+        assert_eq!(dead_rt_kind(b"..\0PS_PedSkin_0001\0.."), None);
+
+        // BVH trace passes match, while Voxels / Fallback / TemporalResolve NEVER match.
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed\0.."),
+            Some(DeadRtKind::ProbeTraceBvh)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_Voxels\0.."),
+            None
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_Fallback\0.."),
+            None
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped\0.."),
+            None
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_RaytraceVBuffer_ShaderBinning_WithFar\0.."),
+            Some(DeadRtKind::RaytraceVBuffer)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_RaytraceVBuffer_Voxels_RayBinning\0.."),
+            None
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_RaytraceVBuffer_Fallback\0.."),
+            None
+        );
+
+        // Primary gather-copy is classified separately (opt-in only).
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_Primary_GatherCopy_00112233_Wrapped\0.."),
+            Some(DeadRtKind::PrimaryGatherCopy)
+        );
+    }
+
+    #[test]
+    fn dead_rt_policy_is_opt_in_independent_and_blocked_when_builder_is_on() {
+        use std::ffi::OsStr;
+        let s = OsStr::new;
+
+        assert_eq!(
+            DeadRtPolicy::from_env(None, None, None),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_gather_copy: false,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(Some(s("0")), Some(s("0")), Some(s("0"))),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_gather_copy: false,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(None, Some(s("1")), None),
+            DeadRtPolicy {
+                skip_dead: true,
+                skip_gather_copy: false,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(None, None, Some(s("1"))),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_gather_copy: true,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(Some(s("0")), Some(s("1")), Some(s("1"))),
+            DeadRtPolicy {
+                skip_dead: true,
+                skip_gather_copy: true,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(Some(s("1")), Some(s("1")), Some(s("1"))),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_gather_copy: false,
+            }
+        );
+    }
+
+    #[test]
+    fn dead_rt_policy_gates_pending_pipelines_by_stage_and_opt_in() {
+        let shader = |stage: &'static str, name: &[u8]| {
+            Arc::new(Shader {
+                stage,
+                hash: "1122334455667788".to_owned(),
+                container: name.to_vec(),
+                ambient: None,
+                translated: OnceLock::from(None),
+            })
+        };
+        let skip_dead_only = DeadRtPolicy {
+            skip_dead: true,
+            skip_gather_copy: false,
+        };
+        let gather_only = DeadRtPolicy {
+            skip_dead: false,
+            skip_gather_copy: true,
+        };
+        let default_off = DeadRtPolicy {
+            skip_dead: false,
+            skip_gather_copy: false,
+        };
+
+        let rt_skin = Pending::new_with(
+            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            None,
+            skip_dead_only,
+        );
+        assert!(rt_skin.left_out.is_some());
+
+        let non_compute = Pending::new_with(
+            vec![shader("vertex", b"CSComputeSkinningRigidVelocity_1")],
+            None,
+            skip_dead_only,
+        );
+        assert_eq!(non_compute.left_out, None);
+
+        let ped_skin = Pending::new_with(
+            vec![shader("compute", b"CS_PedStandardSkinning_3")],
+            None,
+            skip_dead_only,
+        );
+        assert_eq!(ped_skin.left_out, None);
+
+        let gather_without_opt_in = Pending::new_with(
+            vec![shader("compute", b"CS_Primary_GatherCopy_1")],
+            None,
+            skip_dead_only,
+        );
+        assert_eq!(gather_without_opt_in.left_out, None);
+
+        let gather_independent = Pending::new_with(
+            vec![shader("compute", b"CS_Primary_GatherCopy_1")],
+            None,
+            gather_only,
+        );
+        assert!(gather_independent.left_out.is_some());
+
+        let rt_skin_under_gather_only = Pending::new_with(
+            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            None,
+            gather_only,
+        );
+        assert_eq!(rt_skin_under_gather_only.left_out, None);
+
+        let rt_skin_default = Pending::new_with(
+            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            None,
+            default_off,
+        );
+        assert_eq!(rt_skin_default.left_out, None);
     }
 }

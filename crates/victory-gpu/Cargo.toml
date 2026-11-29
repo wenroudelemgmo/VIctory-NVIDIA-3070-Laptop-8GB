@@ -14,15 +14,13 @@ tracing.workspace = true
 anyhow.workspace = true
 victory-formats.workspace = true
 victory-pipeline.workspace = true
-victory-shader.workspace = true
-mimalloc = { version = "0.1", default-features = false }
+victory-shader = { workspace = true, features = ["host"] }
 
 [build-dependencies]
 blake3.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-victory-shader = { workspace = true, features = ["host"] }
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

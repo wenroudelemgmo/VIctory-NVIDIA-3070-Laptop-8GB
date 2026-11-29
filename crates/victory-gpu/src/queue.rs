@@ -44,11 +44,6 @@ struct Queue {
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
-/// The list type of a queue that draws (D3D12's direct type; 2 is compute,
-/// 3 copy): the queue a frame's render submissions go to.
-#[cfg(windows)]
-const DIRECT: u32 = 0;
-
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
 enum Held {
@@ -443,6 +438,15 @@ pub(crate) fn release_held(all: bool) {
     }
 }
 
+/// What a present does with what queues still hold ([`forces`]), for a
+/// thread of the title's that blocks on a fence and so cannot present.
+#[cfg(windows)]
+pub(crate) fn release_forced() {
+    if !behind::on() {
+        release_held(forces());
+    }
+}
+
 /// Before a submission of ours that is waited for, or a wait for flights by
 /// a thread of the title's: what the title gave its queues before goes to the
 /// card first ([`behind`]).
@@ -602,29 +606,9 @@ extern "system" fn release(this: This) -> u32 {
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
-    execute_tagged(this, count, lists, 0);
-}
-
-/// [`execute`] for lists the title tags with the frame token `token` (0:
-/// none).
-fn execute_tagged(this: This, count: u32, lists: *const This, token: u64) {
     if lists.is_null() {
         return;
     }
-    // `VICTORY_REFLEX`: a frame's first submission ends its simulation and
-    // begins its submissions. Marked here, at the title's call and on its
-    // thread, whichever way the lists then go (at once, held by a queue, or
-    // into the line of a thread of ours). Only for a queue that draws: what
-    // a streaming or upload thread sends to a copy or compute queue is not
-    // the frame's render submission, and taken for it, it would end the
-    // newest frame's simulation right after its sleep, before the title
-    // has read its input. Nothing without the switch.
-    #[cfg(windows)]
-    if !this.is_null() && queue(this).kind == DIRECT {
-        crate::streamline::title_submits(token);
-    }
-    #[cfg(not(windows))]
-    let _ = token;
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
@@ -743,35 +727,10 @@ fn overlay_resource(parameters: *const Plane) -> Option<This> {
     let resource = usize::from_ne_bytes(pointer) as This;
     crate::resource::is_resource(resource).then_some(resource)
 }
-
-/// The console's colour space for plane `index`, read at the 72-byte retail
-/// stride. The field's offset and its use of DXGI_COLOR_SPACE_TYPE values are
-/// a guess from the struct comment. Older single-plane callers pass only the
-/// 24-byte prefix, so the bytes may be garbage there; `hdr::plane_space`
-/// treats numbers it does not know by the plane's format. Gives
-/// `hdr::UNKNOWN_SPACE` for null parameters or an unreadable address.
-#[cfg(windows)]
-fn plane_colour_space(parameters: *const Plane, index: usize) -> u32 {
-    if parameters.is_null() {
-        return crate::hdr::UNKNOWN_SPACE;
-    }
-    let address = parameters
-        .cast::<RetailPlane>()
-        .wrapping_add(index)
-        .cast::<u8>()
-        .wrapping_add(std::mem::offset_of!(RetailPlane, color_space));
-    // fault-safe, like overlay_resource: the title's memory may not be mapped
-    let mut word = [0; 4];
-    if !crate::host::read_into(address, &mut word) {
-        return crate::hdr::UNKNOWN_SPACE;
-    }
-    u32::from_ne_bytes(word)
-}
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
-/// (The token names the frame for Reflex's markers, with `VICTORY_REFLEX`.)
-extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: u64, _flags: u32) {
-    execute_tagged(this, count, lists, token);
+extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
+    execute(this, count, lists);
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
 /// submissions are complete when they return, so it signals at once.
@@ -964,8 +923,14 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-/// Frames presented so far (also for `crate::host::awake`, in every build).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn presented() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
+/// The frame a list recorded now will be presented with. Used to lease movie
+/// frame generation off in presents, not wall-clock milliseconds.
+pub(crate) fn frame_count() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
@@ -1007,32 +972,6 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    // the colour space of each plane, for the host's HDR10 composition; with
-    // `VICTORY_HDR` off nothing is read and the host sees unknown spaces
-    #[cfg(windows)]
-    let spaces = if crate::hdr::asked() {
-        [
-            if planes > 0 { plane_colour_space(plane_parameters, 0) } else { crate::hdr::UNKNOWN_SPACE },
-            if planes > 1 { plane_colour_space(plane_parameters, 1) } else { crate::hdr::UNKNOWN_SPACE },
-        ]
-    } else {
-        [crate::hdr::UNKNOWN_SPACE; 2]
-    };
-    // `VICTORY_REFLEX`: this present is bound to the frame it shows, here in
-    // the title's order (the host's present may come later, on the line's
-    // thread, when the title has begun its next frame): by the frame token
-    // of the first plane if the title gives one, else by order.
-    #[cfg(windows)]
-    if crate::streamline::reflex_marking() {
-        let token = if planes > 0 {
-            // SAFETY: the title passes `planes` plane descriptions (null is
-            // tolerated).
-            unsafe { plane_parameters.as_ref() }.map_or(0, |plane| plane.token)
-        } else {
-            0
-        };
-        crate::streamline::title_presents(frame, token);
-    }
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
@@ -1111,11 +1050,15 @@ extern "system" fn present(
             .filter(|&over_res| base_res != Some(over_res))
             .and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
+        // The movie class belongs to this title frame. Decide it here, before
+        // the async line can separate the present from the plane upload that
+        // caused it, and carry the answer with the present.
+        let video = crate::streamline::take_movie_plane(frame);
         behind::present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource, spaces },
+            Shown { frame, resource, video },
         );
         called.end();
         #[cfg(feature = "diagnostics")]
@@ -1147,11 +1090,12 @@ extern "system" fn present(
                     (over_res, over_tex, over_state)
                 })
             });
+        let video = crate::streamline::take_movie_plane(frame);
         show_planes(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize, spaces },
+            Shown { frame, resource: resource as usize, video },
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1179,15 +1123,14 @@ fn frame_ends() {
     });
 }
 
-/// The frame a present shows, and the title's resource it shows.
+/// The frame a present shows, the title's resource it shows, and whether
+/// that frame was classed as a movie at the title's Present.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 struct Shown {
     frame: u64,
     resource: usize,
-    /// The title's colour space number for each plane (`hdr::UNKNOWN_SPACE`
-    /// when absent or with `VICTORY_HDR` off).
-    spaces: [u32; 2],
+    video: bool,
 }
 
 /// Shows `texture` (with optional `overlay` plane blended over it) in our window.
@@ -1201,7 +1144,7 @@ fn show_planes(
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present_planes_with(texture, state, overlay, what.spaces, what.frame);
+    let shown = host.present_planes(texture, state, overlay, what.frame, what.video);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
@@ -1263,12 +1206,56 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
+/// Whether what the queues' line holds and is free to run is run from the
+/// caller's thread before each of the title's page-mapping copies
+/// (`VICTORY_REMAP_SYNC=1`; off). Without it, a submission the title made
+/// just before such a copy may still stand in the line ([`behind`], with
+/// `VICTORY_ASYNC_SUBMIT=1` or `VICTORY_THIN=1`) when the pages are mapped.
+///
+/// Ported from Steenax6/VIctory-NVID 9e7edae, df2c40c and b63c115, where it
+/// was a stop-gap for a day for the host device lost at the open world's
+/// entry, where the title maps pages by the thousand (removal reason: hung):
+/// 34 of 115 entries lost without it, 1 of about 65 with it. Why it helped is
+/// not known. It is not the order of the reads and the remap: with the line
+/// run behind the remap none of 13 entries was lost, and with the
+/// submissions that stood reading the pages mapped before by their physical
+/// place 4 of 18 were. What the forms that held had in common is that the
+/// caller does not go on until the line is empty. That fork turned it off
+/// again for what it costs where the player moves and the title maps pages
+/// nearly every frame: 41 ms a frame of the title's two streaming threads
+/// stood in it, single calls up to 345 ms, more with list calls only written
+/// down (`crate::list::thin`: the line waits for the translation too). Since
+/// its texture slots show a new texture only once the texture's upload has
+/// run on the card (here `crate::descriptor::host::show_after` and
+/// `show_new_later`), 16 entries without it lost none (no proof: the rate
+/// was low). If the device is lost at the world's entry, this switch is the
+/// first thing to turn on.
+///
+/// That fork, after the line, also lands the flights in the air whose
+/// shaders may write the pages before it maps them, and every count above
+/// was taken with that. Here too ([`crate::host::land_before_remap`], from
+/// Steenax6/VIctory-NVID 20315a5), with or without this switch, unless
+/// `VICTORY_LAND_BEFORE_REMAP=0`: so what the line sends here lands before
+/// the remap if its shaders may write the pages. Neither is run in the game
+/// here; what the switch does here is not measured.
+#[cfg(windows)]
+fn remap_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_SYNC").is_some_and(|v| v == "1"))
+}
+
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
-/// one constant page or of unmapped pages). Done at once: every earlier
-/// submission has run.
+/// one constant page or of unmapped pages). Done at once, once the flights
+/// sent ahead whose shaders may write the pages have landed
+/// ([`crate::host::land_before_remap`]): every earlier submission has run,
+/// but for those that stand in the queues' line ([`remap_sync`] runs them
+/// first).
+/// shortcut: a submission a queue still holds behind a wait that is not
+/// met runs after the remap, where the console runs it before when it was
+/// sent first (fxceless/victory-fork #1131).
 extern "system" fn copy_page_mappings(
     _: This,
     count: u32,
@@ -1284,10 +1271,28 @@ extern "system" fn copy_page_mappings(
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's CopyPageMappings");
+    // With the switch: what the title sent before runs first (see above).
+    #[cfg(windows)]
+    if remap_sync() {
+        before_sync();
+    }
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
+    // And what that work's shaders write must land in the pages mapped
+    // now, not in those mapped next (flights sent ahead land after their
+    // submission returned). No lock of ours is held here.
+    #[cfg(windows)]
+    for b in batches.into_iter().flatten() {
+        if b.ranges.is_null() {
+            continue;
+        }
+        // SAFETY: each batch holds `count` ranges.
+        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+        let len: u64 = ranges.iter().map(|r| u64::from(r.count) * PAGE).sum();
+        crate::host::land_before_remap(b.destination, len);
+    }
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
@@ -1456,7 +1461,7 @@ mod tests {
 
     #[test]
     fn a_pair_of_timestamps_shows_the_load_it_is_given() {
-        let (start, end) = (0xd0419_6698, 0xd0419_6690);
+        let (start, end) = (0x000d_0419_6698, 0x000d_0419_6690);
         assert_eq!(as_loaded(5_000_000, end, 4_000_000) - as_loaded(5_000_000, start, 4_000_000), 4_000_000);
         assert_eq!(as_loaded(5_000_000, start, 0), 5_000_000);
         assert_eq!(as_loaded(5, start, 100), 1);

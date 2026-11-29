@@ -61,6 +61,18 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// With `VICTORY_SAMPLED_MARKS=1`: the root UAV `u<SLOT_SAMPLED>` in
+/// [`ROOT_CBV_SPACE`], one bit per view heap slot ([`SAMPLED_MARKS`]
+/// dwords), set by every texture read or sample through a slot picked from
+/// the heap. The host reads from it which of the textures shaders pick by
+/// index they use.
+pub const SLOT_SAMPLED: u8 = 251;
+/// Dwords of the [`SLOT_SAMPLED`] buffer: a bit for each of 2^22 slots
+/// (the largest host view heap, raw twins included).
+pub const SAMPLED_MARKS: u32 = 1 << 17;
+/// Root UAV `u<SLOT_MEET>`: three dwords the face-relocation compute adds to,
+/// meetings, wait iterations and wait atomics. Ours, not the title's.
+pub const SLOT_MEET: u8 = 252;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -189,58 +201,6 @@ thread_local! {
 pub fn set_raw_views(first: u32) {
     debug_assert!(first == 0 || first.is_power_of_two());
     RAW_VIEWS.store(first, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(test)]
-thread_local! {
-    /// For a test's thread alone: [`constants_raw`].
-    pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// LOCAL: on a host without raw twins (a view heap capped at 1,000,000 views: NVIDIA) and with
-/// [`constants_raw`], a table's constant buffer is read as raw bytes through its own slot: the
-/// tables that hold constant buffers are made afresh for the draw anyway, so the host puts a raw
-/// view of the bytes there instead of a constant buffer view (`VICTORY_PORT_CBV_SLOT=0`: not).
-/// Every program that reads the slot must read it so; [`constant_reads`] counts those that do not.
-pub fn constants_own_slot() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    constants_raw() && raw_views() == 0 && *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV_SLOT").map_or(true, |v| v.trim() != "0"))
-}
-
-thread_local! {
-    /// Of the program being translated on this thread: tables' constant buffers read raw
-    /// through their own slot, and read as constant buffers ([`constants_own_slot`]).
-    pub(crate) static CONSTANT_SITES: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-/// So far: reads of tables' constant buffers made raw, kept as constant buffers, and programs
-/// with both ([`constants_own_slot`]; diagnostics).
-pub static CONSTANT_READS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
-/// Takes this thread's counts of the program just translated: `(raw, kept)`.
-pub fn take_constant_sites() -> (u32, u32) {
-    let sites = CONSTANT_SITES.replace((0, 0));
-    use std::sync::atomic::Ordering::Relaxed;
-    // (Programs that read them both ways; the sites are counted where they are.)
-    if sites.0 != 0 && sites.1 != 0 {
-        CONSTANT_READS[2].fetch_add(1, Relaxed);
-    }
-    sites
-}
-
-/// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
-/// bytes, a table's through the raw twin of its slot ([`raw_views`]), a root one as a root SRV,
-/// so the host can give the card the title's bytes where they are (16-byte aligned, which a
-/// constant buffer view cannot take) instead of a copy made at every submission. The host's
-/// views must follow: the twin of every constant buffer's slot a raw view of its bytes. Part of
-/// the translation: the shader cache keys on the switch.
-pub fn constants_raw() -> bool {
-    #[cfg(test)]
-    if let Some(on) = CONSTANTS_RAW_HERE.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
@@ -848,6 +808,16 @@ impl Shader {
             self.m.named_md("dx.viewIdState", vec![view_node]);
         }
 
+        // DXIL requires every signature element packed into the same row to
+        // share one interpolation mode. Integer / SV_IsFrontFace elements must
+        // stay constant (1); otherwise a read element's mode wins over unread
+        // siblings in the same row.
+        if self.pixel {
+            reconcile_row_interp(&mut self.inputs);
+        } else if graphics {
+            reconcile_row_interp(&mut self.outputs);
+        }
+
         let sigs = if graphics {
             let ins = self.signature_md(self.inputs.clone());
             let outs = self.signature_md(self.outputs.clone());
@@ -1061,5 +1031,75 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+/// Ensures elements sharing a signature row declare one DXIL interpolation
+/// mode. Any integer or `SV_IsFrontFace` element forces the row to `constant`
+/// (`1`); otherwise, a used element's mode overrides unread siblings.
+fn reconcile_row_interp(elems: &mut [SigElement]) {
+    let mut row_mode: std::collections::HashMap<u32, (bool, Option<u8>)> =
+        std::collections::HashMap::new();
+    for e in elems.iter() {
+        let Some(row) = e.row else { continue };
+        if e.interp == 0 {
+            continue;
+        }
+        let entry = row_mode.entry(row).or_insert((false, None));
+        if e.kind == 13 || e.comp != 9 {
+            entry.0 = true;
+        } else if e.usage != 0 && entry.1.is_none() {
+            entry.1 = Some(e.interp);
+        }
+    }
+    for e in elems.iter_mut() {
+        let Some(row) = e.row else { continue };
+        if e.interp == 0 {
+            continue;
+        }
+        if let Some(&(force_const, used_mode)) = row_mode.get(&row) {
+            if force_const {
+                e.interp = 1;
+            } else if e.usage == 0
+                && let Some(m) = used_mode
+            {
+                e.interp = m;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn elem(name: &str, kind: u8, comp: u8, interp: u8, row: u32, col: u8, usage: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp,
+            interp,
+            row: Some(row),
+            col,
+            cols: 1,
+            usage,
+            half: false,
+        }
+    }
+
+    #[test]
+    fn reconcile_row_interp_matches_constant_and_used_siblings() {
+        let mut elems = vec![
+            elem("TEXCOORD", 0, 9, 2, 7, 0, 0),
+            elem("SV_IsFrontFace", 13, 5, 1, 7, 1, 1),
+            elem("TEXCOORD", 0, 9, 2, 8, 0, 0),
+            elem("TEXCOORD", 0, 9, 3, 8, 1, 1),
+        ];
+        reconcile_row_interp(&mut elems);
+        assert_eq!(elems[0].interp, 1);
+        assert_eq!(elems[1].interp, 1);
+        assert_eq!(elems[2].interp, 3);
+        assert_eq!(elems[3].interp, 3);
     }
 }

@@ -67,44 +67,10 @@ pub(super) fn folder() -> Option<PathBuf> {
     DIR.get().cloned()
 }
 
-/// The folder of the library and the lists beside it, if one was given.
-pub(super) fn dir() -> Option<&'static std::path::Path> {
-    DIR.get().map(PathBuf::as_path)
-}
-
 /// Host pipelines created, loaded from the library, and title pipelines
 /// started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
-
-/// What the calls of [`pipeline`] cost, for the "saved" line: for loads from
-/// the library, makes after a load that missed, and makes that bypassed the
-/// library (static samplers, or no library), each the count, the sum and the
-/// longest in microseconds. Written by the workers, read by the save.
-static CALL_TIMES: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
-const LOAD_CALL: usize = 0;
-const MISS_CALL: usize = 1;
-const BYPASS_CALL: usize = 2;
-
-/// Counts one call of `kind` that took `since` until now.
-fn timed(kind: usize, since: std::time::Instant) {
-    let us = since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-    let [count, sum, longest] = &CALL_TIMES[kind];
-    count.fetch_add(1, Ordering::Relaxed);
-    sum.fetch_add(us, Ordering::Relaxed);
-    longest.fetch_max(us, Ordering::Relaxed);
-}
-
-/// The calls of `kind` as "count/sum ms/longest ms".
-fn call_times(kind: usize) -> String {
-    let [count, sum, longest] = &CALL_TIMES[kind];
-    format!(
-        "{}/{:.0}/{:.0}",
-        count.load(Ordering::Relaxed),
-        sum.load(Ordering::Relaxed) as f64 / 1e3,
-        longest.load(Ordering::Relaxed) as f64 / 1e3
-    )
-}
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
@@ -296,10 +262,7 @@ thread_local! {
 
 /// The pipelines this thread makes while the guard lives have static
 /// samplers (`samplers`): they are made, never loaded from or stored in the
-/// library, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`. With
-/// `VICTORY_PIPELINE_SAMPLER_TABLE=1` (`host::sampler_table`) a stage's
-/// samplers are a table in the sampler heap and only the stages that cannot
-/// have one (no room, an integer border colour) come here.
+/// library, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`.
 ///
 /// Why: the card's driver (NVIDIA, 4070 SUPER) keeps static samplers in a
 /// table of its own and puts their places in that table into the compiled
@@ -533,16 +496,6 @@ fn library() -> Option<&'static Library> {
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            // A library filled before static samplers were made in a kept
-            // order (`super::samplers`) holds pipelines of any order: a
-            // pipeline loaded from it may sample with other samplers than
-            // its root signature names (fxceless/victory-fork#1459). It is let go once.
-            if let Some(d) = DIR.get()
-                && super::samplers::on()
-                && !super::samplers::listed_at_start(d)
-            {
-                unlisted(d);
-            }
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
             if library.is_none() {
@@ -553,31 +506,33 @@ fn library() -> Option<&'static Library> {
         .as_ref()
 }
 
-/// Removes the library in `dir`, and one a save left beside it: they were
-/// filled with no list of static samplers beside them.
-fn unlisted(dir: &std::path::Path) {
-    for name in [LIBRARY_FILE, NEXT_FILE] {
-        let path = dir.join(name);
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
-        match std::fs::remove_file(&path) {
-            Ok(()) => tracing::info!(
-                file = name,
-                mb = meta.len() >> 20,
-                "the host pipeline library of before the static samplers' kept order is let go: its pipelines are made again"
-            ),
-            Err(e) => tracing::warn!(error = %e, file = name, "an old host pipeline library could not be removed; it is used as it is"),
-        }
+/// vkd3d-proton refuses a zero-length blob whose pointer is not null; a Rust
+/// empty slice's pointer never is.
+fn null_when_empty(bytes: &[u8]) -> *const std::ffi::c_void {
+    if bytes.is_empty() {
+        return std::ptr::null();
     }
+    bytes.as_ptr().cast()
 }
 
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
+        let pointer = null_when_empty(bytes);
+        let mut library: Option<ID3D12PipelineLibrary> = None;
         // SAFETY: the bytes outlive the library (kept beside it).
         unsafe {
-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
+            (Interface::vtable(device).CreatePipelineLibrary)(
+                Interface::as_raw(device),
+                pointer,
+                bytes.len(),
+                &ID3D12PipelineLibrary::IID,
+                (&raw mut library).cast(),
+            )
+            .ok()?;
         }
+        library.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?.cast()
     };
     if !blob.bytes().is_empty() {
         match make(blob.bytes()) {
@@ -635,10 +590,7 @@ pub(crate) fn pipeline(
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        let began = std::time::Instant::now();
-        let made = create();
-        timed(BYPASS_CALL, began);
-        return made;
+        return create();
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -653,7 +605,6 @@ pub(crate) fn pipeline(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
-            timed(LOAD_CALL, began);
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -665,10 +616,7 @@ pub(crate) fn pipeline(
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        let made_at = std::time::Instant::now();
-        let pso = create()?;
-        timed(MISS_CALL, made_at);
-        pso
+        create()?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
@@ -696,17 +644,15 @@ pub(crate) fn pipeline(
 /// pipelines (a new area, a cutscene) that is exactly when the title is
 /// waiting on them, and the write competes with texture streaming for the
 /// disk. Saves in a burst are kept to one every `VICTORY_LIBRARY_SAVE_BUSY_S`
-/// seconds (unset: the existing save schedule); the save when the queue runs dry and
+/// seconds (default 180; 20 as before); the save when the queue runs dry and
 /// the one at exit are as they were.
 pub(crate) fn save_while_busy() {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    static EVERY: OnceLock<Option<std::time::Duration>> = OnceLock::new();
-    let Some(every) = *EVERY.get_or_init(|| {
-        std::env::var("VICTORY_LIBRARY_SAVE_BUSY_S").ok().and_then(|v| v.trim().parse().ok()).map(std::time::Duration::from_secs)
-    }) else {
-        save(false);
-        return;
-    };
+    static EVERY: OnceLock<std::time::Duration> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        let secs = std::env::var("VICTORY_LIBRARY_SAVE_BUSY_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180);
+        std::time::Duration::from_secs(secs)
+    });
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         match *last {
@@ -735,14 +681,11 @@ pub(crate) fn save_while_busy() {
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
-    // `VICTORY_LIBRARY_SAVE_PRESSURE_S`: use this interval under pressure.
-    static PRESSURE: OnceLock<Option<std::time::Duration>> = OnceLock::new();
-    let pressure = PRESSURE.get_or_init(|| std::env::var("VICTORY_LIBRARY_SAVE_PRESSURE_S").ok()
-        .and_then(|v| v.trim().parse().ok()).map(std::time::Duration::from_secs));
+    const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let every = pressure.filter(|_| crate::residency::pressured()).unwrap_or(SAVE_EVERY);
+        let every = if crate::residency::pressured() { SAVE_EVERY_PRESSURED } else { SAVE_EVERY };
         if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
@@ -810,18 +753,6 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
-            slow_this_run = SLOW_NOW.load(Ordering::Relaxed),
-            new_static_samplers = super::samplers::NEW.load(Ordering::Relaxed),
-            // count/sum ms/longest ms of the calls that load from the
-            // library, make after a miss, and make without the library
-            // (static samplers); with `VICTORY_PIPELINE_SAMPLER_TABLE=1`
-            // the last should be nearly empty and the first grow by them.
-            loads = %call_times(LOAD_CALL),
-            misses = %call_times(MISS_CALL),
-            bypass = %call_times(BYPASS_CALL),
-            // the sampler tables: blocks, slots, stages with a table, stages
-            // left static, draws dropped for want of room in the heap.
-            sampler_tables = ?crate::pipeline::host::sampler_stats(),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -882,9 +813,6 @@ const SLOW_FILE: &str = "slow-pipelines.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
 static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
-/// Title pipelines that took [`SLOW_MS`] or longer to make in this run (with
-/// the driver's cache answering, a handful: `samplers`).
-pub(crate) static SLOW_NOW: AtomicU64 = AtomicU64::new(0);
 
 fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
     let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
@@ -912,7 +840,6 @@ pub(crate) fn note_time(key: &str, ms: u64) {
     if ms < SLOW_MS {
         return;
     }
-    SLOW_NOW.fetch_add(1, Ordering::Relaxed);
     let mut slow = slow_ones();
     let known = slow.get_or_insert_default().entry(key.to_owned()).or_insert(0);
     if ms > *known {
@@ -976,21 +903,6 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
-    }
-
-    /// A timed call adds to its own kind's count, sum and longest only.
-    #[test]
-    fn call_times_count_sum_and_longest() {
-        let before = |k: usize| CALL_TIMES[k].each_ref().map(|a| a.load(Ordering::Relaxed));
-        let (a, b) = (before(BYPASS_CALL), before(LOAD_CALL));
-        timed(BYPASS_CALL, std::time::Instant::now() - std::time::Duration::from_millis(30));
-        let after = before(BYPASS_CALL);
-        assert_eq!(after[0], a[0] + 1);
-        assert!(after[1] >= a[1] + 30_000);
-        assert!(after[2] >= 30_000);
-        assert_eq!(before(LOAD_CALL), b);
-        let text = call_times(BYPASS_CALL);
-        assert_eq!(text.split('/').count(), 3);
     }
 
     /// A pipeline with static samplers is made, not looked up in the library

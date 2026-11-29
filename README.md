@@ -1,43 +1,4 @@
-# VIctory on NVIDIA — RTX 3070 Laptop 8 GB Edition (V9-RELEASE)
-
-This fork extends [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) specifically for **8 GB NVIDIA Ampere GPUs (tested on RTX 3070 Laptop 8 GB, Windows 10 19045 + D3D12 Agility SDK 1.618.3, 8C/16T CPU, 32 GB RAM)** with a focus on **zero-P0 visual correctness**, **blue Chapter I water**, **zero texture bake failures under 8 GB VRAM**, and **active DLSS-G 2X/3X frame generation**.
-
-> **This repository contains no game files, shaders, saves, NVIDIA/Microsoft SDK binaries, or third-party DLLs.** All proprietary runtimes are supplied or fetched by the user locally; see [docs/asset-policy.md](docs/asset-policy.md).
-
-## RTX 3070 Laptop 8 GB Highlights (`rtx3070-v9-clean30` / V9-G)
-
-- **101 / 101 world-frame independent visual audit (`PASS, 0 P0`)**:
-  - **Blue Chapter I water restored**: paired Wave64 compute lowering (`VICTORY_WAVE_PAIRS=1`, `VICTORY_WAVE_LOOP_SKIPS=1`) + `VICTORY_WATER_LIGHT=1` + `VICTORY_WATER_TILE_SLOTS=1` eliminates black water and 16x16 dark water blocks.
-  - **Zero character corruption**: `VICTORY_RELAY=1` + `VICTORY_LATE_WAIT=1` + `VICTORY_CARD_STEPS=0` + `card_steps.rs` `D3D12_RESOURCE_STATE_GENERIC_READ` SRV state coherency fix eliminates hollow faces, floating eyes/teeth, charred skin/tunic stripes, and sky-piercing terrain slabs.
-- **8 GB VRAM & stability stack (`bake_fail = 0`, `panic = 0`)**:
-  - Ports `nv#33` (`VICTORY_PRELUDE_RECHECK=1`), `nv#280` (`VICTORY_KEEP_SHOWN=checked`), 8 GB required-bake `96%`/`90%` committed fallback (`resource.rs`, `pool.rs`), `nv#1014` (`VICTORY_GPU_RO_SKIP=1`), `nv#834` (`watch.rs` lock-free write-fault race fix), `nv#814p9` (`VIEW_SHAPES` lock split + `FxHashMap`), and `fx#1427` relay merge fast path.
-  - Safe 8 GB texture pool headroom (`76%` with DLSS-G 2X, `74%` with 3X, `88%` native; measured `< 7,200 MiB` native VRAM peak).
-- **DLSS-G 2X/3X + Async Submit unlocked under `LATE_WAIT=1`**:
-  - Fixes `queue/behind.rs` to allow the `victory-submit` worker (`VICTORY_ASYNC_SUBMIT=1`, `VICTORY_JOIN_PARTS=8`) and DLSS Frame Generation whenever `VICTORY_RELAY=1` is active, including under zero-P0 `VICTORY_LATE_WAIT=1`.
-  - Measured on RTX 3070 Laptop 8 GB (Series S, DLSS Balanced `1113x626 -> 1080p`, Streamline `2.14.16` + user-supplied Ampere DLSS-G proxy): native `17.3–18.9 FPS` in Prison (`~35–38` displayed FPS at 2X with `17–19` generated frames/s) and `11.7–13.5 FPS` native on the Boat.
-
-### Quick Start (RTX 3070 Laptop 8 GB)
-
-```powershell
-# 1. Build the pure release binary (no diagnostics overhead, mimalloc enabled)
-cargo build --profile release-native -p victory --locked
-
-# 2. Fetch NVIDIA Streamline/DLSS SDKs (optional, required for DLSS / FrameGen)
-.\Get-NVIDIA-DLSS.cmd
-
-# 3. Launch with the verified zero-P0 V9-G RTX 3070 Laptop profile
-.\PLAY_RTX3070_LAPTOP.cmd RTX3070 "D:\Path\To\YourDump\game_scarlett_master.exe"
-# Or directly via PowerShell:
-# .\scripts\play-rtx3070-laptop.ps1 -Exe "D:\Path\To\YourDump\game_scarlett_master.exe" -Profile RTX3070
-```
-
-- **Windows 10 note**: place Microsoft's D3D12 Agility SDK `D3D12\D3D12Core.dll` (1.618.3+) beside `victory.exe` (`victory.exe get-d3d12`).
-- **Two-launch rule**: after a fresh build or new shader cache, run once to warm shaders and restart once for full smoothness and clean rendering.
-- **Profiles**: `RTX3070` (DLSS Balanced + DLSS-G 2X, recommended), `RTX3070_3X` (DLSS-G 3X), `NativeNoFG` (FrameGen OFF), `Performance` (DLSS Performance + DLSS-G 2X).
-
----
-
-# VIctory on NVIDIA (Upstream Notes)
+# VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
@@ -58,7 +19,7 @@ cargo build --profile release-native -p victory --locked
 | Your card | Frame generation | Limits |
 | --- | --- | --- |
 | GeForce RTX 40 and RTX 50 | **DLSS frame generation** | 2x on RTX 40; more than 2x (up to 6x) needs an RTX 50 |
-| GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation** (DLSS frame generation needs an RTX 40 or later) | **2x at most**. DLSS upscaling still works on these cards, so the Series X profile is fine |
+| GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation**, or **DLSS multi frame generation (MFG) through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod** (F1, MFG UNLOCKER; see [below](#mfg-unlocker)) | FSR 3: **2x at most**. MFG Unlocker: a third-party mod, not made or supported by NVIDIA or by this fork; NVIDIA itself offers DLSS frame generation only on RTX 40 and later. DLSS upscaling works on these cards either way, so the Series X profile is fine |
 | Other cards (no DLSS) | **AMD FSR 3 frame generation** | **2x at most, Series S profile only** (F1 menu, CONSOLE): without DLSS the game's own upscaler, which FSR 3 needs, only takes the Series S sizes. Not tested here |
 
 - **At every start the game tells you** which one your card runs, and why
@@ -102,8 +63,9 @@ cargo build --profile release-native -p victory --locked
   The file is checked against Microsoft's signature and the tested SHA-256.
   Windows 11 keeps using its own runtime. A `D3D12` folder that is already
   there, for example from a repack or another guide (1.618, 1.620), is used
-  at the version of its `D3D12Core.dll`. Before v2026.11.27.4 that version
-  had to be 1.614, or Windows refused Direct3D 12 with `0x887E0003`.
+  at the version of its `D3D12Core.dll`. Before v2026.11.27.6 that version
+  had to be 1.614, or Windows refused Direct3D 12 with `0x887E0003` (the
+  fix in .4 and .5 did not take effect).
 - C: drive full? Set `VICTORY_HOME` to another folder, once, in a command
   prompt: `setx VICTORY_HOME D:\victory`. Then start victory.exe from a new
   window. Settings, saves, caches, logs and the downloads all go there
@@ -117,10 +79,13 @@ cargo build --profile release-native -p victory --locked
   on. So the first start plays about 20 seconds, says so at the top of the
   picture, and starts the game again. It doesn't happen again for that version
   (a mark is kept in `%LOCALAPPDATA%\victory\warmed`).
-- RTX 20 and 30 cards can try DLSS frame generation with the
-  [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod (not ours, and
-  not tested with this fork, which was only run on an RTX 50). It is an option,
-  off by default: **F1, MFG UNLOCKER, ON**, then restart. On, the next start
+- <a id="mfg-unlocker"></a>**RTX 20 and 30 cards: DLSS multi frame generation
+  (MFG) works through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker)
+  mod.** The fork supports loading it, but the mod is someone else's: it is not
+  made or supported by NVIDIA (whose DLSS frame generation is for RTX 40 and
+  later) or by this fork, and we have not tested it on an RTX 20 or 30
+  ourselves. It is an option, off by default: **F1, MFG UNLOCKER, ON**, then
+  restart. On, the next start
   downloads it by itself from the mod's own GitHub release (v1.7.2, about 5 MB,
   checked against the SHA-256 its author published) into
   `%LOCALAPPDATA%\victory\mfg-unlocker`, and every start loads it. Nothing is
@@ -130,7 +95,7 @@ cargo build --profile release-native -p victory --locked
   menu. The start's notice says "UNLOCKED BY A MOD" and the log says it was
   loaded. If the game crashes or frame generation fails, turn it off in F1 (or
   add `VICTORY_MFG_UNLOCKER=` to `%LOCALAPPDATA%\victory\victory-settings.txt`).
-  FSR 3 frame generation (2x) is the supported way on those cards. A
+  FSR 3 frame generation (2x) is the fully supported way on those cards. A
   `winmm.dll` copy of the mod beside `victory.exe` still works too.
 
 **In the game**
@@ -232,8 +197,8 @@ speed, in the picture and in simply being able to play it:
 
 - **DLSS in place of the title's upscaler**, with its model and mode to choose.
 - **DLSS frame generation with up to six frames shown for each one rendered**,
-  switched and changed while playing, without a restart (foxhound's is 2x, set
-  at the start). By Streamline's own count it shows exactly 2, 4 and 6.
+  switched and changed while playing, without a restart, once it was on at the
+  start or made ready with `-FrameGenReady` (foxhound's is 2x, set at the start). By Streamline's own count it shows exactly 2, 4 and 6.
 - **Why frame generation showed nothing on a full 12 GB card**, found and
   fixed: the card's memory is now shared out so that it has room.
 - **The frame rate at the top left of the picture**: frames rendered a second
@@ -254,6 +219,9 @@ speed, in the picture and in simply being able to play it:
   card a frame. They are left out there: no blocks and 30 fps instead of 25
   on the first boat ride (RTX 5070), with water that is darker and bluer.
   WATER LIGHT in the menu (`VICTORY_WATER_LIGHT=1`) runs them again.
+  `--set VICTORY_WATER_VOLUME_PORTALS=1` separately enables an experimental
+  lowering for the volume-portals compute shader on 32-lane hosts. An explicit
+  `VICTORY_WAVE_WIDE` setting takes precedence.
 - **One command to play**: the launcher builds the layer the first time and
   applies what the menu saved.
 - **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about
@@ -329,13 +297,6 @@ What is known to be wrong:
   about a second passes after a change before they come.
 - **The first run of every new build stutters** while the driver compiles
   pipelines (foxhound's README, *Warming up*, says how to make them ahead).
-- **32:9 (-Res wide, VICTORY_DISPLAY_WIDE) has not been run on the title.** It
-  is written (the image is patched for the wide output, the interface composite
-  is placed in the middle, DLSS and frame generation take the wide sizes from
-  the title) and compiled, not seen. What a first run has to show is listed in
-  docs/dlss.md's 32:9 notes. If the world looks stretched, the title kept a
-  16:9 camera: try VICTORY_ASPECT=5120x1440 with it (it widens projections in
-  our copy only, so the title's own culling stays narrow).
 - "SAVE AND RESTART NOW" can leave the old game's process behind without a
   window; it goes when the PC restarts.
 - What foxhound lists as wrong (the heat-haze pass left out, hitches in
@@ -378,19 +339,19 @@ fork has always had; its options:
 | `-Fps 60` | a frame rate cap (30 is the title's own) |
 | `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
 | `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
-| `-Res wide` | Series X at 5120x1440 (32:9): the title's own camera, culling and motion vectors made for the wide picture, the interface kept 16:9 in the middle; another wide size: `-Res 1440 -More @{VICTORY_DISPLAY_WIDE='3440x1440'}` |
-| `-NoFrameGenReady` | frame generation only with `-FrameGen` (it is otherwise made ready at every start, so the menu can switch it) |
+| `-FrameGenReady` | frame generation made ready but off, so the F1 menu can switch it while playing (costs frame rate: ready, frames go through Streamline's swap chain; without it, a change in F1 takes effect at the next start) |
 | `-FgType auto` / `dlss` / `fsr` | which frame generation (see the top of this page); FSR 3's DLLs from `VICTORY_FIDELITYFX_DIR`, else `amd-sdk\FidelityFX\bin` here |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
 | `-More @{VICTORY_X='1'}` | add or override any switch |
-
-The first wide start patches and writes its own copy of the image
-(`images\native-1440p-5120x1440-...`), like the other pictures.
 
 What the F1 menu saved (`victory-settings.txt`) goes over these at every start;
 delete that file to go back to them. Full screen: start the game, then run
 `.\scripts\fullscreen.ps1` in another window. Logs go to
 `%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`.
+
+If the menu works but loading a scene closes the game, see the
+[Windows memory troubleshooting guide](docs/windows-memory.md). It shows how
+to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 ## How it works, and the findings
 
@@ -399,6 +360,8 @@ delete that file to go back to them. Full screen: start the game, then run
 - [docs/architecture.md](docs/architecture.md): the layer's parts.
 - [docs/findings.md](docs/findings.md): measurements behind the choices.
 - [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
+- [docs/linux-proton.md](docs/linux-proton.md): building on Linux and first
+  runs under Proton (experimental).
 - [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing
   and the light estimate.
 - [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this
@@ -421,6 +384,10 @@ A tree of other people's work with a little on top; the history is kept.
   and the others foxhound's README names.
 - Everyone who sent pull requests to this fork before the move; that work is
   in the history, on the branch that was `main` until then.
+- Testing save sharing (F1 > EXPORT SAVE / IMPORT SAVE) with their own saves, in
+  [discussion #520](https://github.com/trustno1-coder/VIctory-NVIDIA/discussions/520):
+  [DueTonight](https://github.com/DueTonight) and
+  [mikan123pro](https://github.com/mikan123pro).
 - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time
   from a folder you supply.
 - Much of this fork's code was written with

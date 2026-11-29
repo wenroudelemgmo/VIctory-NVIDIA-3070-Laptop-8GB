@@ -3,8 +3,6 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
-#[cfg(all(windows, target_env = "msvc", feature = "agility"))]
-mod agility;
 mod census;
 mod inspect;
 #[cfg(windows)]
@@ -23,7 +21,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 /// The Direct3D 12 runtime this program asks Windows for: Microsoft's D3D12
-/// Agility SDK 1.614, from `D3D12\D3D12Core.dll` beside victory.exe where it
+/// Agility SDK 1.618, from `D3D12\D3D12Core.dll` beside victory.exe where it
 /// is there (exported by build.rs). Windows uses it only where its own is
 /// older: Windows 10's stops at shader model 6.5, and the translated shaders
 /// are 6.6 (`victory play` fetches it there; 2026-11-27, an RTX 3060 on
@@ -32,21 +30,118 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// A `D3D12Core.dll` there of another version (other forks' guides put 1.618
 /// or 1.620 there) made Windows refuse Direct3D 12 altogether, "the D3D12 SDK
 /// version configuration of the host exe is invalid" (0x887E0003; 2026-11-27,
-/// an RTX 5080 and an RTX 3080 Ti on Windows 11): [`match_d3d12_core`] asks
-/// for the version of the file that is there, before Direct3D 12 is loaded.
-/// (An atomic: the same bytes as a `u32`, in memory that can be written.)
-/// Immutable `u32 = 618` in `.rdata` matching our bundled Agility SDK `1.618.3.0`:
-/// Windows 10's `d3d12.dll` rejects mutable `.data` `AtomicU32` `D3D12SDKVersion`
-/// with `0x887E0003` (`D3D12_ERROR_INVALID_HOST_EXE_SDK_VERSION`).
-#[cfg(all(windows, not(feature = "diagnostics")))]
-#[global_allocator]
-static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
+/// an RTX 5080 and an RTX 3080 Ti on Windows 11).
+///
+/// The version asked for is written into the image itself: an immutable
+/// `u32 = 618` in `.rdata`, matching our bundled Agility SDK `1.618.3.0`.
+/// Windows 10 19045's `d3d12.dll` rejects a mutable `.data` `AtomicU32`
+/// `D3D12SDKVersion` with `0x887E0003`
+/// (`D3D12_ERROR_INVALID_HOST_EXE_SDK_VERSION`), so it cannot be set at run
+/// time. Windows reads it when `d3d12.dll` is loaded, so build.rs has that
+/// load wait for the first use: imported the usual way, it was loaded before
+/// `main`.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 #[used]
 #[allow(non_upper_case_globals)]
 pub static D3D12SDKVersion: u32 = 618;
+
+/// The Agility SDK version of a `D3D12Core.dll` (its file version is
+/// `1.<sdk>.<patch>.0`, e.g. 1.614.1.0): from the file's VS_FIXEDFILEINFO.
+///
+/// Only the tests read it: the version asked for is in the image, not read
+/// from the file beside it.
+#[cfg(test)]
+fn agility_version(dll: &[u8]) -> Option<u32> {
+    let signature = 0xFEEF_04BD_u32.to_le_bytes();
+    let at = dll.windows(4).position(|w| w == signature)?;
+    let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
+    let (major, minor) = (most >> 16, most & 0xffff);
+    (major == 1 && minor >= 600).then_some(minor)
+}
+
+/// The `D3D12SDKVersion` a `D3D12Core.dll` exports: Windows' own in
+/// System32 says which version it is (616 on Windows 11 25H2), as Microsoft's do.
+///
+/// Only the tests read it: the version asked for is in the image, not read
+/// from the file beside it.
+#[cfg(test)]
+fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(dll.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(dll.get(at..at + 4)?.try_into().ok()?));
+    let pe = u32_at(0x3c)? as usize;
+    (dll.get(pe..pe + 4)? == b"PE\0\0").then_some(())?;
+    let sections = usize::from(u16_at(pe + 6)?);
+    let optional = pe + 24;
+    let table = optional + usize::from(u16_at(pe + 20)?);
+    // PE32+ only: the export directory is the first data directory, at 112.
+    (u16_at(optional)? == 0x20b).then_some(())?;
+    let offset = |rva: u32| -> Option<usize> {
+        (0..sections).find_map(|i| {
+            let s = table + i * 40;
+            let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
+            (va <= rva && rva < va + size.max(raw_size)).then(|| (rva - va + raw) as usize)
+        })
+    };
+    let exports = offset(u32_at(optional + 112)?)?;
+    // NumberOfNames, AddressOfFunctions, AddressOfNames, AddressOfNameOrdinals
+    let count = u32_at(exports + 24)? as usize;
+    let functions_at = offset(u32_at(exports + 28)?)?;
+    let names_at = offset(u32_at(exports + 32)?)?;
+    let ordinals_at = offset(u32_at(exports + 36)?)?;
+    (0..count).find_map(|i| {
+        let name = offset(u32_at(names_at + 4 * i)?)?;
+        if dll.get(name..name + 16)? != b"D3D12SDKVersion\0" {
+            return None;
+        }
+        let ordinal = usize::from(u16_at(ordinals_at + 2 * i)?);
+        u32_at(offset(u32_at(functions_at + 4 * ordinal)?)?)
+    })
+}
+
+/// Windows' build number (19045 is Windows 10 22H2, 22000 and up Windows
+/// 11), from `RtlGetVersion`, which no compatibility shim changes.
+/// `VICTORY_WINDOWS_BUILD` stands in for it (to try Windows 10's path).
+#[cfg(windows)]
+pub(crate) fn windows_build() -> Option<u32> {
+    if let Some(build) = std::env::var("VICTORY_WINDOWS_BUILD").ok().and_then(|v| v.trim().parse().ok()) {
+        return Some(build);
+    }
+    #[repr(C)]
+    struct OsVersionInfo {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service_pack: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
+    }
+    let mut info = OsVersionInfo { size: size_of::<OsVersionInfo>() as u32, major: 0, minor: 0, build: 0, platform: 0, service_pack: [0; 128] };
+    // SAFETY: `info` is an OSVERSIONINFOW with its size set, as RtlGetVersion takes.
+    (unsafe { RtlGetVersion(&mut info) } == 0).then_some(info.build)
+}
+
+/// Whether this runs under Wine (Proton included): its ntdll exports
+/// `wine_get_version`. Wine reports Windows 10 by default, but its Direct3D
+/// 12 is vkd3d-proton, not Microsoft's.
+#[cfg(windows)]
+pub(crate) fn on_wine() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *const core::ffi::c_void;
+    }
+    let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+    // SAFETY: both names end in NUL; ntdll is loaded in every process.
+    unsafe {
+        let module = GetModuleHandleW(ntdll.as_ptr());
+        !module.is_null() && !GetProcAddress(module, c"wine_get_version".as_ptr().cast()).is_null()
+    }
+}
 
 /// `D3D12SDKPath`'s value: a pointer to a C string.
 #[cfg(windows)]
@@ -74,6 +169,8 @@ struct Cli {
     command: Command,
 }
 
+// Parsed once at start: the size of its largest variant does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
@@ -182,6 +279,11 @@ enum Command {
     Preload {
         /// The title's folder (default: the configured game folder).
         paths: Vec<PathBuf>,
+        /// Threads and processes for each of its steps, to leave the rest of
+        /// the PC free (default: `VICTORY_PRELOAD_JOBS`, else each step's
+        /// own: every core to translate, two thirds of them to make).
+        #[arg(long)]
+        jobs: Option<usize>,
     },
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program beside the
@@ -355,11 +457,18 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
-        Command::Preload { paths } => {
+        Command::Preload { paths, jobs } => {
+            // The launcher and the F1 menu's restart pass it as a switch.
+            let jobs = jobs
+                .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
+                .filter(|&n| n > 0);
+            if let Some(n) = jobs {
+                println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
+            }
             play::explain_preload();
-            translate::precompile(paths, None)?;
-            warm::run(None, None, false, false, None)?;
-            warm::into_library(None)
+            translate::precompile(paths, jobs)?;
+            warm::run(jobs, None, false, false, None)?;
+            warm::into_library(jobs)
         }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
@@ -443,15 +552,6 @@ fn show_config() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn agility_sdk_version_is_pinned_to_618() {
-        #[cfg(windows)]
-        assert_eq!(super::D3D12SDKVersion, 618);
-    }
-}
-
 /// Paths given on the command line, or the configured game + test titles.
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     if !paths.is_empty() {
@@ -464,4 +564,58 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see victory.example.toml)"
     );
     Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Real Windows is not Wine, so the Direct3D 12 check still runs here.
+    #[test]
+    fn windows_is_not_wine() {
+        assert!(!super::on_wine());
+    }
+
+    /// A D3D12Core.dll's VS_FIXEDFILEINFO: signature, structure version, then
+    /// the file version's high and low words (1.620.2.0 here).
+    fn core_bytes(major: u32, minor: u32) -> Vec<u8> {
+        let mut b = vec![0u8; 40];
+        for w in [0xFEEF_04BD_u32, 0x0001_0000, (major << 16) | minor, 2 << 16] {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        b.extend_from_slice(&[0u8; 16]);
+        b
+    }
+
+    #[test]
+    fn agility_versions_are_read_from_the_file() {
+        assert_eq!(super::agility_version(&core_bytes(1, 620)), Some(620));
+        assert_eq!(super::agility_version(&core_bytes(1, 614)), Some(614));
+        // Windows' own D3D12Core.dll (10.0.x) and files without the structure are not one.
+        assert_eq!(super::agility_version(&core_bytes(10, 0)), None);
+        assert_eq!(super::agility_version(&[0u8; 64]), None);
+        assert_eq!(super::agility_version(&core_bytes(1, 620)[..48]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_own_runtime_tells_its_version() {
+        let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap();
+        if let Ok(dll) = std::fs::read(system.join("System32").join("D3D12Core.dll")) {
+            // The runtime's own version is read only to tell what Windows has
+            // (1 to 3 on the oldest runtimes, 4 and up with an Agility SDK);
+            // the version asked for is the one in the image.
+            let v = super::exported_sdk_version(&dll).expect("System32's D3D12Core.dll exports D3D12SDKVersion");
+            assert!(v < 1000, "an exported runtime version is a small number, not garbage: {v}");
+        }
+        assert_eq!(super::exported_sdk_version(&[0u8; 64]), None);
+        assert_eq!(super::exported_sdk_version(b"MZ"), None);
+    }
+
+    /// The Agility SDK version asked for is written into the image: an
+    /// immutable `u32` in `.rdata`. Windows 10 19045's `d3d12.dll` refuses a
+    /// mutable one with `0x887E0003`, so this cannot be changed at run time.
+    #[cfg(windows)]
+    #[test]
+    fn agility_sdk_version_is_pinned_to_618() {
+        assert_eq!(super::D3D12SDKVersion, 618);
+    }
 }

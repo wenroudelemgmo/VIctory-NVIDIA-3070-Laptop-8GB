@@ -60,7 +60,11 @@ fn sweep_len() -> usize {
 /// Whether what flights may write of such a copy counts, for the steps that
 /// wait for flights or are done on the card in their order, as only its
 /// pieces written lately (`VICTORY_LAZY_NARROW=1`, with
-/// `VICTORY_LAZY_COMPARE_MB`).
+/// `VICTORY_LAZY_COMPARE_MB`). The skinning passes declare the whole
+/// constants heap written; every constant read of it then waited or was
+/// done on the card (5.5 ms a frame of planning on the submitting thread).
+/// A piece written for the first time is read as the title has it until the
+/// sweep finds it, as its write-back is late until then anyway.
 pub(super) fn narrow() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -225,7 +229,7 @@ pub(super) fn select(shadow: &Shadow, span: &CardSpan) -> Vec<(u32, u32)> {
 /// After the declared spans: the copy's forced pieces still pending, and the
 /// next pending pieces of the sweep, as spans to compare now.
 pub(super) fn sweep(shadow: &Shadow) -> Vec<CardSpan> {
-    let mut pieces: Vec<u32> = with(shadow, |state| {
+    let pieces: Vec<u32> = with(shadow, |state| {
         let n = state.pending.len();
         let mut out = Vec::new();
         for p in 0..n {
@@ -250,6 +254,7 @@ pub(super) fn sweep(shadow: &Shadow) -> Vec<CardSpan> {
         STATS[2].fetch_add(taken as u64, Ordering::Relaxed);
         out
     });
+    let mut pieces = pieces;
     pieces.sort_unstable();
     pieces.dedup();
     runs_of(shadow, &pieces)

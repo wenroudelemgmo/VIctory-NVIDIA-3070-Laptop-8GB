@@ -305,8 +305,6 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    #[cfg(feature = "diagnostics")]
-    let batched = source == batch::SOURCE;
     let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -440,7 +438,7 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, list.recording_after_uav(), (dst, before), budget, src, count, spec, ahead);
+    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
     if recorded {
         list.indirect_readable(dst);
     }
@@ -455,7 +453,7 @@ fn clamp_into(
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as(
     c: &Clamp,
-    (l, already_synced): (&ID3D12GraphicsCommandList, bool),
+    l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
@@ -525,17 +523,15 @@ fn record_clamp_as(
         uav_barrier(),
         transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
     ];
-    // Per D3D12 spec, transitioning `dst` from UNORDERED_ACCESS -> INDIRECT_ARGUMENT
-    // already flushes and orders all UAV writes to `dst` without a global UAV(NULL) stall.
-    let second = [transition(
-        dst,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-    )];
-    let skip = usize::from(!waits || already_synced);
-    if waits && already_synced {
-        crate::host::UAV_BARRIERS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
+    let second = [
+        uav_barrier(),
+        transition(
+            dst,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        ),
+    ];
+    let skip = usize::from(!waits);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);
@@ -549,7 +545,7 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second);
+        l.ResourceBarrier(&second[skip..]);
     }
     true
 }
@@ -605,7 +601,7 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, list.recording_after_uav(), (&dst, before), budget, sources, jobs);
+    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -651,11 +647,11 @@ void main() {
 }
 "#;
 
-    struct WarpHarness {
-        device: ID3D12Device,
+    pub(crate) struct WarpHarness {
+        pub(crate) device: ID3D12Device,
         queue: ID3D12CommandQueue,
         allocator: ID3D12CommandAllocator,
-        list: ID3D12GraphicsCommandList,
+        pub(crate) list: ID3D12GraphicsCommandList,
         fence: ID3D12Fence,
         submitted: u64,
         event: HANDLE,
@@ -677,12 +673,12 @@ void main() {
     }
 
     impl WarpHarness {
-        fn new() -> Option<Self> {
+        pub(crate) fn new() -> Option<Self> {
             Self::on(true)
         }
 
         /// On the software adapter, or the first one (for measurements).
-        fn on(software: bool) -> Option<Self> {
+        pub(crate) fn on(software: bool) -> Option<Self> {
             let turn = warp_turn();
             // SAFETY: plain DXGI query and D3D12 test harness setup.
             unsafe {
@@ -732,7 +728,7 @@ void main() {
         }
 
         /// CPU-mapped L0 write-back buffer matching `Shadow`'s heap type.
-        fn shared_buffer(&self, size: u64) -> (ID3D12Resource, *mut u8, u64) {
+        pub(crate) fn shared_buffer(&self, size: u64) -> (ID3D12Resource, *mut u8, u64) {
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_CUSTOM,
                 CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -775,7 +771,7 @@ void main() {
         }
 
         /// Device-local `DEFAULT`-heap UAV scratch buffer.
-        fn default_uav(&self, size: u64) -> ID3D12Resource {
+        pub(crate) fn default_uav(&self, size: u64) -> ID3D12Resource {
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
@@ -832,7 +828,7 @@ void main() {
             sig.unwrap()
         }
 
-        fn submit_and_wait(&mut self) {
+        pub(crate) fn submit_and_wait(&mut self) {
             self.submitted += 1;
             // SAFETY: closing, executing, waiting on fence, and resetting our list.
             unsafe {
@@ -2175,7 +2171,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // (`eff_count = 2` out of `MAX = 4096`) reusing `dst_buf` in the same list!
         assert!(record_clamp_as(
             &warp.clamp,
-            (&warp.list, false),
+            &warp.list,
             (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
             budget_gpu,
             (&src_buf, ARGS_OFFSET as u64),
@@ -2222,7 +2218,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // access.
         assert!(record_clamp_as(
             &warp.clamp,
-            (&warp.list, false),
+            &warp.list,
             (&dst_buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
             budget_gpu,
             (&src_buf, ARGS_OFFSET as u64),
@@ -2339,7 +2335,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             }
             assert!(record_clamp_as(
                 &warp.clamp,
-                (&warp.list, false),
+                &warp.list,
                 (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
                 budget_gpu,
                 (&src_buf, 0),
@@ -2423,7 +2419,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
 
         assert!(record_clamp_as(
             &warp.clamp,
-            (&warp.list, false),
+            &warp.list,
             (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
             budget_gpu,
             (&src_buf, 0),
@@ -2634,7 +2630,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         }
         assert!(record_clamp_as(
             &clamp,
-            (&warp.list, false),
+            &warp.list,
             (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
             budget_gpu,
             (&src_buf, 0),
@@ -2699,8 +2695,10 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             }
             sig.unwrap()
         };
-        // Each record costs exactly half the budget. Two fill it even when
-        // a refused record leaves the remaining budget available.
+        // Two records of 65,535 x 16 groups (64 threads each, 2^26 - 2,048
+        // threads), then one of 32 groups (2,048 threads): together exactly
+        // the budget, so the small record after them does not fit whether
+        // or not a record that does not fit takes the rest (`rest`).
         let Some((big, big_ptr)) = host.shared_buffer(3 * u64::from(STRIDE)) else {
             return;
         };
@@ -2713,7 +2711,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // SAFETY: mapped buffers of these sizes; nothing runs yet.
         unsafe {
             for i in 0..3 {
-                let words = [32768u32, 32, 1];
+                let words = if i < 2 { [65535u32, 16, 1] } else { [32, 1, 1] };
                 std::ptr::copy_nonoverlapping(
                     words.as_ptr().cast::<u8>(),
                     big_ptr.add(i * STRIDE as usize),
@@ -2728,18 +2726,14 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         for round in 0..2 {
             // Spends the budget (clamped, not executed), then one group.
             bound(&list, (&big, 0), None, (KIND_DISPATCH, STRIDE, 3)).unwrap();
-            // The second clamp starts directly after the first global
-            // barrier. Deduplication must preserve the spent budget.
-            list.global_uav_barrier(uav_barrier());
-            list.global_uav_barrier(uav_barrier());
             let scratch = bound(&list, (&small, 0), None, (KIND_DISPATCH, STRIDE, 1)).unwrap();
             // SAFETY: an open list; the worker's root signature and
             // pipeline; buffers the test holds until the list has run.
             unsafe {
-                list.recording().SetComputeRootSignature(&worker.root);
-                list.recording().SetPipelineState(&worker.pso);
-                list.recording().SetComputeRootUnorderedAccessView(0, hits_gpu);
-                list.recording().ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
+                list.list.SetComputeRootSignature(&worker.root);
+                list.list.SetPipelineState(&worker.pso);
+                list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                list.list.ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
             }
             list.close();
             assert_eq!(host.log_messages(), None, "the debug layer found an error");
@@ -2756,10 +2750,10 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let scratch = bound(&list, (&small, 0), None, (KIND_DISPATCH, STRIDE, 1)).unwrap();
         // SAFETY: as above.
         unsafe {
-            list.recording().SetComputeRootSignature(&worker.root);
-            list.recording().SetPipelineState(&worker.pso);
-            list.recording().SetComputeRootUnorderedAccessView(0, hits_gpu);
-            list.recording().ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
+            list.list.SetComputeRootSignature(&worker.root);
+            list.list.SetPipelineState(&worker.pso);
+            list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+            list.list.ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
         }
         list.close();
         assert_eq!(host.log_messages(), None, "the debug layer found an error");
@@ -2818,7 +2812,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         for (groups, src) in windows.iter().zip(&sources) {
             assert!(record_clamp_as(
                 &warp.clamp,
-                (&warp.list, false),
+                &warp.list,
                 (&dst_buf, state),
                 budget_gpu,
                 (src, 0),
@@ -2925,12 +2919,12 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
-                    list.recording().SetComputeRootSignature(&worker.root);
-                    list.recording().SetPipelineState(&worker.pso);
-                    list.recording().SetComputeRootUnorderedAccessView(0, hits_gpu);
+                    list.list.SetComputeRootSignature(&worker.root);
+                    list.list.SetPipelineState(&worker.pso);
+                    list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
                     for i in 0..groups.len() as u64 {
                         let at = i * u64::from(STEP);
-                        list.recording().ExecuteIndirect(&signature, 1, &scratch, at, None, 0);
+                        list.list.ExecuteIndirect(&signature, 1, &scratch, at, None, 0);
                     }
                 }
             }
@@ -3011,11 +3005,11 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         src_ptr.cast::<u32>().add(w).write_volatile(word);
                     }
                     if batched {
-                        batch::record(&pass, (&gpu.list, false), (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
                         assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
                     } else {
                         let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
-                        assert!(record_clamp_as(&gpu.clamp, (&gpu.list, false), to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
+                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
                     }
                     gpu.list.SetComputeRootSignature(&worker.root);
                     gpu.list.SetPipelineState(&worker.pso);
@@ -3121,14 +3115,14 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 // SAFETY: mapped buffers; nothing runs.
                 unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
                 if batched {
-                    batch::record(&pass, (&warp.list, false), (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, other_gpu, src_gpu, src_gpu], table_gpu);
+                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, other_gpu, src_gpu, src_gpu], table_gpu);
                     // SAFETY: the mapped table; the list has not run.
                     let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 0, 0]) };
                     assert_eq!(table.place(1 + i as u64 % 2, offset, *kind), Some(0));
                 } else {
                     assert!(record_clamp_as(
                         &warp.clamp,
-                        (&warp.list, false),
+                        &warp.list,
                         (&dst, D3D12_RESOURCE_STATE_COMMON),
                         budget_gpu,
                         (&src, offset),
@@ -3169,7 +3163,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let (back, back_ptr, _) = warp.shared_buffer(1024);
             let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
             let dst = warp.default_uav(64 << 10);
-            batch::record(&pass, (&warp.list, false), (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
             // SAFETY: mapped buffers, which the list has not read yet.
             let mut table = unsafe {
                 std::ptr::write_bytes(budget_ptr, 0, 256);
@@ -3200,10 +3194,20 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             };
             assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled, "{times} times {records}: {out:?}");
             assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
-            // With REST=0, one record read three times does not fit and
-            // leaves the budget untouched. With REST=1 it takes the rest.
-            let charged = if times > 2 && rest() == 0 { 0 } else { BUDGET.min((1 << 26) * times * records as u32) };
-            assert_eq!(spent, charged, "{times} times {records}");
+            // Each record's job charges 2^26 for every execution, in order:
+            // one that does not fit takes the rest with `REST`, else nothing.
+            let rest = super::rest() != 0;
+            let expected = (0..records).fold(0u32, |at, _| {
+                let cost = (1u32 << 26) * times;
+                if BUDGET - at >= cost {
+                    at + cost
+                } else if rest {
+                    BUDGET
+                } else {
+                    at
+                }
+            });
+            assert_eq!(spent, expected, "{times} times {records}");
         }
     }
 
@@ -3252,14 +3256,14 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
-                    list.recording().SetComputeRootSignature(&worker.root);
-                    list.recording().SetPipelineState(&worker.pso);
-                    list.recording().SetComputeRootUnorderedAccessView(0, hits_gpu);
+                    list.list.SetComputeRootSignature(&worker.root);
+                    list.list.SetPipelineState(&worker.pso);
+                    list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
                 }
                 for (id, record) in [(1u64, 3 + k % 4), (2, 5), (1, 0), (2, 5)] {
                     let at = table.place(id, u64::from(record) * 32, 2).unwrap();
                     // SAFETY: as above.
-                    unsafe { list.recording().ExecuteIndirect(&signature, 1, &scratch, at, None, 0) };
+                    unsafe { list.list.ExecuteIndirect(&signature, 1, &scratch, at, None, 0) };
                     expected += record + if id == 1 { 1 } else { 100 };
                 }
             }
@@ -3312,9 +3316,9 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         // SAFETY: an open list; the worker's root signature and pipeline;
         // buffers the test holds until the list has run.
         unsafe {
-            list.recording().SetComputeRootSignature(&worker.root);
-            list.recording().SetPipelineState(&worker.pso);
-            list.recording().SetComputeRootUnorderedAccessView(0, hits_gpu);
+            list.list.SetComputeRootSignature(&worker.root);
+            list.list.SetPipelineState(&worker.pso);
+            list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
         }
         let call = |calls, at| merge::Call {
             calls,
@@ -3397,10 +3401,10 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 let mut table = batch::Table::default();
                 for i in 0..EXECUTIONS {
                     if run == 0 {
-                        assert!(record_clamp_as(&gpu.clamp, (&gpu.list, false), (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
+                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
                     } else if i % run == 0 {
                         let k = u64::from(i / run) * batch::TABLE;
-                        batch::record(&pass, (&gpu.list, false), (&dst, state), budget_gpu, [src_gpu; 4], tables_gpu + k);
+                        batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; 4], tables_gpu + k);
                         // SAFETY: the mapped table; the list has not run.
                         table = unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, [1, 0, 0, 0]) };
                     }
@@ -3540,7 +3544,6 @@ void work() {
         heap_pairs: [[Option<ID3D12DescriptorHeap>; 2]; 2],
         tables: [D3D12_GPU_DESCRIPTOR_HANDLE; 2],
         targets: [D3D12_CPU_DESCRIPTOR_HANDLE; 2],
-        depth_written: D3D12_CPU_DESCRIPTOR_HANDLE,
         depth_tested: D3D12_CPU_DESCRIPTOR_HANDLE,
         stamps: ID3D12QueryHeap,
         back: ID3D12Resource,
@@ -3887,7 +3890,6 @@ void work() {
                     heap_pairs,
                     tables,
                     targets,
-                    depth_written,
                     depth_tested,
                     stamps,
                     back,

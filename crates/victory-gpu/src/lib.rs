@@ -16,9 +16,10 @@
 //! `present` (swap chain).
 
 #[cfg(windows)]
-mod ambient;
+mod ahead;
 #[cfg(windows)]
-mod aspect;
+mod alias_rt;
+mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -45,14 +46,14 @@ mod book;
 mod gpudetile;
 #[cfg(windows)]
 mod heap_marks;
-pub mod hdr;
 #[cfg(windows)]
 mod host;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The keys of the keyboard's stand-in gamepad, which the F1 menu changes.
-pub mod keybinds;
+/// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
+/// module reads the file again when it changes.
+pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -60,12 +61,10 @@ mod inplace;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
-mod port_cbv;
-#[cfg(windows)]
 mod land;
-pub mod list;
 #[cfg(windows)]
-pub mod loading;
+mod lazy;
+pub mod list;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -83,11 +82,14 @@ pub mod replay;
 #[cfg(windows)]
 mod residency;
 pub mod resource;
+pub mod save_share;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
 mod sampler;
+#[cfg(windows)]
+mod sampled;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
@@ -118,6 +120,7 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+pub use host::log_defrag_counters;
 /// Reserves the address space for memory shaders read by address; call it
 /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
 #[cfg(windows)]
@@ -136,6 +139,32 @@ pub fn frame_phase() -> u32 {
     copystat::phase()
 }
 
+/// For a run of the title, not for the tools: the process on the cores with the larger
+/// last-level cache, where a processor has them on one half (`VICTORY_CACHE_CORES`).
+#[cfg(windows)]
+pub fn place_process() {
+    cores::place_process();
+}
+
+/// For a thread of another crate below the frame's in priority (DirectStorage's): on the
+/// half the process was not placed on ([`place_process`]); nothing where it was not.
+#[cfg(windows)]
+pub fn keep_off_the_frames_cores(what: &str) {
+    cores::keep_off_the_frames_cores(what);
+}
+
+/// The logical processors [`keep_off_the_frames_cores`] leaves a thread on.
+pub fn off_the_frames_cores() -> usize {
+    #[cfg(windows)]
+    {
+        cores::off_the_frames_cores()
+    }
+    #[cfg(not(windows))]
+    {
+        std::thread::available_parallelism().map_or(4, |n| n.get())
+    }
+}
+
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {
     frame::current()
@@ -143,14 +172,12 @@ pub fn frames_begun() -> u64 {
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
-pub use memory::{structure_copied, structure_extent, structure_extent_from};
+pub use lazy::title_memory_private;
 #[cfg(windows)]
-pub use shadow::{
-    title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined,
-};
+pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined};
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
-    title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
+    title_memory_written, use_lazy_views, use_soft_views, kernel_will_write,
 };

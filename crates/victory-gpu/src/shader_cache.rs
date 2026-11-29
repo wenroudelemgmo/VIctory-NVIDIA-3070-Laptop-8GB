@@ -24,6 +24,8 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    #[cfg(windows)]
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -64,9 +66,11 @@ fn build() -> [u8; 32] {
         // executable had cached with the switch unset.
         for name in [
             "VICTORY_WAVE_WIDE",
+            "VICTORY_WATER_VOLUME_PORTALS",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
+            "VICTORY_LDS_WRITE_ONLY_OK",
             "VICTORY_F16_NEAREST",
             "VICTORY_FILTER_3D",
             "VICTORY_HELPER_OWN",
@@ -79,10 +83,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_MISS",
             "VICTORY_NAN_SCRUB",
             "VICTORY_THREAD_TICKET",
-            "VICTORY_WATER_TILE_SLOTS",
-            "VICTORY_WAVE_LOOP_SKIPS",
-            "VICTORY_WAVE_PAIRS",
-            "VICTORY_WAVE_PAIRS_FP32",
+            "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
             "VICTORY_LDS_BOUNDS_EXEMPT",
         ] {
@@ -103,13 +104,18 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // And the NaN scrub (`VICTORY_NAN_SCRUB=1`), only while it is on, as above.
+        if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
-        // bytes. Only when on, so the translations cached without it keep
-        // their key.
-        if victory_shader::emit::constants_raw() {
-            bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+        // Ray-tracing node tests answering no hit (`VICTORY_BVH_NO_HIT=1`,
+        // opt-in; off by default and never active with `VICTORY_BVH_BUILDER=1`).
+        // Keyed only when active so default full-traversal caches stay valid.
+        if victory_shader::emit::bvh_no_hit() {
+            bytes.extend_from_slice(b"VICTORY_BVH_NO_HIT=1\0");
         }
         bytes
     });
@@ -124,18 +130,6 @@ fn build() -> [u8; 32] {
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
     build()
-}
-
-/// What names a container that did not translate, for the list of them that
-/// pipelines from pieces keep between runs (`pipeline::pieces`): the
-/// container's BLAKE3 under the translator's identity ([`build`]), so that a
-/// changed translator or setting never meets an entry of an older one.
-/// Hashes only: nothing of the title's bytes goes into the list.
-pub(crate) fn untranslated_key(container: &[u8]) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&build());
-    hash.update(blake3::hash(container).as_bytes());
-    *hash.finalize().as_bytes()
 }
 
 /// Puts the translation of `container` into the cache before any title asks
@@ -153,15 +147,20 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let hash = blake3::hash(c).to_hex();
         victory_shader::emit::with_program(&hash[..16], || victory_shader::emit::translate(c))
             .map_err(|e| e.to_string())
     };
-    match CACHE.get() {
+    let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
-    }
+    }?;
+    // Its static samplers into the list every process makes them from.
+    #[cfg(windows)]
+    crate::pipeline::samplers::know(&shader.static_samplers);
+    Ok(shader)
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -476,5 +475,55 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+
+    /// Toggling `VICTORY_BVH_NO_HIT` or `VICTORY_BVH_BUILDER` separates the
+    /// shader cache key so no-hit translations never collide with full BVH
+    /// traversal translations.
+    #[test]
+    fn bvh_no_hit_changes_the_shader_cache_key() {
+        const CHILD: &str = "VICTORY_CACHE_BVH_NO_HIT_KEY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("\nbvh-cache-key={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let key = |no_hit: Option<&str>, builder: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "bvh_no_hit_changes_the_shader_cache_key",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove("VICTORY_BVH_NO_HIT")
+            .env_remove("VICTORY_BVH_BUILDER");
+            if let Some(v) = no_hit {
+                cmd.env("VICTORY_BVH_NO_HIT", v);
+            }
+            if let Some(v) = builder {
+                cmd.env("VICTORY_BVH_BUILDER", v);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.split_once("bvh-cache-key=").map(|(_, k)| k.to_owned()))
+                .expect("child printed its cache key")
+        };
+        let default_key = key(None, None);
+        let disabled = key(Some("0"), None);
+        let builder_on = key(None, Some("1"));
+        let builder_overrides_no_hit = key(Some("1"), Some("1"));
+        let opt_in_on = key(Some("1"), None);
+        let opt_in_builder_off = key(Some("1"), Some("0"));
+        assert_eq!(default_key, disabled, "default is off and matches VICTORY_BVH_NO_HIT=0");
+        assert_eq!(default_key, builder_on, "default shares key with VICTORY_BVH_BUILDER=1");
+        assert_eq!(
+            default_key, builder_overrides_no_hit,
+            "VICTORY_BVH_BUILDER=1 disables VICTORY_BVH_NO_HIT=1"
+        );
+        assert_eq!(opt_in_on, opt_in_builder_off, "opt-in no-hit shares one key");
+        assert_ne!(default_key, opt_in_on, "VICTORY_BVH_NO_HIT=1 must use a distinct key");
     }
 }

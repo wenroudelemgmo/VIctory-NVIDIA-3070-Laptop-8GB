@@ -170,11 +170,8 @@ mod tests {
             // SAFETY: closed lists; the fence and event are the host's, under
             // its lock.
             unsafe {
-                {
-                    let _queue = super::queue_lock();
-                    host.queue.ExecuteCommandLists(&[Some(ahead), Some(behind)]);
-                    host.queue.Signal(&host.fence, *submitted).unwrap();
-                }
+                host.queue.ExecuteCommandLists(&[Some(ahead), Some(behind)]);
+                host.queue.Signal(&host.fence, *submitted).unwrap();
                 host.fence.SetEventOnCompletion(*submitted, host.event).unwrap();
                 WaitForSingleObject(host.event, INFINITE);
             }

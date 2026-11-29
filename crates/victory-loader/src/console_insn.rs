@@ -109,14 +109,12 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     Some(code)
 }
 
-/// Room for [`clzero_stub`]s near the title's code: where each area is and the bytes used.
-/// A `jmp rel32` reaches 2 GB, and the title's DLLs can lie further than that from its exe
-/// (and from each other), so a loop the areas so far cannot reach gets one of its own near it.
-/// With a single area made near the first loop, a loop out of its reach was quietly left to
-/// the emulation (the clzero test failed about one run in four for it: its pages land anywhere).
+/// Room for [`clzero_stub`]s near the title's code: every region we reserved, with the bytes
+/// used in it. A region that cannot reach a later `at` is kept, not freed or overwritten: code
+/// already jumps to its stubs. We reserve another region near that address instead. The full
+/// suite exposed this: a test that patched one page first left the one region too far away from
+/// another test's page, so its loop was emulated but never replaced (`a jump` saw 0x0f).
 static STUBS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-/// Areas made at most: 16 of 64 KiB, never freed.
-const STUB_AREAS: usize = 16;
 pub(crate) const STUBS_LEN: usize = 64 << 10;
 
 /// Memory for code within reach of a `jmp rel32` at `at`.
@@ -141,33 +139,39 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     let &[a, b, c, d, e, _, _, x, y, z, 0x72, 0xf4] = code else {
         return false;
     };
-    // a jump that would cross 16 aligned bytes, or a loop of a form the stub does not take:
-    // no area helps, so none is made for it
-    if (at & 15) + 5 > 16 || clzero_stub(at, at, [x, y, z]).is_none() {
+    if (at & 15) + 5 > 16 {
         return false;
     }
+    let cmp = [x, y, z];
     let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-    // the stub as it would be at the end of an area: its code and the jump to it, if the area
-    // is in reach and has the room
-    let fits = |&(place, used): &(usize, usize)| {
-        let stub = place + used;
-        let body = clzero_stub(at, stub, [x, y, z])?;
-        let jump = jump(at, stub)?;
-        (used + body.len() <= STUBS_LEN).then_some((body, jump))
-    };
-    let found = match stubs.iter().position(|area| fits(area).is_some()) {
-        Some(i) => Some(i),
-        // none in reach: a new one near this loop
-        None if stubs.len() < STUB_AREAS => near(at).map(|place| {
-            stubs.push((place, 0));
-            stubs.len() - 1
-        }),
-        None => None,
-    };
-    let Some(i) = found else {
-        return false;
-    };
-    let Some((body, jump)) = fits(&stubs[i]) else {
+    // A region made for code elsewhere may be out of `jmp rel32` reach. Keep it for the code
+    // that already uses it and find one that reaches this loop, reserving one if needed.
+    let mut chosen = None;
+    for (i, (place, used)) in stubs.iter().enumerate() {
+        if *used >= STUBS_LEN {
+            continue;
+        }
+        let stub = *place + *used;
+        let Some(body) = clzero_stub(at, stub, cmp) else { continue };
+        if body.len() > STUBS_LEN - *used {
+            continue;
+        }
+        let Some(jump) = jump(at, stub) else { continue };
+        chosen = Some((i, body, jump));
+        break;
+    }
+    if chosen.is_none() {
+        let Some(place) = near(at) else {
+            return false;
+        };
+        let pair = (clzero_stub(at, place, cmp), jump(at, place));
+        stubs.push((place, 0));
+        let (Some(body), Some(jump)) = pair else {
+            return false;
+        };
+        chosen = Some((stubs.len() - 1, body, jump));
+    }
+    let Some((i, body, jump)) = chosen else {
         return false;
     };
     let (place, used) = &mut stubs[i];

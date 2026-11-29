@@ -399,7 +399,7 @@ impl Panel {
         if std::mem::take(&mut self.changed) {
             buffers.write(&self.lines);
         }
-        buffers.copy(list.recording(), back, (0, 0), (width, height));
+        buffers.copy(&list.list, back, (0, 0), (width, height));
         self.cost += began.elapsed();
     }
 }
@@ -463,7 +463,7 @@ impl Notice {
         }
         let (w, _) = size(self.shape, scale);
         let at = (width.saturating_sub(w) / 2, 24 * scale);
-        buffers.copy(list.recording(), back, at, (width, height));
+        buffers.copy(&list.list, back, at, (width, height));
     }
 }
 
