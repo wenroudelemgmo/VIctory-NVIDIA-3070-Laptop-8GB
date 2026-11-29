@@ -1,4 +1,52 @@
-# VIctory on NVIDIA
+# VIctory on NVIDIA — RTX 3070 Laptop 8 GB Edition (`rtx3070-v13-native30-v2`)
+
+This fork extends [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) and integrates fixes from [Marvisak/VIctory](https://github.com/Marvisak/VIctory), [Zignixx/VIctory-7900XTX](https://github.com/Zignixx/VIctory-7900XTX), [PastiiJay/klbf-lab](https://github.com/PastiiJay/klbf-lab), [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy), [DoubleGhosty/cool_fox](https://github.com/DoubleGhosty/cool_fox), and [Gonzamen/VIctory-NVIDIA-8GB](https://github.com/Gonzamen/VIctory-NVIDIA-8GB) for **8 GB NVIDIA Ampere GPUs**.
+
+- **Target Hardware / OS**: Windows 10 (build 19045, Agility SDK `1.618.3` embedded in `.rdata`), Intel Core i7-11700T (8C/16T), 32 GiB RAM, NVIDIA GeForce RTX 3070 Laptop GPU (`8192 MiB` VRAM, SM 6.8).
+- **Target Build**: GTA VI Xbox Series `v1.0.2.1` (Series S profile, DLSS Balanced `1113x626 -> 1080p` via Streamline SDK `2.14.16`).
+- **Repository Policy**: Contains no game files, shaders, saves, caches, logs, or proprietary NVIDIA/Microsoft SDK binaries (user-supplied locally; see [docs/asset-policy.md](docs/asset-policy.md)).
+- **Legacy V9 Branch**: The earlier `V9-RELEASE` snapshot remains preserved on branch `rtx3070-v9-clean30`.
+
+---
+
+## Honest Project Progress / 项目真实进展（截至 2026-11-30）
+
+### 1. Story-Playable Baseline (`V13-A` / `V13-Playable`, commit `b415d9b54`)
+Currently the **verified clean baseline** for uninterrupted story progression:
+- **Included changes**: Win10 `.rdata` `D3D12SDKVersion = 618` fix (`0x887E0003`), `mimalloc`, `release-native` profile, `#1968`/`#2038` VRAM pooling, `#1995` ambient probe outlier filter, `behind` relay unlock for DLSS-G 2X proxy, `#2015` OOM notify, and `Marvisak#3817` engine tier overrides (`crates/victory-loader/src/engine.rs`).
+- **Dual-Save Visual QA (`V13-diag`, `cache-v12`, saves `1449` stilt house & `1942` patio)**: **`PASS_0_P0`** — clean translucent glass blender, terrarium, analog wall clock, hardwood floor (`1449`), clean patio & character skin/clothing (`1942`).
+- **190s Stability Soak (`V13-release`, ~3.6k–9k draws/frame)**: `ALIVE 190s`, `0` crashes, `0` VRAM overflows (`VRAM max 6638 MiB` at `RoomPercent=75` with DLSS-G 2X), **`12.3 FPS` native (`81.3 ms/frame`) -> `~26–28 FPS` displayed with DLSS-G 2X**.
+
+### 2. Multi-Fork Merge & Visual Bisect (`V13-N` -> `4c77596bf`, current `HEAD`)
+Active development branch working toward **zero P0 visuals + zero crashes + native `>= 30 FPS` (`<= 33.3 ms/frame`) without Frame Generation**:
+
+- **Commits integrated on top of `b415d9b54`**:
+  - `18eb5ef42`: `Fronts/Hurry/Reaper` (`watch.rs`), Renderer Port 6 & Port 7 switches (`VICTORY_PORT_GUARD`, `VICTORY_PORT_JOURNAL`), `constants_own_slot` (`VICTORY_PORT_CBV_SLOT`), DXGI format `191` `(2, 1)` element size, `VICTORY_AMBIENT_ALPHA`, `VICTORY_WAVE_PAIR_FOR` named pairing.
+  - `57646174d`: `#mpr3716` unnormalized immediate sampler coordinate & `sample_d` gradient scaling (`crates/victory-shader/src/emit/lower.rs`).
+  - `7ca6892f5`: honor `VICTORY_LIBRARY_SAVE_S` and `< 64 MiB` pipeline library saves under residency pressure (`crates/victory-gpu/src/pipeline/library.rs`).
+  - `b30fa674a`: `clamp_hdr` NaN -> `0.0` (instead of `65024.0`), integer `pred::IUGE` bit check in `scrub_nan` + `VICTORY_NAN_SCRUB_INF`, `VICTORY_NULL_VIEW_SIZE`, `shader_cache` key completeness, and `Role::ReflectHistory` (`CS_UpdateHistory_`) indirect guard (`VICTORY_REFLECT_MOST`).
+  - `a7d03c80d`: `klbf-lab` bounded pipeline waits (`VICTORY_PIPELINE_WAIT_CAP_MS`, `try_make`) and `REMAP_LIMIT = 1 << 20` + slot cursor retention during burst loading.
+  - `4c77596bf`: `gonzamen` Lazy Landing & Lazy Fetch (`VICTORY_LAZY_LAND`, `VICTORY_LAZY_FETCH`), `mandy` `VICTORY_SCRATCH_CARD`, `VICTORY_INDIRECT_BATCH=4` (`stores_bound`), and PSO description hashing (`pipeline/host.rs`, `library.rs`).
+- **Shader & Pipeline Cache Warmup (`cache-v13`)**:
+  - Offline translation (`victory.exe shaders --jobs 8`): **`25,789` shaders translated** (`196` skipped offline).
+  - Offline DXCache pre-warm (`victory.exe warm --used --jobs 4`): **`1,760` used pipelines compiled** (`0` failed, `0` bad).
+  - Live Launch 1 (`VICTORY_EARLY_LIST=1`, across saves `2218` and `1449`): populated **`142.5 MB` (`142,492,086 B`) `host-pipelines.bin`** (`1,596` loaded + `259` made on the finishing `1449` warmup run); pairing `VICTORY_EARLY_LIST=1` with `warm --used` DXCache precompilation reduced runtime compute PSO `0x8007000e` memory-guard deferrals from `64–153` to **`0`** (`refused=0`).
+- **Visual Audit & Runtime Switch Bisect (`V13N-diag` on `4c77596bf`, saves `1449` & `2218`)**:
+  - **Pre-bisect (`V13-N` aggressive runtime switches)** failed on both saves: indoor wood floors / glass blender / terrarium / wall clock / toaster neon RGB mosaic (`1449`), dark brown/black speckled skin + upper-arm band (`2218`), and `29,028 held back for room` + `1,172`-frame upload backlog under `RoomPercent=70` / `STAGE_MS=24` causing untextured grey surfaces (`1449` `frame-1072`, `2218` `frame-2106` potted plants).
+  - **Post-bisect (`b30fa674a` + reverting non-shader runtime switches to `V13P5` safe baseline**: `RoomPercent=76`, `STAGE_MS=64`, `SLOT_EVICT=0`, `LOW_SHADOWS=0`, `REFLECT_MOST=0`, `REAPER/HURRY/PORT_*/HEAP_HOOKS/PICKED_WRITES/WC_BAR=0`, `EARLY_LIST=1`)**:
+    - **Save `1449` (`222` PNGs, `refused=0`)**: Steady indoor gameplay frames (`frame-1233..2201`) **clean** — glass blender, terrarium, wall clock, hardwood floor, range hood, toaster, and Jason's skin/floral shirt all render cleanly (`frame-1913` shows brief matte-grey kettle/toaster right at cutscene cut, textured cleanly by `2193`). **Open issue**: startup transition `frame-1017.png` (`282,958 B`) showed ~85% black-block dropout + neon green/blue patches during a 1-second descriptor-table contention burst (`binds dropped for lack of contiguous slots for fresh descriptor tables: 217.90/frame`, `0.00/frame` thereafter).
+    - **Save `2218` (Marina / latest story save, `204` PNGs, `refused=0`, `binds dropped=0.00/frame`)**: All Marina/Jason gameplay frames (`frame-1308..2060`) **clean (`0 P0`)** — forearm/hand speckles, upper-arm dark brown band, and missing potted-plant textures are eliminated (`frame-2048..2060` only show mild DLSS temporal edge disocclusion). **Open minor residual**: aerial tower `frame-1024.png` still has small neon-green foliage spots beside the white utility pole (much reduced vs `1138`) + near-black microwave dish faces.
+
+### 3. Honest Open Gaps & Next Steps / 尚未完成的瓶颈与下一步
+1. **Native 30 FPS target (`<= 33.3 ms/frame` without FrameGen) is NOT achieved yet**:
+   - Measured safe pre-merge Release baseline on save `2218` (`v13n_l2_rel_2218`, `NoCapture`): **`14.1–17.5 FPS` (`57.0–77.8 ms/frame`, CPU `preparing 36.7–51.0 ms`, `copying back 13.7–14.9 ms`, shared RAM `6.1 GB`)**.
+   - The performance levers newly merged in `4c77596bf` (`VICTORY_LAZY_LAND=1`, `VICTORY_LAZY_FETCH=1`, `VICTORY_INDIRECT_BATCH=4`, `VICTORY_PORT_CBV=1`, `VICTORY_SCRATCH_CARD=1`, selective `VICTORY_PORT_GUARD`/`VICTORY_PORT_JOURNAL`) are compiled and unit-tested, **not yet Release-benchmarked or visually signed off** on `2218`/`1449`.
+2. **Isolate exact offending runtime switch(es)**:
+   - Narrow down which switch(es) among `{VICTORY_REFLECT_MOST, VICTORY_LOW_SHADOWS, VICTORY_TEXTURE_ROOM_PERCENT/STAGE_MS, VICTORY_PICKED_WRITES, VICTORY_PORT_*, VICTORY_HEAP_HOOKS, VICTORY_WC_BAR}` triggered the `1449` neon mosaic and `2218` skin speckles, resolve the `1449` `frame-1017` startup `binds dropped` burst, and clear the `2218` `frame-1024` aerial foliage flecks.
+
+---
+
+# VIctory on NVIDIA (Upstream Reference — RTX 5070 / foxhound)
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
