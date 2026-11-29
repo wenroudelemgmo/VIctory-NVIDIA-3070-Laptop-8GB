@@ -958,15 +958,15 @@ pub(crate) fn save_while_busy() {
     // A cold run is one burst from start to end, so it saved nothing until
     // its first 180 s: one made 708 pipelines, died 43 s into the game and
     // left the library as it was at launch (8,262 bytes), and the next run
-    // was cold again. With VICTORY_LIBRARY_SAVE_MADE=N a library that was
-    // under 64 MB at launch is saved in a burst too, once N pipelines were
-    // added (at most every 20 s).
+    // was cold again. Defaulting to 250 saves cold (<64 MiB) libraries as they
+    // warm; VICTORY_LIBRARY_SAVE_MADE=0 turns checkpointing by count off.
+    const COLD_SAVE_CAP_BYTES: u64 = 64 << 20;
     static MADE_EVERY: OnceLock<u64> = OnceLock::new();
     let made_every = *MADE_EVERY.get_or_init(|| {
-        let n = std::env::var("VICTORY_LIBRARY_SAVE_MADE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let n = std::env::var("VICTORY_LIBRARY_SAVE_MADE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250);
         let dir = DIR.get();
         let at_launch = dir.and_then(|d| std::fs::metadata(d.join(LIBRARY_FILE)).ok()).map_or(0, |m| m.len());
-        if at_launch < 64 << 20 { n } else { 0 }
+        if at_launch < COLD_SAVE_CAP_BYTES { n } else { 0 }
     });
     if made_every > 0 && library().is_some_and(|l| l.added.load(Ordering::Relaxed) >= made_every) {
         save(false);
@@ -1040,15 +1040,11 @@ fn store_waiting(library: &Library) {
 /// unless the process ends without one.
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let every = if crate::residency::pressured() {
-            SAVE_EVERY_PRESSURED
-        } else {
-            save_every(SAVED.load(Ordering::Relaxed).max(BLOB.load(Ordering::Relaxed)))
-        };
+        let saved_bytes = SAVED.load(Ordering::Relaxed).max(BLOB.load(Ordering::Relaxed));
+        let every = save_interval_for(crate::residency::pressured(), saved_bytes);
         if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
@@ -1291,6 +1287,16 @@ fn save_every(bytes: u64) -> std::time::Duration {
     static ASKED: OnceLock<Option<u64>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_LIBRARY_SAVE_S").ok().and_then(|v| v.trim().parse().ok()));
     save_every_for(bytes, asked)
+}
+
+fn save_interval_for(pressured: bool, saved_bytes: u64) -> std::time::Duration {
+    const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
+    const COLD_SAVE_CAP_BYTES: u64 = 64 << 20;
+    if pressured && saved_bytes >= COLD_SAVE_CAP_BYTES {
+        SAVE_EVERY_PRESSURED
+    } else {
+        save_every(saved_bytes)
+    }
 }
 
 fn save_every_for(bytes: u64, asked: Option<u64>) -> std::time::Duration {
@@ -1543,6 +1549,8 @@ mod tests {
         assert_eq!(s(1 << 30, None), 80);
         assert_eq!(s(4_781_301_298, None), 356);
         assert_eq!(s(4_781_301_298, Some(20)), 20);
+        assert_eq!(save_interval_for(true, 10 << 20).as_secs(), 20);
+        assert_eq!(save_interval_for(true, 64 << 20).as_secs(), 600);
     }
 
     #[test]

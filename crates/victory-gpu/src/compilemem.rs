@@ -165,19 +165,26 @@ impl State {
         if verdict == Verdict::Throttle && self.running.is_empty() {
             verdict = Verdict::Allow;
         }
-        let id = self.next_id;
         if verdict == Verdict::Allow {
-            self.next_id += 1;
-            self.started += 1;
-            self.started_since_line += 1;
-            self.running.push(Running { id, name: name.to_owned(), private_at_start: private, peak_private: private, overlap: 1 });
-            let n = self.running.len() as u64;
-            self.most_at_once = self.most_at_once.max(n);
-            for r in &mut self.running {
-                r.overlap = r.overlap.max(n);
-            }
+            let id = self.record_started(name, private);
+            (verdict, id)
+        } else {
+            (verdict, self.next_id)
         }
-        (verdict, id)
+    }
+
+    fn record_started(&mut self, name: &str, private: u64) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.started += 1;
+        self.started_since_line += 1;
+        self.running.push(Running { id, name: name.to_owned(), private_at_start: private, peak_private: private, overlap: 1 });
+        let n = self.running.len() as u64;
+        self.most_at_once = self.most_at_once.max(n);
+        for r in &mut self.running {
+            r.overlap = r.overlap.max(n);
+        }
+        id
     }
 
     /// A compile ended: what it took is measured and learned. Returns it.
@@ -238,6 +245,7 @@ impl Drop for Permit {
 /// and makes the pipeline again later). `Some`: go ahead, and hold the
 /// permit for the compile's length.
 pub(crate) fn begin(name: &str) -> Option<Permit> {
+    const SOFT_OTHER_WAIT: Duration = Duration::from_millis(250);
     let g = gate();
     let floors = crate::memguard::floors();
     let gated = on();
@@ -257,17 +265,18 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
             }
             return Some(Permit { id });
         }
-        // Under the soft floor of free physical memory a compile waits for
-        // the ones running (there is one: with none it is let start) and is
-        // not put off, if on a pipeline worker. Over the commit floor, with
-        // none running there is nothing whose end would free memory: the PC
-        // is short of it for other reasons, and the compile is put off.
-        // A thread other than the pipeline workers (one the title may be
-        // waiting on) does not wait past its patience under the soft floor
-        // either: its compile is put off and made again later instead of
-        // holding that thread.
-        let impatient = !worker && began.elapsed() >= patience;
-        if (verdict.refuses() && (state.running.is_empty() || began.elapsed() >= patience)) || impatient {
+        // Under a soft physical-memory throttle (commit is still healthy),
+        // a draw thread waits briefly for a worker slot, then proceeds rather
+        // than failing with E_OUTOFMEMORY ("nothing is refused for that alone").
+        if !worker && !verdict.refuses() && began.elapsed() >= SOFT_OTHER_WAIT {
+            let id = state.record_started(name, private);
+            if waited {
+                state.waited += 1;
+                state.waited_ms += began.elapsed().as_millis() as u64;
+            }
+            return Some(Permit { id });
+        }
+        if verdict.refuses() && (state.running.is_empty() || began.elapsed() >= patience) {
             if waited {
                 state.waited += 1;
                 state.waited_ms += began.elapsed().as_millis() as u64;
@@ -280,7 +289,12 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
         waited = true;
         // Woken when a compile ends; looked at again after a short while in
         // any case (other programs on the PC come and go).
-        state = g.changed.wait_timeout(state, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+        let cap = if !worker && !verdict.refuses() {
+            SOFT_OTHER_WAIT.saturating_sub(began.elapsed()).min(Duration::from_millis(200))
+        } else {
+            Duration::from_millis(200)
+        };
+        state = g.changed.wait_timeout(state, cap).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -539,5 +553,18 @@ mod tests {
         assert_eq!(permit.is_none(), crate::memguard::take_deferred());
         drop(permit);
         assert!(!crate::memguard::take_deferred());
+    }
+
+    #[test]
+    fn soft_physical_throttle_never_refuses_while_commit_is_healthy() {
+        let mut s = State::default();
+        let short_phys_healthy_commit = figures(GB / 2, 40 * GB);
+        assert_eq!(start(&mut s, "worker", short_phys_healthy_commit, 0), Verdict::Allow);
+        let (verdict, _) = s.try_start("draw", short_phys_healthy_commit, floors(), 0, true, false);
+        assert_eq!(verdict, Verdict::Throttle);
+        assert!(!verdict.refuses(), "soft physical floor must not refuse when commit is healthy");
+        let id = s.record_started("draw", 0);
+        assert_eq!(s.running.len(), 2);
+        assert!(s.finish(id, 0).is_some());
     }
 }
