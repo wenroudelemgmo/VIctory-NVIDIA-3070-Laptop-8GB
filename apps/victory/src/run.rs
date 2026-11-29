@@ -686,8 +686,14 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    if execute && std::env::var_os("VICTORY_PROMPTS").is_none_or(|mode| mode == "keys") {
+    // Prompts follow the settings only, nothing is detected: keyboard keys
+    // when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on, the title's own
+    // Xbox pictures otherwise. (Keys used to be drawn unless
+    // VICTORY_PROMPTS said otherwise, so players on a pad saw keys.)
+    if execute && keyboard_selected() {
         show_keys_in_prompts(&image, build);
+    } else if execute {
+        println!("prompts        gamepad pictures: CONTROLS is not KEYBOARD and MOUSE AND KEYBOARD is off");
     }
     if execute {
         let size = image.info().size_of_image as usize;
@@ -768,9 +774,8 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
-    // Engine-level graphics settings asked for (`VICTORY_LOD_SCALE`,
-    // `VICTORY_SMALL_CULL`, `VICTORY_VEHICLE_LOD_BIAS`, `VICTORY_LOW_SHADOWS`,
-    // `VICTORY_LOW_VOLUMETRIC`; each off unless set), verified byte-for-byte first.
+    // Engine-level graphics settings asked for (all off unless set), verified
+    // byte-for-byte first.
     // SAFETY: the image stays mapped and nothing of it has run yet.
     unsafe {
         victory_loader::engine::apply_asked(image.base(), image.info().size_of_image as usize);
@@ -828,6 +833,32 @@ pub fn run(
     #[cfg(windows)]
     victory_hle::heap_hooks::write_trace();
     Ok(())
+}
+
+/// Whether the settings ask for keyboard prompts: CONTROLS is KEYBOARD
+/// (`VICTORY_CONTROLS=keyboard`) or MOUSE AND KEYBOARD is on (`VICTORY_MNK=1`).
+fn keyboard_selected() -> bool {
+    keyboard_selected_by(std::env::var("VICTORY_CONTROLS").ok().as_deref(), std::env::var("VICTORY_MNK").ok().as_deref())
+}
+
+fn keyboard_selected_by(controls: Option<&str>, mnk: Option<&str>) -> bool {
+    controls.is_some_and(|c| c.eq_ignore_ascii_case("keyboard")) || mnk == Some("1")
+}
+
+#[cfg(test)]
+mod prompt_choice_tests {
+    use super::keyboard_selected_by;
+
+    /// Keys only when keyboard is selected; a pad setting or nothing set gives the Xbox pictures.
+    #[test]
+    fn keys_only_when_keyboard_is_selected() {
+        assert!(keyboard_selected_by(Some("keyboard"), None));
+        assert!(keyboard_selected_by(None, Some("1")));
+        assert!(keyboard_selected_by(Some("gamepad"), Some("1")));
+        assert!(!keyboard_selected_by(None, None));
+        assert!(!keyboard_selected_by(Some("gamepad"), None));
+        assert!(!keyboard_selected_by(Some("dualsense"), Some("0")));
+    }
 }
 
 #[cfg(windows)]

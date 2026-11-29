@@ -83,27 +83,59 @@ pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
     Some([0xe9, a, b, c, d])
 }
 
-/// The `clzero` loop of 12 bytes at `at` with plain stores, as code at `stub`: every register
-/// and the flags come out as the loop leaves them. `cmp` is its `cmp rax, reg` (3 bytes, the
-/// register not `rax`), `None` for another form. (The scratch register is saved on the stack
-/// and back before the compare, whose register it may be.)
+/// The `clzero` loop of 12 bytes at `at` with AVX2 256-bit stores (runtime-checked AVX2
+/// fast path) as code at `stub`: every register (including `ymm0`) and the
+/// flags come out as the loop leaves them. `cmp` is its `cmp rax, reg` (3 bytes,
+/// the register not `rax`), `None` for another form.
 fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     if !matches!(cmp[0], 0x48 | 0x4c) || cmp[1] != 0x39 || cmp[2] & 0xc7 != 0xc0 || (cmp[0] == 0x48 && cmp[2] == 0xc0) {
         return None;
     }
-    let mut code = vec![
-        0x51, // push rcx
-        0x48, 0x89, 0xc1, // mov rcx, rax
-        0x48, 0x83, 0xe1, 0xc0, // and rcx, -64
-    ];
-    for k in 0..8 {
-        code.extend([0x48, 0xc7, 0x41, k * 8, 0, 0, 0, 0]); // mov qword [rcx + 8k], 0
+    // If `cmp` compares against `rcx` (REX.R=0, reg=1), use `rdx` as scratch so
+    // we can hoist save/restore outside the loop and never clobber the limit.
+    let cmp_is_rcx = cmp[0] == 0x48 && ((cmp[2] >> 3) & 7) == 1;
+    let use_avx2 = std::is_x86_feature_detected!("avx2");
+    let mut code = Vec::with_capacity(96);
+    if use_avx2 {
+        code.push(if cmp_is_rcx { 0x52 } else { 0x51 }); // push rdx / push rcx
+        code.extend([0x48, 0x8d, 0x64, 0x24, 0xe0]); // lea rsp, [rsp - 32] (flags untouched)
+        code.extend([0xc5, 0xfe, 0x7f, 0x04, 0x24]); // vmovdqu [rsp], ymm0
+        code.extend([0xc5, 0xfd, 0xef, 0xc0]); // vpxor ymm0, ymm0, ymm0
+        let loop_start = code.len();
+        if cmp_is_rcx {
+            code.extend([0x48, 0x89, 0xc2]); // mov rdx, rax
+            code.extend([0x48, 0x83, 0xe2, 0xc0]); // and rdx, -64
+            code.extend([0xc5, 0xfd, 0x7f, 0x02]); // vmovdqa [rdx], ymm0
+            code.extend([0xc5, 0xfd, 0x7f, 0x42, 0x20]); // vmovdqa [rdx + 32], ymm0
+        } else {
+            code.extend([0x48, 0x89, 0xc1]); // mov rcx, rax
+            code.extend([0x48, 0x83, 0xe1, 0xc0]); // and rcx, -64
+            code.extend([0xc5, 0xfd, 0x7f, 0x01]); // vmovdqa [rcx], ymm0
+            code.extend([0xc5, 0xfd, 0x7f, 0x41, 0x20]); // vmovdqa [rcx + 32], ymm0
+        }
+        code.extend([0x48, 0x83, 0xc0, 0x40]); // add rax, 0x40
+        code.extend(cmp); // cmp rax, end_reg (sets exact exit flags)
+        let back = (loop_start as i64) - (code.len() as i64 + 2);
+        code.extend([0x72, i8::try_from(back).ok()? as u8]); // jb loop_start
+        // Epilogue: strictly flag-preserving instructions (vmovdqu, lea, pop, jmp).
+        code.extend([0xc5, 0xfe, 0x6f, 0x04, 0x24]); // vmovdqu ymm0, [rsp]
+        code.extend([0x48, 0x8d, 0x64, 0x24, 0x20]); // lea rsp, [rsp + 32]
+        code.push(if cmp_is_rcx { 0x5a } else { 0x59 }); // pop rdx / pop rcx
+    } else {
+        code.extend([
+            0x51, // push rcx
+            0x48, 0x89, 0xc1, // mov rcx, rax
+            0x48, 0x83, 0xe1, 0xc0, // and rcx, -64
+        ]);
+        for k in 0..8 {
+            code.extend([0x48, 0xc7, 0x41, k * 8, 0, 0, 0, 0]); // mov qword [rcx + 8k], 0
+        }
+        code.push(0x59); // pop rcx
+        code.extend([0x48, 0x83, 0xc0, 0x40]); // add rax, 0x40
+        code.extend(cmp);
+        let back = -(code.len() as i64 + 2);
+        code.extend([0x72, i8::try_from(back).ok()? as u8]); // jb the start
     }
-    code.push(0x59); // pop rcx
-    code.extend([0x48, 0x83, 0xc0, 0x40]); // add rax, 0x40
-    code.extend(cmp);
-    let back = -(code.len() as i64 + 2);
-    code.extend([0x72, i8::try_from(back).ok()? as u8]); // jb the start
     let end = stub + code.len();
     code.extend(jump(end, at + 12)?);
     Some(code)

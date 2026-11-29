@@ -34,7 +34,7 @@ const UAV_SPARE_MOST: u64 = 256 << 20;
 const UAV_SPARE_LIMITED: u64 = 128 << 20;
 
 /// Largest single scratch UAV buffer rounded to a power of two and cached.
-const UAV_SPARE_MAX_ITEM: u64 = 16 << 20;
+pub(super) const UAV_SPARE_MAX_ITEM: u64 = 16 << 20;
 
 /// Warm floor retained under mild pressure or 10 s idle-watermark trims so
 /// steady-state command list churn does not fall back to `mapped()` stalls.
@@ -412,14 +412,14 @@ mod tests {
             ];
             drop((ind1m, ind2m, batch_buf, bet4m));
 
-            // `reset()` recycles `between` (4 MiB) and outgrown `ind1m` (1 MiB), keeping `ind2m` on `list`.
+            // Reset returns both sizes of indirect scratch and the between buffer.
             wait_submissions_idle();
             list.reset();
             assert!(spare_has(ptrs[0], 1 << 20));
             assert!(spare_has(ptrs[2], 4 << 20));
-            assert!(!spare_has(ptrs[1], 2 << 20));
+            assert!(spare_has(ptrs[1], 2 << 20));
 
-            // Dropping `list` recycles `card_budget`, `ind2m` (2 MiB), and `batch_buf` into `UAV_SPARE`.
+            // Dropping the list also releases its card budget.
             wait_submissions_idle();
             drop(list);
             assert!(spare_has(ptrs[1], 2 << 20));

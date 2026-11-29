@@ -45,8 +45,6 @@ pub(crate) struct Pending {
     /// [`Queue::slow`] while [`compute_kept`] is on.
     was_early_compute: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
-    /// Time spent waiting and reserved by current waiters, across all frames.
-    waited_us: AtomicU64,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -371,7 +369,6 @@ impl Pending {
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
             made: OnceLock::new(),
-            waited_us: AtomicU64::new(0),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             maker: AtomicU64::new(0),
@@ -392,36 +389,17 @@ impl Pending {
     }
 
     fn make(&self) {
-        self.make_with(|| self.compile());
-    }
-
-    fn compile(&self) -> Option<HostPipeline> {
-        let began = Instant::now();
-        let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-        super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-        made
-    }
-
-    /// A recording thread can make a compute PSO, but waits through the
-    /// bounded condition variable if a worker already holds the build.
-    fn try_make(&self) -> bool {
-        let guard = match self.building.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return false,
-        };
-        self.make_locked(guard, || self.compile());
-        true
+        self.make_with(|| {
+            let began = Instant::now();
+            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            made
+        });
     }
 
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
-        let guard = self.building.lock().unwrap_or_else(|e| e.into_inner());
-        self.make_locked(guard, build);
-    }
-
-    fn make_locked(&self, guard: std::sync::MutexGuard<'_, ()>, build: impl FnOnce() -> Option<HostPipeline>) {
         {
-            let _one = guard;
+            let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
             if self.made.get().is_none() {
                 crate::memguard::take_deferred();
                 // A failed translation must complete this queue entry and wake its waiters:
@@ -536,31 +514,6 @@ fn wait_budget() -> Duration {
     })
 }
 
-/// Per-pipeline lifetime budget (klbf-lab 4c79ac527). Zero disables the cap.
-fn wait_cap_us() -> u64 {
-    static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("VICTORY_PIPELINE_WAIT_CAP_MS").ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(5000)
-            .saturating_mul(1000)
-    })
-}
-
-/// Reserve time before waiting so simultaneous callers share the cap.
-fn reserve_wait(spent: &AtomicU64, cap: u64, budget: Duration) -> Duration {
-    if cap == 0 || budget.is_zero() {
-        return budget;
-    }
-    let want = u64::try_from(budget.as_micros()).unwrap_or(u64::MAX);
-    let Ok(before) = spent.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |before| {
-        (before < cap).then(|| before.saturating_add(want).min(cap))
-    }) else {
-        return Duration::ZERO;
-    };
-    Duration::from_micros(want.min(cap - before))
-}
-
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
 /// 10 s; 0: like the others). Below the title's 30 s watchdog.
 fn screen_budget() -> Duration {
@@ -636,17 +589,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
         if !p.retry_waits() {
-            let cap = wait_cap_us();
-            let began = Instant::now();
-            if p.graphics.is_none() && compute_waits() && compute_room(frame)
-                && (cap == 0 || p.waited_us.load(Ordering::Relaxed) < cap)
-                && p.try_make()
-            {
-                let took = began.elapsed();
-                compute_spent(frame, took);
-                if cap != 0 {
-                    let _ = reserve_wait(&p.waited_us, cap, took);
-                }
+            if p.graphics.is_none() && compute_waits() && compute_room(frame) {
+                // Made here, or waited for while a worker makes it.
+                let began = Instant::now();
+                p.make();
+                compute_spent(frame, began.elapsed());
             } else {
                 let frame = crate::frame::current();
                 wait(p, frame);
@@ -836,11 +783,7 @@ static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>
 /// (RTX 3060). Started from the book at the title's first pipeline, they
 /// are loaded during the logos and the menu.
 pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
-    adopt_prefetched(p, prefetch_on() && early_list())
-}
-
-fn adopt_prefetched(p: Pending, enabled: bool) -> Arc<Pending> {
-    if !enabled || !super::library::wanted_early(&p.key) {
+    if !prefetch_on() || !super::library::wanted_early(&p.key) {
         return Arc::new(p);
     }
     let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
@@ -851,7 +794,7 @@ fn adopt_prefetched(p: Pending, enabled: bool) -> Arc<Pending> {
 /// from the book and started (once, on a thread of their own).
 fn prefetch() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if !prefetch_on() || !early_list() {
+    if !prefetch_on() {
         return;
     }
     ONCE.call_once(|| {
@@ -880,20 +823,6 @@ fn prefetch() {
     });
 }
 
-/// Whether earlier-run pipelines start at creation instead of first use (`VICTORY_EARLY_LIST=1`).
-fn early_list() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = ["VICTORY_EARLY_LIST", "VICTORY_EARLY_ALL"]
-            .iter()
-            .any(|v| std::env::var_os(v).is_some_and(|val| val == "1"));
-        if !on {
-            tracing::info!("pipelines of earlier runs are made at their first use (VICTORY_EARLY_LIST=1: at creation)");
-        }
-        on
-    })
-}
-
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
@@ -907,7 +836,7 @@ fn early_start(p: &Arc<Pending>) {
         return;
     }
     let screen = p.screen && screens_first() && screen_early();
-    if !p.shaders.is_empty() && (p.scene_input || screen || (early_list() && super::library::wanted_early(&p.key))) {
+    if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
@@ -1062,21 +991,6 @@ fn screen_wait_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_ONCE").is_some_and(|v| v == "1"))
 }
 
-/// Waits for a build or a memory deferral. Returns whether the budget ran out.
-fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() && !p.retry_waits() {
-        let rest = budget.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            return true;
-        }
-        let _span = crate::timeline::span("wait for demanded pipeline");
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    false
-}
-
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.waits_as_screen();
@@ -1100,7 +1014,6 @@ fn wait(p: &Pending, frame: u64) {
     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
     let shared = shared_budget();
-    let cap = wait_cap_us();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
@@ -1109,7 +1022,6 @@ fn wait(p: &Pending, frame: u64) {
         let left = budget
             .saturating_sub(spent.1)
             .min(room.unwrap_or(Duration::MAX));
-        let left = reserve_wait(&p.waited_us, cap, left);
         if shared {
             spent.1 += left;
         }
@@ -1124,17 +1036,22 @@ fn wait(p: &Pending, frame: u64) {
     if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
         boost(p, true);
     }
-    let timed_out = wait_for_pipeline(p, started, left);
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        let rest = left.saturating_sub(started.elapsed());
+        if rest.is_zero() {
+            break;
+        }
+        let _span = crate::timeline::span("wait for demanded pipeline");
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(held);
     if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
         boost(p, false);
     }
     let waited = started.elapsed().min(left);
-    if cap != 0 {
-        let unused = left.as_micros() - waited.as_micros();
-        p.waited_us.fetch_sub(unused as u64, Ordering::Relaxed);
-    }
     if screen
-        && timed_out
         && screen_wait_once()
         && p.made.get().is_none()
         && !p.ran_out.swap(true, Ordering::Relaxed)
@@ -1910,31 +1827,14 @@ mod tests {
     /// gets the same pending pipeline; one not on the list gets its own.
     #[test]
     fn a_pipeline_made_ready_is_the_one_the_title_gets() {
-        let pending = || {
-            let mut p = Pending::new(Vec::new(), None);
-            p.key = "test-prefetch-adoption".to_owned();
-            p
-        };
-        let first = adopt_prefetched(pending(), true);
-        let again = adopt_prefetched(pending(), true);
+        let graphics = || None;
+        let first = adopt(Pending::new(Vec::new(), graphics()));
+        let again = adopt(Pending::new(Vec::new(), graphics()));
         assert!(!Arc::ptr_eq(&first, &again), "not on the early list: each its own");
         super::super::library::note_used(&first.key);
-        let ready = adopt_prefetched(pending(), true);
-        let title = adopt_prefetched(pending(), true);
+        let ready = adopt(Pending::new(Vec::new(), graphics()));
+        let title = adopt(Pending::new(Vec::new(), graphics()));
         assert!(Arc::ptr_eq(&ready, &title), "on the early list: one for its key");
-    }
-
-    #[test]
-    fn wait_reservations_share_one_pipeline_cap() {
-        let spent = AtomicU64::new(0);
-        let budget = Duration::from_millis(500);
-        let cap = 750_000;
-        assert_eq!(reserve_wait(&spent, cap, budget), budget);
-        assert_eq!(reserve_wait(&spent, cap, budget), Duration::from_millis(250));
-        assert_eq!(reserve_wait(&spent, cap, budget), Duration::ZERO);
-        spent.fetch_sub(100_000, Ordering::Relaxed);
-        assert_eq!(reserve_wait(&spent, cap, budget), Duration::from_millis(100));
-        assert_eq!(reserve_wait(&spent, 0, budget), budget);
     }
 
     #[test]
@@ -1990,30 +1890,6 @@ mod tests {
         let own: OnceLock<Option<u32>> = OnceLock::new();
         assert!(settle(&own, None, false));
         assert_eq!(own.get(), Some(&None));
-    }
-
-    #[test]
-    fn a_deferred_compile_exits_the_wait_without_a_timeout() {
-        let p = Pending::new(Vec::new(), None);
-        assert!(wait_for_pipeline(&p, Instant::now(), Duration::ZERO));
-        std::thread::scope(|threads| {
-            let (starting, started) = std::sync::mpsc::channel();
-            let (result, finished) = std::sync::mpsc::channel();
-            let pipeline = &p;
-            threads.spawn(move || {
-                starting.send(()).unwrap();
-                let timed_out = wait_for_pipeline(pipeline, Instant::now(), Duration::from_secs(5));
-                result.send(timed_out).unwrap();
-            });
-            started.recv().unwrap();
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|error| error.into_inner());
-            p.retry_at.store(u64::MAX, Ordering::Relaxed);
-            done.notify_all();
-            drop(_held);
-            assert!(!finished.recv_timeout(Duration::from_secs(2)).expect("waiter left on deferral"));
-            assert!(p.made.get().is_none());
-        });
     }
 
     /// The same through [`Pending::make_with`]: the first build is put off for

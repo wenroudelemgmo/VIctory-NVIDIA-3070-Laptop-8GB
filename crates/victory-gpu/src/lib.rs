@@ -100,8 +100,6 @@ mod port;
 mod port_cbv;
 #[cfg(windows)]
 mod land;
-#[cfg(windows)]
-mod lazy;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -256,8 +254,6 @@ fn world_reached(before: u64, drawn: u64) -> bool {
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
-pub use lazy::title_memory_private;
-#[cfg(windows)]
 pub use shadow::{
     title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined,
 };
@@ -266,7 +262,7 @@ pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
     title_memory_by_range, title_memory_reading, title_memory_reading_of, title_memory_reading_of_now,
     title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_splitting, title_memory_unmapping,
-    title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views, kernel_will_write, Remapping,
+    title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views, writing as kernel_will_write, Remapping,
 };
 
 #[cfg(test)]

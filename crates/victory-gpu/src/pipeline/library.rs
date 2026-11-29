@@ -789,23 +789,10 @@ fn load_sharded(
 /// A pipeline's name in the library: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
-    let parts = [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]);
-    let size = parts.clone().try_fold(0usize, |n, p| n.checked_add(8)?.checked_add(p.len()));
     let mut h = blake3::Hasher::new();
-    // Mandy e7569279f: give BLAKE3 the short inputs together, retaining the
-    // length framing and the sampler suffix of existing library entries.
-    if let Some(size) = size.filter(|&n| n <= 8 * blake3::CHUNK_LEN) {
-        let mut frame = Vec::with_capacity(size);
-        for part in parts {
-            frame.extend_from_slice(&(part.len() as u64).to_le_bytes());
-            frame.extend_from_slice(part);
-        }
-        h.update(&frame);
-    } else {
-        for part in parts {
-            h.update(&(part.len() as u64).to_le_bytes());
-            h.update(part);
-        }
+    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
     }
     // The static samplers' places, where the pipeline may be kept with them
     // (nothing is added for the others: their names are as they were).
@@ -1045,43 +1032,23 @@ fn store_waiting(library: &Library) {
 /// last save and `SAVE_EVERY` has passed (or `now`).
 ///
 /// Under host memory pressure ([`crate::residency::pressured`]) the interval
-/// rises to `SAVE_EVERY_PRESSURED` once the library reaches 64 MiB unless
-/// `VICTORY_LIBRARY_SAVE_S` was requested explicitly: the serialised library
-/// (over a gigabyte once warm) is written through the PC's memory, and on a
-/// 32 GB PC that ran pressured for a whole session (log of 2026-11-27, commit
-/// headroom 3.4 GB) those pages pushed the title's own out, and its threads
-/// stalled on page faults. The save at exit (`now`) is unchanged, so nothing
-/// made is lost unless the process ends without one.
-/// The largest library ([`save`]) written while the title runs, in bytes
-/// (`VICTORY_LIBRARY_PLAY_SAVE_MB`, 256 when unset; a large value writes it
-/// whatever its size, as before). Larger, it is written at the end of the run
-/// only.
-fn in_play_most() -> u64 {
-    static MOST: OnceLock<u64> = OnceLock::new();
-    *MOST.get_or_init(|| {
-        let mb = std::env::var("VICTORY_LIBRARY_PLAY_SAVE_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256);
-        mb.saturating_mul(1 << 20)
-    })
-}
-
-fn has_pending_save(library: &Library) -> bool {
-    USED_CHANGED.load(Ordering::Relaxed)
-        || library.added.load(Ordering::Relaxed) > 0
-        || !LATER.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-}
-
+/// is `SAVE_EVERY_PRESSURED` instead: the serialised library (over a gigabyte
+/// once warm) is written through the PC's memory, and on a 32 GB PC that ran
+/// pressured for a whole session (log of 2026-11-27, commit headroom 3.4 GB)
+/// those pages pushed the title's own out, and its threads stalled on page
+/// faults. The save at exit (`now`) is unchanged, so nothing made is lost
+/// unless the process ends without one.
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
-    if !now && !has_pending_save(library) {
-        return;
-    }
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let every = save_every(SAVED.load(Ordering::Relaxed).max(BLOB.load(Ordering::Relaxed)), crate::residency::pressured());
+        let every = if crate::residency::pressured() {
+            SAVE_EVERY_PRESSURED
+        } else {
+            save_every(SAVED.load(Ordering::Relaxed).max(BLOB.load(Ordering::Relaxed)))
+        };
         if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
@@ -1115,30 +1082,16 @@ pub(crate) fn save(now: bool) {
         if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
             return;
         }
-        let size = if added == 0 {
-            0
+        let wait = std::time::Duration::from_secs(if now { 30 } else { 0 });
+        let lock = if added == 0 { None } else { writer(&shared, wait) };
+        if added > 0 && lock.is_none() {
+            tracing::warn!("host pipeline library not saved this time: another run is saving it");
+        }
+        if lock.is_none() {
+            (0, None)
         } else {
             // SAFETY: a plain query.
-            unsafe { library.library.GetSerializedSize() }
-        };
-        if added == 0 {
-            (0, None)
-        } else if !now && size as u64 > in_play_most() {
-            // Not while the title runs: serialising the whole >256 MB library
-            // every 20 s after new places can freeze frames for seconds. What
-            // was made stays counted and `save(true)` at exit writes it; the
-            // driver's own cache keeps those pipelines meanwhile and the early
-            // list below is still written (it is small).
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                tracing::info!(
-                    bytes = size,
-                    most = in_play_most(),
-                    "host pipeline library: not written while the title runs (it is larger than VICTORY_LIBRARY_PLAY_SAVE_MB); the end of the run writes it"
-                );
-            });
-            (0, None)
-        } else if let Some(lock) = writer(&shared, std::time::Duration::from_secs(if now { 30 } else { 0 })) {
+            let size = unsafe { library.library.GetSerializedSize() };
             let _call = call("serialise", "the whole library");
             SAVING.store(true, Ordering::Relaxed);
             let serialised = serialise(&library.library, &tmp, size);
@@ -1150,10 +1103,7 @@ pub(crate) fn save(now: bool) {
             }
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
-            (size, Some(lock))
-        } else {
-            tracing::warn!("host pipeline library not saved this time: another run is saving it");
-            (0, None)
+            (size, lock)
         }
     };
     // Through `used`: a process that asked for none yet (`victory shaders`)
@@ -1337,20 +1287,10 @@ pub(crate) fn finish() {
 /// in, beside the title's own streaming. The save at the end of a run is
 /// not held back. `VICTORY_LIBRARY_SAVE_S=<seconds>`: that long whatever the size
 /// (20: as before).
-fn save_every(bytes: u64, pressured: bool) -> std::time::Duration {
+fn save_every(bytes: u64) -> std::time::Duration {
     static ASKED: OnceLock<Option<u64>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_LIBRARY_SAVE_S").ok().and_then(|v| v.trim().parse().ok()));
-    save_interval_for(bytes, pressured, asked)
-}
-
-fn save_interval_for(bytes: u64, pressured: bool, asked: Option<u64>) -> std::time::Duration {
-    const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
-    const PRESSURED_SMALL_BYTES: u64 = 64 << 20;
-    if asked.is_none() && pressured && bytes >= PRESSURED_SMALL_BYTES {
-        SAVE_EVERY_PRESSURED
-    } else {
-        save_every_for(bytes, asked)
-    }
+    save_every_for(bytes, asked)
 }
 
 fn save_every_for(bytes: u64, asked: Option<u64>) -> std::time::Duration {
@@ -1526,20 +1466,6 @@ pub(crate) fn note_used(key: &str) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn library_names_keep_the_same_framing_at_the_buffer_limit() {
-        const OVERHEAD: usize = 4 * 8 + b"compute".len();
-        for size in [8191, 8192, 8193] {
-            let shader = vec![0x5a; size - OVERHEAD];
-            let mut previous = blake3::Hasher::new();
-            for part in [b"compute".as_slice(), &[], shader.as_slice(), &[]] {
-                previous.update(&(part.len() as u64).to_le_bytes());
-                previous.update(part);
-            }
-            assert_eq!(name("compute", &[], &[&shader], ""), previous.finalize().to_hex()[..32]);
-        }
-    }
-
     /// A size the host cannot give is refused, not fatal; others are zeros.
     #[test]
     fn a_save_buffer_the_host_cannot_give_is_refused() {
@@ -1617,13 +1543,6 @@ mod tests {
         assert_eq!(s(1 << 30, None), 80);
         assert_eq!(s(4_781_301_298, None), 356);
         assert_eq!(s(4_781_301_298, Some(20)), 20);
-
-        let sp = |bytes, pressured, asked| save_interval_for(bytes, pressured, asked).as_secs();
-        assert_eq!(sp(10 << 20, true, None), 20);
-        assert_eq!(sp(64 << 20, true, None), 600);
-        assert_eq!(sp(256 << 20, true, None), 600);
-        assert_eq!(sp(256 << 20, true, Some(15)), 15);
-        assert_eq!(sp(256 << 20, false, None), 20);
     }
 
     #[test]

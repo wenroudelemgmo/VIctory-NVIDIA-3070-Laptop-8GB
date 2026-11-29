@@ -33,6 +33,14 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// 64-bit entry holds the title slot count, followed by one address per
 /// title slot and a zero address for an out-of-range index.
 pub const SLOT_VIEW_ADDRESSES: u8 = 250;
+/// The program's constant table ([`super::HostShader::code_table`]): a raw
+/// root SRV `t249` the host fills once per shader. Kept in the shader as an
+/// internal constant array, the table becomes a per-thread array on the
+/// host (SPIR-V `Private`); read at a computed index, NVIDIA's driver puts
+/// it in scratch memory and reserves that scratch for every thread the card
+/// can hold (~125 MB per KB of table, never given back). `VICTORY_CODE_TABLE_PRIVATE=1`
+/// keeps the old per-thread array form.
+pub const SLOT_CODE_TABLE: u8 = 249;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -253,28 +261,6 @@ pub fn constants_raw() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
-}
-
-/// Without raw twins (`raw_views() == 0` on capped view heaps like NVIDIA) and with
-/// [`constants_raw`], read table constant buffers as raw bytes through their own slot
-/// (`VICTORY_PORT_CBV_SLOT=0` disables).
-pub fn constants_own_slot() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    constants_raw() && raw_views() == 0 && *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV_SLOT").map_or(true, |v| v.trim() != "0"))
-}
-
-thread_local! {
-    pub(crate) static CONSTANT_SITES: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-pub static CONSTANT_READS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
-pub fn take_constant_sites() -> (u32, u32) {
-    let (raw, kept) = CONSTANT_SITES.replace((0, 0));
-    if raw > 0 && kept > 0 {
-        CONSTANT_READS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    (raw, kept)
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
@@ -642,11 +628,6 @@ impl Shader {
         }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
-        // Before the flags are read from the module: no feature comes or
-        // goes with the loops (Marvisak/VIctory#3619).
-        if super::atomic_sub_loops() {
-            self.m.atomic_subtracts();
-        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).

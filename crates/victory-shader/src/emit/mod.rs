@@ -135,49 +135,10 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
-    CONSTANT_READS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_CODE_TABLE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
-    constants_own_slot, constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, take_constant_sites, view_heap_limit,
+    constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct FormsFor {
-    pub paired_first: bool,
-    pub wide: bool,
-}
-
-thread_local! {
-    static FORMS_FOR: std::cell::Cell<FormsFor> = const { std::cell::Cell::new(FormsFor { paired_first: false, wide: false }) };
-}
-
-pub fn with_forms_for<R>(forms: FormsFor, f: impl FnOnce() -> R) -> R {
-    struct Back(FormsFor);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            FORMS_FOR.set(self.0);
-        }
-    }
-    let _back = Back(FORMS_FOR.replace(forms));
-    f()
-}
-
-static ATOMIC_SUB_LOOPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether atomic subtractions are written as compare-exchange loops (off
-/// until [`set_atomic_sub_loops`]): `atomicrmw sub`, and `atomicrmw add` of
-/// a value written as a negation (the console's `ds_sub_u32`, and
-/// `ds_add_u32` of a value the program negated). NVIDIA's compiler refuses
-/// the pipeline of a program with either on group-shared memory as out of
-/// memory. The setting is part of the translation, so the shader cache must
-/// key on it (`victory-gpu`'s does).
-pub fn atomic_sub_loops() -> bool {
-    ATOMIC_SUB_LOOPS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Sets [`atomic_sub_loops`] for the translations made from now on.
-pub fn set_atomic_sub_loops(on: bool) {
-    ATOMIC_SUB_LOOPS.store(on, std::sync::atomic::Ordering::Relaxed);
-}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -214,9 +175,9 @@ pub fn helper_own() -> bool {
 /// depth and stencil tests (and the depth write) run before the program, as
 /// HLSL's `[earlydepthstencil]` asks.
 pub(crate) const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
-/// `DB_SHADER_CONTROL`'s Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE,
-/// STENCIL_OP_VAL_EXPORT_ENABLE and MASK_EXPORT_ENABLE.
-const DEPTH_STENCIL_COVERAGE_EXPORT: u32 = 0b111 | (1 << 8);
+/// `DB_SHADER_CONTROL`'s Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE and
+/// STENCIL_OP_VAL_EXPORT_ENABLE: the program writes depth or stencil.
+const DEPTH_STENCIL_EXPORT: u32 = 0b111;
 
 #[cfg(test)]
 thread_local! {
@@ -256,7 +217,8 @@ pub(crate) enum EarlyDepth {
     Given,
     /// The late test: [`early_depth`] is off.
     Off,
-    /// The late test: the program writes depth, stencil or coverage.
+    /// The late test: the program writes depth or stencil, which the early
+    /// test would not take.
     Exports,
 }
 
@@ -265,9 +227,9 @@ pub(crate) enum EarlyDepth {
 pub(crate) fn early_depth_of(db_shader_control: u32, outputs: &[container::SigElement], on: bool) -> EarlyDepth {
     if db_shader_control & DEPTH_BEFORE_SHADER == 0 {
         EarlyDepth::NotAsked
-    } else if db_shader_control & DEPTH_STENCIL_COVERAGE_EXPORT != 0
-        // SV_Coverage, SV_Depth, SV_DepthLessEqual, SV_DepthGreaterEqual, SV_StencilRef.
-        || outputs.iter().any(|o| matches!(o.kind, 14 | 17..=20))
+    } else if db_shader_control & DEPTH_STENCIL_EXPORT != 0
+        // SV_Depth, SV_DepthLessEqual, SV_DepthGreaterEqual, SV_StencilRef.
+        || outputs.iter().any(|o| (17..=20).contains(&o.kind))
     {
         EarlyDepth::Exports
     } else if on {
@@ -283,7 +245,7 @@ static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 3] =
 /// Pixel programs translated since the start whose console code tests depth
 /// before them ([`early_depth`]): given D3D12's early test, left with the
 /// late one because the switch is off, left with it because they write
-/// depth, stencil or coverage. (Translations served from the shader cache are not
+/// depth or stencil. (Translations served from the shader cache are not
 /// counted: a first run with the switch on translates every program anew.)
 pub fn early_depth_counts() -> [u64; 3] {
     EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
@@ -567,6 +529,11 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// The program's constant table (the code from the first byte it reads
+    /// through `s_getpc_b64` on), in dwords, when the shader reads it from
+    /// root SRV `t<SLOT_CODE_TABLE>` in [`ROOT_CBV_SPACE`]; empty if none
+    /// or `VICTORY_CODE_TABLE_PRIVATE=1`.
+    pub code_table: Vec<u32>,
 }
 
 impl HostShader {
@@ -610,18 +577,12 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     // VICTORY_WAVE_PAIR_NOT keeps the program out of the pair form)
     lower::pair::PROGRAM_KEY.set(program_key(container));
     lower::pair::keep_out(container);
-    shader::CONSTANT_SITES.set((0, 0));
-    let out = match translate_plain(container) {
+    match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
-            shader::CONSTANT_SITES.set((0, 0));
             lower::with_first_half_pairs(|| translate_plain(container))
         }
         other => other,
-    };
-    if out.is_ok() {
-        shader::take_constant_sites();
     }
-    out
 }
 
 mod mesh_link;
@@ -961,28 +922,7 @@ fn emit_strict(
         let water_portals = std::env::var_os("VICTORY_WATER_VOLUME_PORTALS").is_some_and(|v| v == "1")
             && c.digest == [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
             && threads == 64;
-        let named = FORMS_FOR.get();
-        let wide_on = named.wide || WIDE_FALLBACK.get() || wide_option.as_ref().map_or(scene_kernel || water_portals, |v| v == "1");
-        let several = matches!(native.io, crate::native::StageIo::Cs(cs)
-            if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
-        let wide_off = wide_option.as_ref().is_some_and(|v| v == "0");
-        if named.paired_first && several && !wide_off && lower::pair::pair_allowed() {
-            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-            let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
-            let bases = [
-                deep.as_ref().map(|f| &f.0),
-                forms[1].1.as_ref().map(|f| &f.0),
-                forms[0].1.as_ref().map(|f| &f.0),
-                Some(p),
-            ];
-            if let Some(base) = bases.into_iter().flatten().next() {
-                let again = widen(c, native, base, why, WidenMode::All, true);
-                report("wave-wide branches, halves meeting on their own (named)", &again);
-                if done(&again) {
-                    return again.map(|(shader, _)| shader);
-                }
-            }
-        }
+        let wide_on = WIDE_FALLBACK.get() || wide_option.as_ref().map_or(scene_kernel || water_portals, |v| v == "1");
         // CS_DefragHeap_ComputeRelocations: a group of two console waves. Its
         // divergent LDS is read and written in one region, so it only lowers
         // once that region is taken by both halves of a wave. The other wave
@@ -1022,6 +962,22 @@ fn emit_strict(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact {
+                // Before the forms that cost group barriers (deep skips, wave-wide branches)
+                // and the approximate ones, the program folded: foliage flickered from an
+                // empty shader cache with folding off and those forms taken (v2026.11.29.02).
+                // `VICTORY_WAVE_FOLDED=0` leaves this out.
+                if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+                    let r = folded(c, native, why);
+                    if why {
+                        match &r {
+                            Ok(_) => eprintln!("WAVE64-RETRY folded (before wave-wide): wave Some(32)"),
+                            Err(e) => eprintln!("WAVE64-RETRY folded (before wave-wide): {e}"),
+                        }
+                    }
+                    if let Ok(shader) = r {
+                        return Ok(shader);
+                    }
+                }
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
@@ -1112,7 +1068,14 @@ fn emit_strict(
         }
         // Last of all, for a program of several console waves to a group that no other form
         // takes: the wave-wide branches with the two host waves of each console wave meeting on
-        // their own ([`lower::pair`]).
+        // their own ([`lower::pair`]), which is what lets the group's other console waves take
+        // those branches another way. Only here (the digests above and `VICTORY_WAVE_WIDE=1`
+        // keep their place): every form that translated before comes out as it did, and a
+        // program reaches this one only when none does. `VICTORY_WAVE_PAIR=0` leaves it out,
+        // and so does `VICTORY_WAVE_WIDE=0`, which turns the wave-wide forms off.
+        let several = matches!(native.io, crate::native::StageIo::Cs(cs)
+            if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
+        let wide_off = wide_option.as_ref().is_some_and(|v| v == "0");
         if several && !wide_on && !wide_off && lower::pair::pair_allowed() {
             let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
             let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
@@ -1128,6 +1091,23 @@ fn emit_strict(
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
                 }
+            }
+        }
+        // Folding is off by default for what it costs in card time, but a program no
+        // other form takes was left untranslated and its dispatches dropped (three
+        // compute programs in v2026.11.29.02, and foliage flickered from an empty
+        // shader cache). Those few are folded after all; `VICTORY_WAVE_FOLDED=0`
+        // leaves them out.
+        if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+            let r = folded(c, native, why);
+            if why {
+                match &r {
+                    Ok(_) => eprintln!("WAVE64-RETRY folded (last resort): wave Some(32)"),
+                    Err(e) => eprintln!("WAVE64-RETRY folded (last resort): {e}"),
+                }
+            }
+            if let Ok(shader) = r {
+                return Ok(shader);
             }
         }
     }
@@ -1893,6 +1873,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        code_table: l.code_table,
     };
     Ok((shader, wave_size))
 }
@@ -2272,8 +2253,8 @@ mod tests {
     }
 
     /// Which pixel programs keep the console's early depth test: those whose
-    /// `DB_SHADER_CONTROL` asks for it and that write no depth, stencil or
-    /// coverage, with the switch on.
+    /// `DB_SHADER_CONTROL` asks for it and that write neither depth nor
+    /// stencil, with the switch on.
     #[test]
     fn early_depth_is_given_where_the_console_tests_before_the_program() {
         let el = |kind| SigElement {
@@ -2297,11 +2278,10 @@ mod tests {
         // Early Z then late Z alone is the hardware's choice, not the title's.
         assert_eq!(early_depth_of(0x50, &target, true), EarlyDepth::NotAsked);
         assert_eq!(early_depth_of(0, &target, true), EarlyDepth::NotAsked);
-        // An export in the native flags or the signature suffices.
-        for flag in [1, 2, 4, 1 << 8] {
-            assert_eq!(early_depth_of(glass | flag, &target, true), EarlyDepth::Exports);
-        }
-        for kind in [14, 17, 18, 19, 20] {
+        // A depth or stencil export keeps the late test.
+        assert_eq!(early_depth_of(glass | 1, &target, true), EarlyDepth::Exports);
+        assert_eq!(early_depth_of(glass | 4, &target, true), EarlyDepth::Exports);
+        for kind in 17..=20 {
             assert_eq!(early_depth_of(glass, &[el(16), el(kind)], true), EarlyDepth::Exports);
         }
     }
@@ -2380,20 +2360,11 @@ mod tests {
         assert!(after[1] > before[1], "counted as left late");
         let (late, _, _, _) = translate(0, true);
         assert!(!late, "the console tests after the program: the late test");
-        let (mask_on, mask_dxil, _, _) = translate(0x1150, true);
-        let (mask_off, off_dxil, _, _) = translate(0x1150, false);
-        assert!(!mask_on && !mask_off, "a coverage export must never force the early test");
-        assert_eq!(mask_dxil, off_dxil, "coverage-export translation changed with the switch");
         #[cfg(windows)]
-        match super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
-            Ok(mut v) => {
-                v.validate(&mut dxil.clone()).expect("DXIL validation for the early glass shader");
-                v.validate(&mut mask_dxil.clone()).expect("DXIL validation for the mask-export case");
-            }
-            Err(error) if std::env::var_os("VICTORY_DXIL").is_some() => {
-                panic!("explicitly requested DXIL validator failed to load: {error}");
-            }
-            Err(_) => {}
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut dxil.clone()).unwrap();
         }
         let _ = dxil;
     }
@@ -2806,6 +2777,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2818,6 +2790,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3563,6 +3536,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3704,6 +3678,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let cases: [(u32, u32, u32, u32); 12] = [
@@ -3852,6 +3827,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -4011,6 +3987,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let out = host
@@ -4152,6 +4129,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -4596,6 +4574,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

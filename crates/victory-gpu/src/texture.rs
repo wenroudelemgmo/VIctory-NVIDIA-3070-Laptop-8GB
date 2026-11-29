@@ -365,9 +365,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_SOURCE: u32 = 0x800;
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
-    if crate::resource::dropped(placed) != crate::resource::dropped(source) {
-        return false;
-    }
     let (Some(to), Some(from)) = (
         crate::resource::host_resource(placed),
         crate::resource::host_resource(source),
@@ -660,14 +657,24 @@ thread_local! {
 }
 
 /// Calls `f` with `size` bytes of this thread's read buffer (their
-/// contents are whatever the last texture left).
+/// contents are whatever the last texture left). Buffers above 16 MiB are
+/// allocated transiently so one large texture never pins 64+ MiB per thread.
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    const KEEP_MAX: usize = 16 << 20;
+    if size > KEEP_MAX {
+        let mut tmp = vec![0u8; size];
+        return f(&mut tmp);
+    }
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
             read.resize(size, 0);
         }
-        f(&mut read[..size])
+        let out = f(&mut read[..size]);
+        if read.capacity() > KEEP_MAX {
+            *read = Vec::new();
+        }
+        out
     })
 }
 
@@ -722,7 +729,7 @@ impl Drop for Staging {
 
 /// For the memory line: staging buffers alive, their bytes, and how many
 /// of them their texture still has (the others wait for a list's reset).
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn memory() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
     let kept = STAGING
@@ -737,7 +744,7 @@ pub(crate) fn memory() -> [u64; 3] {
 static LET_GO: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// For the memory line: staging buffers let go as idle, and their bytes.
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn let_go() -> [u64; 2] {
     use std::sync::atomic::Ordering::Relaxed;
     [LET_GO[0].load(Relaxed), LET_GO[1].load(Relaxed)]
@@ -1767,7 +1774,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         .map(|(f, &rows)| u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth))
         .max()
         .unwrap_or(0);
-    let buffer = match shared_zeros(host, most) {
+    let buffer = match shared_zeros(list, host, most) {
         Some(buffer) => {
             // Each subresource reads the same zeros from the start.
             for footprint in &mut footprints {
@@ -1792,8 +1799,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above; the list holds an upload buffer until it is
-            // reset, and the shared zeros are never let go.
+            // SAFETY: the list holds either source until reset.
             pResource: unsafe { std::mem::transmute_copy(&buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
@@ -1810,14 +1816,22 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
 /// resident and cleared while the list was recorded, and sent over the bus
 /// again. The buffer grows by powers of two; one outgrown stays, as a list
 /// recorded with it may not have run.
-fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+/// `VICTORY_SHARED_ZEROS=0`. A list holds the generation it recorded until its
+/// last execution finishes; only the largest generation needs a process-wide ref.
+fn shared_zeros(list: &HostList, host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+    let buffer = zero_buffer(host, size)?;
+    list.keep_zero_source(&buffer);
+    Some(buffer)
+}
+
+fn zero_buffer(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_ZEROS").is_none_or(|v| v != "0")) || size > 256 << 20 {
         return None;
     }
-    static ZEROS: Mutex<(Option<(ID3D12Resource, u64)>, Vec<ID3D12Resource>)> = Mutex::new((None, Vec::new()));
+    static ZEROS: Mutex<Option<(ID3D12Resource, u64)>> = Mutex::new(None);
     let mut zeros = ZEROS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((buffer, len)) = &zeros.0
+    if let Some((buffer, len)) = &*zeros
         && *len >= size
     {
         return Some(buffer.clone());
@@ -1856,10 +1870,7 @@ fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
         }
     };
     crate::host::name(&buffer, || format!("zeros {len:#x}"));
-    if let Some((outgrown, _)) = zeros.0.take() {
-        zeros.1.push(outgrown);
-    }
-    zeros.0 = Some((buffer.clone(), len));
+    *zeros = Some((buffer.clone(), len));
     Some(buffer)
 }
 
@@ -1906,7 +1917,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 host.device
                     .GetCopyableFootprints(&d, level, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
             }
-            let made = shared_zeros(host, bytes).or_else(|| {
+            let made = shared_zeros(list, host, bytes).or_else(|| {
                 let (buffer, data) = list.upload(host, bytes)?;
                 // SAFETY: a mapped buffer of `bytes` bytes, just made.
                 unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
@@ -2912,40 +2923,29 @@ fn a_committed_middle_page_is_not_wholly_unmapped() {
 /// one not there. With neither the first nor the last page committed the
 /// answer is none without a look at the pages between (two queries for the
 /// slots whose texture is away, which are asked again and again).
+/// How many bytes of a streamed texture are available for upload.
+/// The first resident mip can lie in the middle of the address range
+/// (Vice-Tay 2a577f8 #365).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
     if len == 0 {
         return 0;
     }
     let start = at as usize;
     let end = start.saturating_add(len);
-    // Streamed textures lie in views of physical pages, of which the runtime
-    // knows which are there: one look, where the host was asked for every
-    // 64 KiB of the texture (and once more for each that is not there).
-    // `VICTORY_MAPPED_BY_VIEWS=0`: the host is asked, as before.
     if by_views()
         && let Some(there) = crate::inplace::shown_bytes(start, len)
     {
         return there;
     }
-    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
-        return 0;
-    }
-    if !by_query() {
+    if !by_query() && committed(at, 1) {
         static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1")) {
-            // By page, without the walk: whole pages, cut to the range.
             let (there, _) = readable(start, len, false);
             return (there as u64 * 4096).min(len as u64);
         }
-        // By 64 KiB block, one page asked of each: the title's memory is
-        // mapped in blocks of that size (the console's page), and the
-        // answer is a measure of how much of a texture has arrived, not a
-        // promise that every byte can be read (the upload reads through the
-        // kernel). By page, a texture half there cost a failed kernel read
-        // for each of its missing pages, every frame it stayed due: 1,663
-        // textures "uploaded in part" kept the pass over the heap's views at
-        // 90-160 ms a frame (run 81). `VICTORY_MAPPED_BY_PAGE=1`: by page.
         const BLOCK: usize = 64 << 10;
         let mut there = 0u64;
         let mut block = start & !(BLOCK - 1);
@@ -2958,6 +2958,8 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         }
         return there;
     }
+    // A leading hole can end within a console block. Follow the host's
+    // region boundaries to count any readable interior pages.
     let (mut p, mut there) = (start, 0u64);
     while p < end {
         // SAFETY: plain data filled in by the query.
@@ -2968,7 +2970,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         if n == 0 || next <= p {
             break;
         }
-        if info.State == MEM_COMMIT {
+        if info.State == MEM_COMMIT && info.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0 {
             there += (next - p) as u64;
         }
         p = next;
@@ -3121,6 +3123,27 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    #[test]
+    fn texture_residency_finds_readable_pages_between_unmapped_ends() {
+        use windows_sys::Win32::System::Memory::*;
+        const PAGE: usize = 4096;
+        // SAFETY: private test reservation.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            let middle = base.add(2 * PAGE).cast();
+            assert_eq!(VirtualAlloc(middle, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE), middle);
+            let blocked = base.add(5 * PAGE).cast();
+            assert_eq!(VirtualAlloc(blocked, PAGE, MEM_COMMIT, PAGE_NOACCESS), blocked);
+
+            let resident = super::mapped_bytes(base.add(19), 7 * PAGE);
+            let empty = super::mapped_bytes(base, 2 * PAGE);
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+            assert_eq!(resident, (2 * PAGE) as u64);
+            assert_eq!(empty, 0);
+        }
+    }
 
     /// Whether memory is all there is answered by the runtime's views of
     /// physical pages where they lie, and by Windows where none does.

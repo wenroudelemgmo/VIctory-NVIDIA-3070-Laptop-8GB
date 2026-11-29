@@ -40,45 +40,6 @@ mod minmax;
 
 type Why = &'static str;
 
-/// Whether an immediate sampler forces texel coordinates (SQ_IMG_SAMP_WORD0
-/// bit 15). Two immediate samplers chosen by control flow must agree: one
-/// converted coordinate cannot serve both interpretations.
-fn force_unnormalized(src: &Source) -> Result<Option<bool>, Why> {
-    fn collect(src: &Source, depth: u32, mode: &mut Option<bool>) -> Result<bool, Why> {
-        match src {
-            Source::Constant(words) => {
-                let Some(bit) = words.first().map(|w| w & 0x8000 != 0) else {
-                    return Ok(false);
-                };
-                match *mode {
-                    Some(prev) if prev != bit => {
-                        Err("immediate samplers with different unnormalized-coordinate modes")
-                    }
-                    _ => {
-                        *mode = Some(bit);
-                        Ok(true)
-                    }
-                }
-            }
-            Source::Phi { args, .. } if depth > 0 && !args.is_empty() => {
-                for arg in args {
-                    if !collect(arg, depth - 1, mode)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
-    let mut mode = None;
-    if collect(src, 8, &mut mode)? {
-        Ok(mode)
-    } else {
-        Ok(None)
-    }
-}
-
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -107,6 +68,8 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    /// See [`super::HostShader::code_table`].
+    pub code_table: Vec<u32>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -135,8 +98,6 @@ pub(crate) struct Lowered {
     pub cmp_preds: Vec<u8>,
     #[cfg(test)]
     pub selects: usize,
-    #[cfg(test)]
-    pub unnormalized_scales: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -167,12 +128,6 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 pub(crate) fn nan_scrub() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
-}
-
-/// Preserve the sign of infinities without exposing non-finite values to later passes.
-fn nan_scrub_holds_infinity() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB_INF").is_none_or(|v| v != "0"))
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -526,6 +481,8 @@ struct Lower<'a> {
     /// The program's constant table, its first byte from
     /// [`code_table_start`]: global, first byte, dwords.
     code_table: Option<(V, u32, u32)>,
+    /// The table's dwords when read from [`super::shader::SLOT_CODE_TABLE`].
+    code_words: Vec<u32>,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
@@ -569,8 +526,6 @@ struct Lower<'a> {
     half_meet_count: u32,
     #[cfg(test)]
     group_sync_blocks: Vec<usize>,
-    #[cfg(test)]
-    unnormalized_scales: u32,
 }
 
 /// One look in the directory of title memory ([`Lower::memory_near`]): what
@@ -1683,6 +1638,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             mode16: round16::Mode::Default,
             code_table: None,
+            code_words: Vec::new(),
             counters: HashMap::new(),
             abort: None,
             exit_caps: HashMap::new(),
@@ -1706,8 +1662,6 @@ impl<'a> Lower<'a> {
             half_meet_count: 0,
             #[cfg(test)]
             group_sync_blocks: Vec::new(),
-            #[cfg(test)]
-            unnormalized_scales: 0,
             partial_active: None,
         }
     }
@@ -1752,10 +1706,16 @@ impl<'a> Lower<'a> {
                 if words.is_empty() {
                     return Err("a code table past the code");
                 }
-                let elems: Vec<V> = words.iter().map(|&w| self.s.m.i32(w)).collect();
-                let arr = self.s.m.array(words.len() as u32, self.s.t.i32);
-                let init = self.s.m.aggregate(arr, &elems);
-                let g = self.s.m.constant_global("code", init);
+                let g = if code_table_private() {
+                    let elems: Vec<V> = words.iter().map(|&w| self.s.m.i32(w)).collect();
+                    let arr = self.s.m.array(words.len() as u32, self.s.t.i32);
+                    let init = self.s.m.aggregate(arr, &elems);
+                    self.s.m.constant_global("code", init)
+                } else {
+                    let h = self.s.root_srv_handle(super::shader::SLOT_CODE_TABLE);
+                    self.code_words = words.clone();
+                    h
+                };
                 let t = (g, first, words.len() as u32);
                 self.code_table = Some(t);
                 t
@@ -1769,6 +1729,14 @@ impl<'a> Lower<'a> {
         let last = self.s.m.i32(len - 1);
         let over = self.s.m.cmp(c, pred::IUGT, index, last);
         let index = self.s.m.select(c, over, last, index);
+        if !self.code_words.is_empty() {
+            let at = self.s.m.bin(c, Bin::Shl, index, two);
+            let (iu, one, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
+            let ret = self.s.t.res_ret;
+            let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[g, at, iu, one, align]);
+            let x = self.s.m.extract(c, r, 0);
+            return Ok(self.as_int(x));
+        }
         let at = self.s.m.element(c, g, index);
         Ok(self.s.m.load(c, at))
     }
@@ -2499,6 +2467,7 @@ impl<'a> Lower<'a> {
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let code_table = std::mem::take(&mut self.code_words);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         if let Some(what) = self.meet_refuse {
@@ -2516,6 +2485,7 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            code_table,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -2532,8 +2502,6 @@ impl<'a> Lower<'a> {
             cmp_preds: self.s.m.cmp_preds(),
             #[cfg(test)]
             selects: self.s.m.select_count(),
-            #[cfg(test)]
-            unnormalized_scales: self.unnormalized_scales,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -4056,8 +4024,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// With `VICTORY_NAN_SCRUB=1`, zero for NaN and signed 65504 for infinity
-    /// (`VICTORY_NAN_SCRUB_INF=0`: zero for infinity too). Used on the
+    /// With `VICTORY_NAN_SCRUB=1`, `f` or 0 where it is NaN or an infinity. Used on the
     /// colours pixel shaders write and on float image stores: one such value reaching the
     /// title's bloom, blur or the upscaler spreads into black patches that stay in its
     /// history (black blobs on NVIDIA). Not what the console does, so it is a switch.
@@ -4065,25 +4032,13 @@ impl<'a> Lower<'a> {
         if !nan_scrub() {
             return f;
         }
-        // Compare the bits so NVIDIA fast-math cannot discard the NaN test.
+        // |f| >= inf, unordered: true for NaN too (an infinity alone whitened the picture).
         let c = self.cur;
-        let bits = self.as_int(f);
-        let abs = self.f32_magnitude_bits(bits);
-        let inf = self.s.m.i32(0x7F80_0000);
-        let bad = self.s.m.cmp(c, pred::IUGE, abs, inf);
+        let a = self.unary(6, f);
+        let inf = self.s.m.f32(0x7f80_0000);
+        let bad = self.s.m.cmp(c, pred::UGE, a, inf);
         let zero = self.s.m.f32(0);
-        let replacement = if nan_scrub_holds_infinity() {
-            let infinite = self.s.m.cmp(c, pred::EQ, abs, inf);
-            let sign = self.s.m.i32(0x8000_0000);
-            let half_max = self.s.m.i32(65504.0f32.to_bits());
-            let sign = self.s.m.bin(c, Bin::And, bits, sign);
-            let held = self.s.m.bin(c, Bin::Or, sign, half_max);
-            let held = self.as_float(held);
-            self.s.m.select(c, infinite, held, zero)
-        } else {
-            zero
-        };
-        self.s.m.select(c, bad, replacement, f)
+        self.s.m.select(c, bad, zero, f)
     }
 
     fn unary(&mut self, op: u32, f: V) -> V {
@@ -4224,8 +4179,7 @@ impl<'a> Lower<'a> {
 
     /// Holds a pixel float colour output to `[-65024, 65024]` (`VICTORY_HDR_CLAMP`).
     /// Prevents >65504 values from becoming `+Inf` in 16-bit float host targets
-    /// (which the title's tonemap turns into black blobs/glitter). NaN is
-    /// zero: a value of 65024 was spread by bloom into bright indoor speckles.
+    /// (which the title's tonemap turns into black blobs/glitter).
     fn clamp_hdr(&mut self, f: V) -> V {
         if !hdr_clamp() {
             return f;
@@ -4236,8 +4190,7 @@ impl<'a> Lower<'a> {
         let lo = self.binary(35, f, min); // FMax
         let hi = self.binary(36, lo, max); // FMin
         let nan = self.is_nan_f32(f);
-        let zero = self.s.m.f32(0);
-        self.s.m.select(c, nan, zero, hi)
+        self.s.m.select(c, nan, max, hi)
     }
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
@@ -4245,14 +4198,10 @@ impl<'a> Lower<'a> {
     fn is_nan_f32(&mut self, f: V) -> V {
         let c = self.cur;
         let bits = self.as_int(f);
-        let abs = self.f32_magnitude_bits(bits);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
         let inf = self.s.m.i32(0x7F80_0000);
         self.s.m.cmp(c, pred::IUGT, abs, inf)
-    }
-
-    fn f32_magnitude_bits(&mut self, bits: V) -> V {
-        let mask = self.s.m.i32(0x7FFF_FFFF);
-        self.s.m.bin(self.cur, Bin::And, bits, mask)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -7482,22 +7431,7 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(other));
             // (Renderer port 5: the twin of a constant buffer's slot is a
             // raw view of its bytes, read as one.)
-            let own = super::shader::constants_own_slot() && {
-                let (x, scalar) = (self.x, &self.scalar);
-                src.leaves().iter().all(|leaf| match leaf {
-                    Source::Loaded { load, .. } | Source::Fetched { load, .. } => scalar
-                        .get(load)
-                        .and_then(|a| x.native.layout.get(a.param))
-                        .is_some_and(|p| p.root == RootType::Table),
-                    _ => false,
-                })
-            };
-            if own {
-                super::shader::CONSTANT_READS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            } else if super::shader::constants_own_slot() {
-                super::shader::CONSTANT_READS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            let as_raw = super::shader::constants_raw() && (super::shader::raw_views() != 0 || own);
+            let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
             let h = if as_raw {
                 self.handle(site, src, false, (11, 0))?
             } else {
@@ -7719,36 +7653,22 @@ impl<'a> Lower<'a> {
             }
             return Ok(None);
         }
-        let own = super::shader::raw_views() == 0;
-        if own && !super::shader::constants_own_slot() {
+        if super::shader::raw_views() == 0 {
             return Ok(None);
         }
         let x = self.x;
         let scalar = &self.scalar;
-        let root_of = |leaf: &Source| match leaf {
-            Source::Loaded { load, .. } | Source::Fetched { load, .. } => {
-                scalar.get(load).and_then(|a| x.native.layout.get(a.param)).map(|p| p.root)
-            }
-            _ => None,
-        };
-        let leaves = src.leaves();
-        let through_heap = leaves.iter().all(|leaf| {
-            root_of(leaf).is_some_and(|root| root == RootType::Table || (!own && root == RootType::ResourceHeap))
+        let through_heap = src.leaves().iter().all(|leaf| match leaf {
+            Source::Loaded { load, .. } | Source::Fetched { load, .. } => scalar
+                .get(load)
+                .and_then(|a| x.native.layout.get(a.param))
+                .is_some_and(|p| matches!(p.root, RootType::Table | RootType::ResourceHeap)),
+            _ => false,
         });
         if !through_heap {
-            if own && leaves.iter().any(|leaf| root_of(leaf) == Some(RootType::Table)) {
-                let (raw, kept) = super::shader::CONSTANT_SITES.get();
-                super::shader::CONSTANT_SITES.set((raw, kept + 1));
-                super::shader::CONSTANT_READS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
             return Ok(None);
         }
-        if own {
-            let (raw, kept) = super::shader::CONSTANT_SITES.get();
-            super::shader::CONSTANT_SITES.set((raw + 1, kept));
-            super::shader::CONSTANT_READS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        // (Raw, so `raw_twin` gives the twin's index; without twins, the slot's own.)
+        // (Raw, so `raw_twin` gives the twin's index.)
         Ok(Some(self.handle(site, src, false, (11, 0))?))
     }
 
@@ -12241,7 +12161,6 @@ impl<'a> Lower<'a> {
                 .get(&(site, true))
                 .copied()
                 .ok_or("an untracked sampler")?;
-            let unnormalized = *unorm || force_unnormalized(ss)?.unwrap_or(false);
             // Comparison: the reference value is the first address after
             // the bias, and the sampler is a comparison sampler.
             let cmp = matches!(op, 64 | 65);
@@ -12296,7 +12215,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (unnormalized || op == 81) {
+            if kind == 5 && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
@@ -12307,8 +12226,7 @@ impl<'a> Lower<'a> {
                 let dir = self.cube_direction(cs[0], cs[1], cs[2]);
                 cs[..3].copy_from_slice(&dir);
             }
-            let mut level0 = Vec::new();
-            if unnormalized {
+            if *unorm {
                 // Texel coordinates: divided by the size of level 0.
                 let i32t = self.s.t.i32;
                 let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -12320,11 +12238,6 @@ impl<'a> Lower<'a> {
                     let n = self.s.m.extract(c, d, k as u32);
                     let n = self.s.m.cast(c, Cast::UiToFp, n, self.s.t.f32);
                     *slot = self.s.m.bin(c, Bin::SDiv, *slot, n);
-                    level0.push(n);
-                    #[cfg(test)]
-                    {
-                        self.unnormalized_scales += 1;
-                    }
                 }
             }
             if op == 81 {
@@ -12548,18 +12461,6 @@ impl<'a> Lower<'a> {
                         g[k] = to_float(self, x);
                         let y = addr_packed(self, first + deriv_regs, k)?;
                         g[3 + k] = to_float(self, y);
-                    }
-                    if unnormalized {
-                        // The console's gradients are in texels like its
-                        // coordinates; DXIL's are normalized.
-                        for k in 0..spatial {
-                            g[k] = self.s.m.bin(c, Bin::SDiv, g[k], level0[k]);
-                            g[3 + k] = self.s.m.bin(c, Bin::SDiv, g[3 + k], level0[k]);
-                            #[cfg(test)]
-                            {
-                                self.unnormalized_scales += 2;
-                            }
-                        }
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -14187,6 +14088,13 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+/// `VICTORY_CODE_TABLE_PRIVATE=1`: constant tables stay inside the shader
+/// (see [`super::shader::SLOT_CODE_TABLE`]).
+fn code_table_private() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CODE_TABLE_PRIVATE").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]

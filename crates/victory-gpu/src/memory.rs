@@ -1159,6 +1159,13 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
         && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
 }
 
+static GEOMETRY: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+pub(crate) fn name_geometry(ranges: impl IntoIterator<Item = (u64, u64)>) {
+    let mut named = GEOMETRY.lock().unwrap_or_else(|e| e.into_inner());
+    named.extend(ranges.into_iter().filter(|&(at, len)| at >= 1 << 32 && len > 0));
+}
+
 /// The 4 KiB pages the builder's programs of a size store in
 /// (`VICTORY_BVH_SIZE_COPY=1`, `crate::host::place::late_size_copy`).
 static SIZE_PAGES: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
@@ -1304,6 +1311,15 @@ pub(crate) fn ready(
             if named(1, at) {
                 m.ready(at, 1);
             }
+        }
+    }
+    if builds {
+        let named = std::mem::take(&mut *GEOMETRY.lock().unwrap_or_else(|e| e.into_inner()));
+        for &(at, len) in &named {
+            m.ready(at, len);
+        }
+        if !named.is_empty() {
+            m.bring_up(list);
         }
     }
     let mut came = [held(m) - before, 0, 0, 0];

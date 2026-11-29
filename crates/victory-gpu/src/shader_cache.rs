@@ -11,10 +11,10 @@
 
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, CacheKey, Converter};
-use victory_shader::emit::{FormsFor, HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -47,7 +47,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 47] = [
+const KEYED: [&str; 46] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -69,8 +69,6 @@ const KEYED: [&str; 47] = [
     "VICTORY_BVH_BOUNDS",
     "VICTORY_BVH_MISS",
     "VICTORY_NAN_SCRUB",
-    "VICTORY_NAN_SCRUB_INF",
-    "VICTORY_NULL_VIEW_SIZE",
     "VICTORY_MEMORY_NEAR",
     "VICTORY_MESH_LINK",
     "VICTORY_QUAD_DIVERGENT",
@@ -95,32 +93,8 @@ const KEYED: [&str; 47] = [
     "VICTORY_WAVE_PAIR_NOT",
     "VICTORY_MINMAX_NONZERO",
     "VICTORY_MED3_CLAMP",
+    "VICTORY_CODE_TABLE_PRIVATE",
 ];
-
-/// Tells the translator, once, what the host's shader compiler needs, and
-/// returns it: whether atomic subtractions on group memory are written as
-/// compare-exchange loops ([`victory_shader::emit::atomic_sub_loops`]),
-/// which NVIDIA's compiler needs (it refuses such a pipeline as out of
-/// memory: weatherParticle `CS_BeginUpdate`, compute `7f61193d2c0e5f22`).
-/// Decided by the vendor of the adapter the host device is made on;
-/// `VICTORY_ATOMIC_SUB_LOOP=1` or `=0` says otherwise. Called before
-/// anything is translated or a cache keyed (Marvisak/VIctory#3619).
-pub fn host_settings() -> bool {
-    static SET: OnceLock<bool> = OnceLock::new();
-    *SET.get_or_init(|| {
-        const NVIDIA: u32 = 0x10DE;
-        let on = match std::env::var("VICTORY_ATOMIC_SUB_LOOP").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => crate::host::default_adapter_vendor() == Some(NVIDIA),
-        };
-        victory_shader::emit::set_atomic_sub_loops(on);
-        if on {
-            tracing::info!("atomic subtractions on group memory are compare-exchange loops");
-        }
-        on
-    })
-}
 
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
@@ -130,7 +104,6 @@ fn build() -> [u8; 32] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).
     crate::descriptor::host::probe_view_limit();
-    let sub_loops = host_settings();
     static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
     let fixed = FIXED.get_or_init(|| {
         let limit = victory_shader::emit::loop_limit();
@@ -142,9 +115,6 @@ fn build() -> [u8; 32] {
         }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
         bytes.extend_from_slice(&limit.to_le_bytes());
-        // Whether atomic subtractions on group memory are loops ([`host_settings`]).
-        bytes.extend_from_slice(b"atomic_sub_loops=");
-        bytes.push(u8::from(sub_loops));
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
         // So are the switches that pick the form of a translation ([`KEYED`]).
@@ -198,9 +168,6 @@ fn build() -> [u8; 32] {
         // their key.
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
-            if victory_shader::emit::constants_own_slot() {
-                bytes.extend_from_slice(b":OWN_SLOT");
-            }
         }
         bytes
     });
@@ -361,52 +328,9 @@ fn variant_key(
     key
 }
 
-fn parse_names(value: Option<&str>) -> (Vec<String>, Vec<String>) {
-    value
-        .unwrap_or_default()
-        .split(',')
-        .map(|h| h.trim().to_ascii_lowercase())
-        .filter(|h| !h.is_empty())
-        .partition(|h| (8..=64).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-fn forms_for(container: &[u8]) -> FormsFor {
-    static NAMED: OnceLock<[Vec<String>; 2]> = OnceLock::new();
-    let [paired, wide] = NAMED.get_or_init(|| {
-        ["VICTORY_WAVE_PAIR_FOR", "VICTORY_WAVE_WIDE_FOR"].map(|switch| {
-            let (named, refused) = parse_names(std::env::var(switch).ok().as_deref());
-            if !refused.is_empty() {
-                tracing::warn!(switch, ?refused, "not shader hashes (8 to 64 hex digits each): left out");
-            }
-            if !named.is_empty() {
-                tracing::info!(switch, programs = ?named, "these programs are translated in a form asked for by name");
-            }
-            named
-        })
-    });
-    if paired.is_empty() && wide.is_empty() {
-        return FormsFor::default();
-    }
-    let hash = blake3::hash(container).to_hex();
-    let is = |names: &[String]| names.iter().any(|h| hash.starts_with(h.as_str()));
-    FormsFor { paired_first: is(paired), wide: is(wide) }
-}
-
-fn key_for(build: [u8; 32], forms: FormsFor) -> [u8; 32] {
-    if forms == FormsFor::default() {
-        return build;
-    }
-    let mut hash = blake3::Hasher::new();
-    hash.update(&build);
-    hash.update(b"forms asked for this program");
-    hash.update(&[u8::from(forms.paired_first), u8::from(forms.wide)]);
-    *hash.finalize().as_bytes()
-}
-
 fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use victory_shader::emit;
-    let forms = forms_for(container);
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let _turn = worker_turn();
@@ -416,26 +340,24 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
-        emit::with_forms_for(forms, || {
-            emit::with_program(&hash[..16], || {
-                let out = if masked { emit::with_pixel_mask(run) } else { run() };
-                // (The programs still held to their header's LDS size, to find the face ones
-                // missing from the exempt list.)
-                #[cfg(feature = "diagnostics")]
-                if emit::lds_clamped() > 0 {
-                    tracing::info!(
-                        shader = %&hash[..16],
-                        accesses = emit::lds_clamped(),
-                        mesh = emit::lds_clamped_mesh(),
-                        "LDS bounds kept"
-                    );
-                }
-                out
-            })
+        emit::with_program(&hash[..16], || {
+            let out = if masked { emit::with_pixel_mask(run) } else { run() };
+            // (The programs still held to their header's LDS size, to find the face ones
+            // missing from the exempt list.)
+            #[cfg(feature = "diagnostics")]
+            if emit::lds_clamped() > 0 {
+                tracing::info!(
+                    shader = %&hash[..16],
+                    accesses = emit::lds_clamped(),
+                    mesh = emit::lds_clamped_mesh(),
+                    "LDS bounds kept"
+                );
+            }
+            out
         })
         .map_err(|e| e.to_string())
     };
-    let key = variant_key(key_for(build(), forms), link.as_ref(), masked);
+    let key = variant_key(build(), link.as_ref(), masked);
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),
@@ -554,6 +476,7 @@ fn encoded_len(s: &HostShader) -> usize {
         + s.root_srvs.len()
         + s.root_uavs.len()
         + 20 * s.root_indexed_views.len()
+        + if s.code_table.is_empty() { 0 } else { 4 + 4 * s.code_table.len() }
 }
 
 /// Little-endian words and length-prefixed lists.
@@ -612,6 +535,13 @@ fn encode(s: &HostShader) -> Vec<u8> {
             u32::from(view.shift),
         ] {
             word(&mut out, value);
+        }
+    }
+    // Last, and only when there is one: entries written before it existed still decode.
+    if !s.code_table.is_empty() {
+        word(&mut out, s.code_table.len() as u32);
+        for &v in &s.code_table {
+            word(&mut out, v);
         }
     }
     out
@@ -688,6 +618,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let mut code_table = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.count(4)?;
+        code_table.reserve(n.min(256));
+        for _ in 0..n {
+            code_table.push(r.word()?);
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -698,6 +636,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        code_table,
     })
 }
 
@@ -732,7 +671,19 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            code_table: Vec::new(),
         }
+    }
+
+    #[test]
+    fn code_table_roundtrips_and_old_records_stay_readable() {
+        let mut with_table = shader();
+        with_table.code_table = vec![7, 0xdead_beef, 0x1234_5678];
+        let encoded = encode(&with_table);
+        assert_eq!(encoded.len(), encoded_len(&with_table));
+        assert_eq!(decode(&encoded), Some(with_table));
+        let legacy = encode(&shader());
+        assert_eq!(decode(&legacy), Some(shader()));
     }
 
     #[test]
@@ -1017,7 +968,6 @@ mod tests {
             "VICTORY_RDNA_FLOAT",
             // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
             "VICTORY_PORT_CBV",
-            "VICTORY_PORT_CBV_SLOT",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

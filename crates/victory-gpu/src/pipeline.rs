@@ -153,8 +153,6 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
-    /// Mode 4 may keep the indirect batch open across this program's stores.
-    pub(crate) stores_bound: bool,
     /// Whether it can store anywhere a later command may read, textures
     /// included ([`writes`]).
     pub(crate) writes: bool,
@@ -280,7 +278,6 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         _ => None,
     });
     let writes = stores || programs.iter().any(writes);
-    let stores_bound = crate::draw::batches() == 4 && (!stores || bound_programs(&programs));
     let used = programs
         .into_iter()
         .find(|p| {
@@ -303,7 +300,6 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
-        stores_bound,
         writes,
         picks: Default::default(),
     })
@@ -491,120 +487,6 @@ fn classify_stores(program: &victory_shader::NativeProgram) -> (bool, bool) {
         }
     }
     (stores, by_addr)
-}
-
-/// Whether a console program can store to buffer memory otherwise than through a buffer view:
-/// of what [`classify_stores`] counts, anything but a buffer or typed-buffer store or atomic the table
-/// knows (a scalar-memory, flat or global store, an instruction outside the table, an indirect
-/// jump, code that does not decode). What a program stores through buffer views lands in the
-/// views bound to it, whose ranges a list is told (`crate::shadow::Shadow::gpu_writes`); the
-/// rest can land anywhere (`LEONIDA_INDIRECT_BATCH=4`, `crate::draw`).
-#[cfg(windows)]
-fn stores_past_views(program: &victory_shader::NativeProgram) -> bool {
-    use victory_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf | Encoding::Mtbuf => name.is_none(),
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-            }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
-
-/// Whether everything a console program can store to buffers goes through views a list is told
-/// of at every bind of it (`crate::shadow::Shadow::gpu_writes`; `LEONIDA_INDIRECT_BATCH=4`, where
-/// a batch of indirect records stays open past such a program). Each buffer store or atomic has
-/// to go through
-///
-/// - a descriptor loaded from a fixed place in a table (no offset the program computes), at the
-///   first descriptor of an entry of its used-resource list that is an unordered access view:
-///   the entries `crate::draw::State::tables` goes through (`readable`) at every bind, by the
-///   first entry of each descriptor (`TableGroup::entry`), declaring the views of unordered
-///   access; a range of several views names only its first, so a store past it does not count;
-/// - or a descriptor built around a root view of unordered access, in a program whose user data
-///   is not spilled: the host binds that root view and declares it to the end of its host copy
-///   (`crate::draw::State::root_uav`); a spilled program reaches it through title memory by
-///   address instead.
-///
-/// A store through a view picked from the view heap, from a table at an offset the program
-/// computes, per lane out of memory (a waterfall loop), or built around another address, a
-/// scalar, flat or global store ([`stores_past_views`]), code that does not decode or that
-/// resource tracking does not follow: no. A program that stores to no buffer: yes.
-#[cfg(windows)]
-fn stores_in_bound_views(program: &victory_shader::NativeProgram) -> bool {
-    use victory_shader::gfx10::Fields;
-    use victory_shader::native::{ResourceType, RootType};
-    use victory_shader::resource::{Role, Source};
-    if !classify_stores(program).0 {
-        return true;
-    }
-    if stores_past_views(program) || victory_shader::spill::is_spilled(program) {
-        return false;
-    }
-    let Ok(p) = victory_shader::spill::build(program) else {
-        return false;
-    };
-    // (As `crate::picked`: the structure only where plain tracking needs it.)
-    let plain = victory_shader::resource::track(&p, &program.layout, program.stage, None);
-    let res = plain.or_else(|_| {
-        let st = victory_shader::structure::structure(&p);
-        victory_shader::resource::track(&p, &program.layout, program.stage, st.as_ref().ok())
-    });
-    let Ok(res) = res else {
-        return false;
-    };
-    let declared = |leaf: &Source| match leaf {
-        Source::Loaded { load, first } => {
-            let Some((_, a)) = res.scalar.iter().find(|(site, _)| site == load) else {
-                return false;
-            };
-            let Some(rp) = program.layout.get(a.param) else {
-                return false;
-            };
-            if rp.root != RootType::Table || a.dynamic.is_some() || a.dynamic2.is_some() {
-                return false;
-            }
-            // The descriptor (32 bytes each) and the first entry of the table that names it.
-            let descriptor = (a.offset / 4 + u32::from(*first)) / 8;
-            program
-                .used
-                .iter()
-                .find(|u| u.root == RootType::Table && u.user_data == rp.user_data && u.table_offset_dwords / 8 == descriptor)
-                .is_some_and(|u| u.kind == ResourceType::Uav)
-        }
-        Source::Built { address, .. } => program.layout.get(address.param).is_some_and(|rp| {
-            rp.root == RootType::Descriptor
-                && program.used.iter().find(|u| u.root == RootType::Descriptor && u.user_data == rp.user_data).is_some_and(|u| u.kind == ResourceType::Uav)
-        }),
-        _ => false,
-    };
-    // Every buffer store or atomic of the code, each with the descriptor tracking found for it
-    // (one it did not find for, in a block it did not go through say, does not count).
-    p.blocks.iter().enumerate().all(|(b, block)| {
-        block.insts.iter().enumerate().all(|(i, inst)| {
-            let name = inst.name();
-            let stores = matches!(inst.fields, Fields::Buffer { .. }) && (name.contains("store") || name.contains("atomic"));
-            let mut found = res.descriptors.iter().filter(|d| d.site == (b, i) && d.role == Role::Resource).peekable();
-            !stores || found.peek().is_some() && found.all(|d| d.source.leaves().into_iter().all(declared))
-        })
-    })
-}
-
-/// [`stores_in_bound_views`] of every program of a shader that can store to buffers; and the one
-/// that does must be the program whose used-resource list the host binds by ([`translate`]: the
-/// first that is translated). No for code that is not known.
-#[cfg(windows)]
-fn bound_programs(all: &[victory_shader::NativeProgram]) -> bool {
-    use victory_shader::HwStage;
-    let first = all.iter().position(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs));
-    !all.is_empty() && all.iter().enumerate().all(|(i, p)| !classify_stores(p).0 || (Some(i) == first && stores_in_bound_views(p)))
 }
 
 /// Whether a console program can store to a texture (an image store or

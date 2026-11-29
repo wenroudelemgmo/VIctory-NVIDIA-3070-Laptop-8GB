@@ -422,6 +422,61 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<RootViewBinding>,
+    /// GPU address of the host copy of its constant table
+    /// (`victory_shader::emit::SLOT_CODE_TABLE`), 0 when it reads none.
+    pub(crate) code_table: u64,
+}
+
+/// Host copies of translated shaders' constant tables
+/// (`victory_shader::emit::SLOT_CODE_TABLE`): upload buffers the tables are
+/// written into once, each table once whatever pipelines share it, kept for
+/// the life of the process like the shaders. Returns the table's GPU address.
+fn code_table_address(host: &crate::host::Host, words: &[u32]) -> Option<u64> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    const CHUNK: u64 = 4 << 20;
+    struct Pool {
+        chunks: Vec<ID3D12Resource>,
+        at: *mut u8,
+        gpu: u64,
+        left: u64,
+        by: HashMap<Vec<u32>, u64>,
+    }
+    // SAFETY: the mapping is only written under the lock.
+    unsafe impl Send for Pool {}
+    static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = guard.get_or_insert_with(|| Pool {
+        chunks: Vec::new(),
+        at: std::ptr::null_mut(),
+        gpu: 0,
+        left: 0,
+        by: HashMap::new(),
+    });
+    if let Some(&gpu) = pool.by.get(words) {
+        return Some(gpu);
+    }
+    let bytes = (words.len() as u64 * 4).next_multiple_of(256);
+    if bytes > pool.left {
+        let size = bytes.max(CHUNK);
+        let (buffer, at) = host.upload_buffer(size)?;
+        // SAFETY: a buffer just made.
+        pool.gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        pool.at = at;
+        pool.left = size;
+        pool.chunks.push(buffer);
+        tracing::debug!(chunks = pool.chunks.len(), "constant-table buffer made");
+    }
+    // SAFETY: `left` bytes are mapped at `at`, and `bytes` of them are taken.
+    unsafe {
+        std::ptr::copy_nonoverlapping(words.as_ptr(), pool.at.cast::<u32>(), words.len());
+        pool.at = pool.at.add(bytes as usize);
+    }
+    let gpu = pool.gpu;
+    pool.gpu += bytes;
+    pool.left -= bytes;
+    pool.by.insert(words.to_vec(), gpu);
+    Some(gpu)
 }
 
 impl Stage {
@@ -527,7 +582,11 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                code_table: 0,
             };
+            if !t.code_table.is_empty() {
+                stage.code_table = code_table_address(host, &t.code_table)?;
+            }
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
@@ -577,6 +636,7 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            || slot == victory_shader::emit::SLOT_CODE_TABLE
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
@@ -660,17 +720,15 @@ impl HostPipeline {
             super::samplers::primed_places(&all)
         };
         let _samplers = super::library::with_static_samplers(!samplers.is_empty(), places.as_deref());
-        let dxil = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(&[][..], |t| t.host.dxil.as_slice())
+        let code = |i: usize| {
+            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
+                D3D12_SHADER_BYTECODE::default(),
+                |t| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
+                    BytecodeLength: t.host.dxil.len(),
+                },
+            )
         };
-        let bytecode = |bytes: &[u8]| {
-            if bytes.is_empty() {
-                D3D12_SHADER_BYTECODE::default()
-            } else {
-                D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() }
-            }
-        };
-        let code = |i| bytecode(dxil(i));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -678,7 +736,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[dxil(0)], "");
+            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
@@ -737,8 +795,8 @@ impl HostPipeline {
             let mesh_shader = &stages[0].0;
             let linked_ms;
             let linked_ps;
-            let mut ms = dxil(0);
-            let mut ps = dxil(1);
+            let mut ms = code(0);
+            let mut ps = code(1);
             if mesh_shader.translated()?.mesh_requires_link {
                 use crate::shader_cache::{linked_shader, MeshLink};
                 linked_ps = stages
@@ -756,18 +814,22 @@ impl HostPipeline {
                 linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
                     .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
                     .ok()?;
-                ms = linked_ms.dxil.as_slice();
+                let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                };
+                ms = bytecode(&linked_ms.dxil);
                 if let Some(shader) = &linked_ps {
-                    ps = shader.dxil.as_slice();
+                    ps = bytecode(&shader.dxil);
                 }
             }
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[ms, ps],
+                &[&code_bytes(&ms), &code_bytes(&ps)],
                 &state,
             );
-            let pso = match mesh_pipeline(&host.device, &root, bytecode(ms), bytecode(ps), g, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
@@ -842,13 +904,13 @@ impl HostPipeline {
             Some(gs) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
-                &[dxil(0), dxil(1), &gs[..]],
+                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 &state,
             ),
             None => super::library::name(
                 "graphics",
                 &root_blob,
-                &[dxil(0), dxil(1)],
+                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
             ),
         };
@@ -1101,6 +1163,15 @@ fn mesh_pipeline(
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
+}
+
+/// The bytes of shader code (none for an absent stage).
+fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
+    if code.pShaderBytecode.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: a translation's own bytes, alive while its shader is.
+    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
 /// Whether host pipelines with identical root-signature descriptions on the
@@ -1892,6 +1963,7 @@ mod tests {
                 root_srvs,
                 root_uavs,
                 root_indexed_views: Vec::new(),
+                code_table: Vec::new(),
             },
             mesh_requires_link: false,
             threads: (hw == victory_shader::HwStage::Cs).then_some([1, 1, 1]),
@@ -1899,7 +1971,6 @@ mod tests {
             tables: crate::draw::TablePlan::new(&[], &[]),
             stores,
             stores_by_address: false,
-            stores_bound: false,
             writes: stores,
             picks: Default::default(),
         }));

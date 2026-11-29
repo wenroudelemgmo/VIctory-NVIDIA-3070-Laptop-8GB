@@ -274,9 +274,10 @@ static STREAMS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 type Prebuild = extern "system" fn(*mut c_void, *const c_void, *const c_void, *mut u64);
 
 /// The real builder methods, where the title's imports pointed.
-static REAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static REAL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 const BATCHED: usize = 0;
 const PREBUILD: usize = 1;
+const REHYDRATE: usize = 2;
 
 /// `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo`: the
 /// sizes the builder says a structure and its scratch memory need.
@@ -428,6 +429,9 @@ extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: 
     } else {
         Vec::new()
     };
+    if geometry_ready() {
+        crate::memory::name_geometry(geometry_ranges(n, descs as u64, ELEMENT_BYTES as u64));
+    }
     let real = REAL[BATCHED].load(Ordering::Relaxed);
     if real != 0 {
         // SAFETY: the method the title imported, with the title's arguments.
@@ -445,6 +449,57 @@ extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: 
 
 const BATCHED_SYMBOL: &str = "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z";
 const PREBUILD_SYMBOL: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z";
+const REHYDRATE_SYMBOL: &str = "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z";
+
+/// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X`,
+/// wrapped to name its geometry ([`geometry_ready`]).
+extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs: *const c_void, sizes: *const u64) -> i32 {
+    if geometry_ready() {
+        crate::memory::name_geometry(geometry_ranges(n, descs as u64, BUILD_DESC_BYTES as u64));
+    }
+    let real = REAL[REHYDRATE].load(Ordering::Relaxed);
+    if real == 0 {
+        return 0;
+    }
+    // SAFETY: the method the title imported, with the title's arguments.
+    let real: extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void, *const u64) -> i32 = unsafe { std::mem::transmute(real) };
+    real(this, list, n, descs, sizes)
+}
+
+/// `VICTORY_BVH_GEOMETRY_READY` (on unless `0`, with `VICTORY_BVH_BUILDER=1`):
+/// the rehydrate and batched build calls name their geometry's buffers to
+/// title memory by address ([`crate::memory::name_geometry`]).
+fn geometry_ready() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::pipeline::builder_allowed() && std::env::var_os("VICTORY_BVH_GEOMETRY_READY").is_none_or(|v| v != "0")
+    })
+}
+
+const GEOMETRY_MOST: u64 = 16 << 20;
+
+fn geometry_ranges(n: u32, descs: u64, stride: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for k in 0..u64::from(n.min(4096)) {
+        let Some(raw) = title_bytes(descs + k * stride, BUILD_DESC_BYTES) else { continue };
+        let Some(inputs) = Inputs::parse(&raw[8..]) else { continue };
+        for g in geometries(&inputs).unwrap_or_default() {
+            if let Geometry::Triangles { transform, indices, vertices, index_buffer, vertex_buffer, vertex_stride, .. } = g {
+                let count = u64::from(vertices.max(indices));
+                if transform != 0 {
+                    out.push((transform, 48));
+                }
+                if index_buffer != 0 && indices > 0 {
+                    out.push((index_buffer, (u64::from(indices) * 4 + (64 << 10)).min(GEOMETRY_MOST)));
+                }
+                if vertex_buffer != 0 && vertices > 0 {
+                    out.push((vertex_buffer, (count * vertex_stride.max(8) + (64 << 10)).min(GEOMETRY_MOST)));
+                }
+            }
+        }
+    }
+    out
+}
 
 fn wrapper_of(symbol: &str) -> Option<(usize, usize)> {
     match symbol {
@@ -457,7 +512,15 @@ fn wrapper_of(symbol: &str) -> Option<(usize, usize)> {
 /// The address to bind instead of the builder's own method, when compacted
 /// sizes are answered and this is one of the two methods involved.
 pub fn hook(symbol: &str, real: usize) -> Option<usize> {
-    if !answers() {
+    if symbol == REHYDRATE_SYMBOL && geometry_ready() {
+        REAL[REHYDRATE].store(real, Ordering::Relaxed);
+        return Some(rehydrate as *const () as usize);
+    }
+    if symbol == BATCHED_SYMBOL && !answers() && geometry_ready() {
+        REAL[BATCHED].store(real, Ordering::Relaxed);
+        return Some(batched as *const () as usize);
+    }
+    if symbol == REHYDRATE_SYMBOL || !answers() {
         return None;
     }
     let (which, wrapper) = wrapper_of(symbol)?;
@@ -543,6 +606,34 @@ mod tests {
         assert!(got.desc.plausible());
         assert_eq!(got.desc.inputs, Inputs::parse(&desc[8..]).unwrap());
         assert_eq!(Element::parse(&e[..72]), None);
+    }
+
+    #[test]
+    fn the_geometry_of_plain_and_batched_descs_is_named() {
+        let mut g = geometry_bytes(300, 120);
+        g[8..16].copy_from_slice(&0x7_0000_0000u64.to_le_bytes());
+        g[32..40].copy_from_slice(&0x7_0001_0000u64.to_le_bytes());
+        g[40..48].copy_from_slice(&0x7_0002_0000u64.to_le_bytes());
+        g[48..56].copy_from_slice(&12u64.to_le_bytes());
+        let geometry = g.clone().into_boxed_slice();
+        let desc = desc_bytes(0xd_6000_8700, 0, 1, geometry.as_ptr() as u64);
+        let want = vec![
+            (0x7_0000_0000, 48),
+            (0x7_0001_0000, 300 * 4 + (64 << 10)),
+            (0x7_0002_0000, 300 * 12 + (64 << 10)),
+        ];
+        let plain = [desc.clone(), desc.clone()].concat().into_boxed_slice();
+        let mut twice = want.clone();
+        twice.extend(want.iter().copied());
+        assert_eq!(geometry_ranges(2, plain.as_ptr() as u64, BUILD_DESC_BYTES as u64), twice);
+        let element = element_bytes(&desc, 0, 0);
+        let batched = [element.clone(), element].concat().into_boxed_slice();
+        assert_eq!(geometry_ranges(2, batched.as_ptr() as u64, ELEMENT_BYTES as u64), twice);
+        let mut big = g;
+        big[28..32].copy_from_slice(&(10u32 << 20).to_le_bytes());
+        let big = big.into_boxed_slice();
+        let desc = desc_bytes(0xd_6000_8700, 0, 1, big.as_ptr() as u64).into_boxed_slice();
+        assert_eq!(geometry_ranges(1, desc.as_ptr() as u64, BUILD_DESC_BYTES as u64)[2].1, GEOMETRY_MOST);
     }
 
     #[test]
