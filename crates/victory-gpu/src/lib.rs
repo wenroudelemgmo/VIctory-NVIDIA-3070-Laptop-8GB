@@ -35,6 +35,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+pub mod dxr;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
@@ -57,13 +59,14 @@ pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomi
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
+mod hlsl;
+mod mesh_rest;
+#[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
 mod land;
-#[cfg(windows)]
-mod lazy;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -172,12 +175,10 @@ pub fn frames_begun() -> u64 {
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
-pub use lazy::title_memory_private;
-#[cfg(windows)]
-pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined};
+pub use shadow::title_memory_write_combined;
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
-    title_memory_written, use_lazy_views, use_soft_views, kernel_will_write,
+    title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
 };

@@ -83,6 +83,8 @@
 mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
+mod crosslane_tests;
+#[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
@@ -125,13 +127,31 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, sampled_marks_on, set_host_max_wave, set_host_rdna, with_program};
+pub use lower::{host_settings, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_SAMPLED, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
+
+static ATOMIC_SUB_LOOPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether atomic subtractions are written as compare-exchange loops (off
+/// until [`set_atomic_sub_loops`]): `atomicrmw sub`, and `atomicrmw add` of
+/// a value written as a negation (the console's `ds_sub_u32`, and
+/// `ds_add_u32` of a value the program negated). NVIDIA's compiler refuses
+/// the pipeline of a program with either on group-shared memory as out of
+/// memory. The setting is part of the translation, so the shader cache must
+/// key on it (`victory-gpu`'s does).
+pub fn atomic_sub_loops() -> bool {
+    ATOMIC_SUB_LOOPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets [`atomic_sub_loops`] for the translations made from now on.
+pub fn set_atomic_sub_loops(on: bool) {
+    ATOMIC_SUB_LOOPS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -279,6 +299,17 @@ pub fn builder_fences() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
 }
 
+/// Whether a load by address in a program that walks the title's structures
+/// takes the copy an earlier load of the same 64 KiB page found, without a
+/// look in the directory of its own (`lower.rs` `memory_near`;
+/// `VICTORY_MEMORY_NEAR=0`: every load looks). The same bytes are read
+/// either way: the switch is for measuring what the looks cost. Part of the
+/// translation: the shader cache keys on it.
+pub fn memory_near() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_NEAR").is_none_or(|v| v != "0"))
+}
+
 /// Whether the structure builder's accesses through its root views stay near
 /// them, and a size in a structure's header that cannot be one counts as none
 /// (`VICTORY_BVH_BOUNDS=0`: neither). Part of the translation: the shader
@@ -409,6 +440,11 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
     parsed.map_or(unset, |n| n & all)
 }
 
+/// Every `VICTORY_*` switch the translator's sources name (`build.rs`,
+/// comma-separated): for a cache's check that each one that changes a
+/// translation is in its key (`victory-gpu`'s shader cache).
+pub const SWITCHES: &str = env!("VICTORY_SHADER_SWITCHES");
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
@@ -420,7 +456,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
+    for name in SWITCHES.split(',').filter(|n| !n.is_empty()) {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
         if let Some(value) = std::env::var_os(name) {
@@ -435,6 +471,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.push(u8::from(wave_pairs_on()));
     out
 }
 
@@ -536,6 +573,8 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+mod mesh_link;
+pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
 mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -579,6 +618,81 @@ pub fn defrag_lds_sites() -> (u32, u32) {
     lower::meet_lds_sites()
 }
 
+thread_local! {
+    /// [`with_wave_wide`]'s choice, for this thread's translations.
+    static WAVE_WIDE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WAVE_PAIRS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation) with the wave-wide form of a wave64 compute
+/// program on a host of 32-lane waves allowed, as `VICTORY_WAVE_WIDE=1`
+/// allows it for all, for one program chosen by its hash
+/// (`victory-gpu`'s `VICTORY_WAVE_WIDE_ONLY`). The form is still tried only
+/// after the exact ones. (After commit a416e392 of pull request #823 by
+/// Felix2180: the water's transmission volumetrics, particle visibility and
+/// the reflection pass's tiling come out of it with 32-lane waves.)
+pub fn with_wave_wide<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = WAVE_WIDE_HERE.replace(on);
+    let out = f();
+    WAVE_WIDE_HERE.set(before);
+    out
+}
+
+pub fn with_wave_pairs<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WAVE_PAIRS_HERE.set(self.0);
+        }
+    }
+    let _restore = Restore(WAVE_PAIRS_HERE.replace(on));
+    f()
+}
+
+#[cfg(test)]
+#[test]
+fn listed_wave_pairs_scope_is_restored() {
+    assert!(!WAVE_PAIRS_HERE.get());
+    with_wave_pairs(true, || {
+        assert!(WAVE_PAIRS_HERE.get());
+        with_wave_pairs(false, || assert!(!WAVE_PAIRS_HERE.get()));
+        assert!(WAVE_PAIRS_HERE.get());
+    });
+    assert!(!WAVE_PAIRS_HERE.get());
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test override for `VICTORY_WAVE_PAIRS`.
+    static TEST_PAIRS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// Allows exact non-IEEE FP32 paired replay when paired Wave64 is used as a last resort.
+    static PAIRED_FP32_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn paired_fp32_fallback() -> bool {
+    PAIRED_FP32_FALLBACK.get()
+}
+
+fn paired_fallback(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PAIRED_FP32_FALLBACK.set(self.0);
+        }
+    }
+    let _restore = Restore(PAIRED_FP32_FALLBACK.replace(true));
+    paired_with(c, native, p, Some((io, res)))
+}
+
 /// Emits a program whose earlier stages already ran ([`emit_once`]). A wave64 compute program
 /// that does not translate with the branches that close or leave its loops taken by each host
 /// wave together ([`loops_wave`]) is tried once more without them, as before that step: the
@@ -594,12 +708,12 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     let first = emit_once(c, native, p, st, io, res);
     if !matches!(first, Err(ShaderError::Unsupported { .. })) || !loops_wave(native) {
-        return first;
+        return paired_last_fallback(c, native, p, io, res, first);
     }
     LOOPS_OFF.with(|off| off.set(true));
     let again = emit_once(c, native, p, st, io, res);
     LOOPS_OFF.with(|off| off.set(false));
-    match again {
+    let result = match again {
         Ok(shader) => {
             if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
                 eprintln!("WAVE-LOOPS left out: the program translates without them");
@@ -607,7 +721,38 @@ pub fn emit(
             Ok(shader)
         }
         Err(_) => first,
+    };
+    paired_last_fallback(c, native, p, io, res, result)
+}
+
+/// Paired Wave64 is strictly opt-in and runs only after every main fallback has failed.
+fn paired_last_fallback(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    io: &io::Io,
+    res: &resource::Resources,
+    result: Result<HostShader, ShaderError>,
+) -> Result<HostShader, ShaderError> {
+    if matches!(&result, Err(ShaderError::Unsupported { .. }))
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && wave_pairs_on()
+        && !WAVE_PAIRS_HERE.get()
+    {
+        let again = paired_fallback(c, native, p, io, res);
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            match &again {
+                Ok((_, wave)) => eprintln!("WAVE64-RETRY paired Wave64 (last fallback): wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-RETRY paired Wave64 (last fallback): {e}"),
+            }
+        }
+        if let Ok((shader, Some(32))) = again {
+            return Ok(shader);
+        }
     }
+    result
 }
 
 thread_local! {
@@ -624,8 +769,79 @@ fn emit_once(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let strict = emit_strict(c, native, p, st, io, res);
+    // A wave64 program left at 64 lanes on a 32-lane host is dropped: try it once more with
+    // the LDS write-only shortcut, the rule before #43 ([`lds::with_last_resort`]).
+    let refused = |r: &Result<HostShader, ShaderError>| {
+        matches!(r, Err(ShaderError::Unsupported { what, .. }) if *what == "no wave32 lowering for this wave64 program")
+            && lower::host_max_wave() == 32
+    };
+    // First the wave-wide form ([`widen`]), which the listed scene kernels already take: tried
+    // only for a program that would be dropped, so none that translates changes.
+    let strict = if refused(&strict) && wide_fallback_on() && !lower::wide_fallback_skipped() && std::env::var_os("VICTORY_WAVE_WIDE").is_none() {
+        let wide = with_wide_fallback(|| emit_strict(c, native, p, st, io, res));
+        if wide.is_ok() { wide } else { strict }
+    } else {
+        strict
+    };
+    if refused(&strict) && lds::last_resort_on() {
+        return match lds::with_last_resort(|| emit_strict(c, native, p, st, io, res)) {
+            Ok(shader) => Ok(shader),
+            Err(_) => strict,
+        };
+    }
+    strict
+}
+
+thread_local! {
+    /// The wave-wide form as the last resort ([`with_wide_fallback`]).
+    static WIDE_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation) with the wave-wide form on, as `VICTORY_WAVE_WIDE=1` has it for
+/// every program.
+fn with_wide_fallback<T>(f: impl FnOnce() -> T) -> T {
+    let before = WIDE_FALLBACK.replace(true);
+    let out = f();
+    WIDE_FALLBACK.set(before);
+    out
+}
+
+/// `VICTORY_WAVE_WIDE_FALLBACK=0`: a wave64 compute program no other form lowers on a 32-lane
+/// host is dropped. On (the default), it is tried in the wave-wide form, as the listed scene
+/// kernels are: 77 of the 79 the title's set had refused translate so (the screen probes and
+/// their gather, the shadow and decal classification, the TAA and reflection resolves, the
+/// particles; 2026-11-28). Unlike `VICTORY_WAVE_WIDE=1`, the programs that translate without it
+/// are left as they are (that switch lost the card on two of those).
+fn wide_fallback_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_WIDE_FALLBACK").is_none_or(|v| v != "0"))
+}
+
+fn emit_strict(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    let wave32_compute =
+        native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
+    let listed = WAVE_PAIRS_HERE.get();
+    if listed && wave32_compute {
+        match paired_with(c, native, p, Some((io, res))) {
+            Ok((shader, Some(32))) => {
+                eprintln!("WAVE64-PAIRS-ONLY translated with paired Wave64");
+                return Ok(shader);
+            }
+            Ok((_, wave)) => eprintln!("WAVE64-PAIRS-ONLY unexpected wave {wave:?}; falling back"),
+            Err(e) => eprintln!("WAVE64-PAIRS-ONLY refused: {e}; falling back"),
+        }
+        lower::take_needs();
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -640,7 +856,7 @@ fn emit_once(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
-    if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
+    if stuck && wave32_compute {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         if why {
             // (the digest names the program in `scene_kernel` below)
@@ -762,6 +978,18 @@ fn emit_once(
                     | [0xe4, 0x91, 0x94, 0x2b, 0xdc, 0xb5, 0x01, 0x47, 0x3a, 0x9a, 0x4a, 0x00, 0xa0, 0xbd, 0x59, 0x33]
                     // CS_CollisionRaytraced
                     | [0xd3, 0x2c, 0xbc, 0xbf, 0xff, 0x6a, 0x0c, 0x04, 0x80, 0xb5, 0x06, 0xd8, 0xf7, 0xd6, 0x58, 0xf9]
+                    // The trees' instance culling (`InstanceCulling:CS_Tree_BatchCull`, its
+                    // `_ImposterOnly`, `_ValidateInst` and `_ValidateInstInv`; pipeline hashes
+                    // 55679a0547649d0b, 89d08e561897d4e5, 7c9a6a83826cdfac, 21f7ad7863620328),
+                    // of the same shape. Refused, their dispatches were dropped in nearly every
+                    // ten seconds of world (9, 1, and ~0 a frame; an RTX 5070 Ti, 2026-11-28)
+                    // and trees and bushes showed only up close, and went again farther
+                    // off. Widened they translate, validate and make RTX pipelines (7 and 8
+                    // loop branches taken by each host wave together).
+                    | [0xc0, 0xf4, 0xa2, 0x3c, 0xaa, 0xa3, 0xe2, 0x34, 0xdc, 0xac, 0x7c, 0x40, 0x4c, 0x57, 0x48, 0x57]
+                    | [0x6a, 0xc0, 0x3a, 0x0d, 0xa9, 0xb6, 0x80, 0x0d, 0xac, 0x87, 0x42, 0x32, 0x9d, 0x4f, 0x84, 0x82]
+                    | [0xcc, 0x6a, 0x32, 0x5b, 0xc3, 0x17, 0xec, 0x87, 0x16, 0xde, 0xe7, 0x3f, 0x03, 0xd0, 0x2d, 0xf8]
+                    | [0xa2, 0xa8, 0x3b, 0x0c, 0x51, 0x01, 0xd1, 0xfe, 0x9e, 0xd2, 0x14, 0xd3, 0x3f, 0xb6, 0x76, 0xff]
             )
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
@@ -771,7 +999,7 @@ fn emit_once(
         let water_portals = std::env::var_os("VICTORY_WATER_VOLUME_PORTALS").is_some_and(|v| v == "1")
             && c.digest == [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
-        let wide_on = wide_option.as_ref().map_or(scene_kernel || water_portals, |v| v == "1");
+        let wide_on = WIDE_FALLBACK.get() || wide_option.as_ref().map_or(scene_kernel || water_portals, |v| v == "1");
         // CS_DefragHeap_ComputeRelocations: a group of two console waves. Its
         // divergent LDS is read and written in one region, so it only lowers
         // once that region is taken by both halves of a wave. The other wave
@@ -911,18 +1139,21 @@ fn emit_once(
     let original = original.and_then(supported);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
-    if !matches!(original, Err(ShaderError::Unsupported { .. })) {
-        return original;
-    }
-    let edges = threading::constant_edges(p, st);
-    if edges.is_empty() {
-        return original;
-    }
-    let p = ir::thread_edges(p, &edges)?;
-    let st = structure::structure(&p)?;
-    let io = io::raise(&p, native)?;
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+    let result = if matches!(original, Err(ShaderError::Unsupported { .. })) {
+        let edges = threading::constant_edges(p, st);
+        if edges.is_empty() {
+            original
+        } else {
+            let p = ir::thread_edges(p, &edges)?;
+            let st = structure::structure(&p)?;
+            let io = io::raise(&p, native)?;
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+            emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+        }
+    } else {
+        original
+    };
+    result
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1003,7 +1234,13 @@ fn widen(
             }
             return r;
         }
-        let around = || lower::branches_around(&st, &needs);
+        let around = || {
+            lower::branches_around_with_loop_exits(
+                &st,
+                &needs,
+                native.wave64 && lower::host_max_wave() == 32 && lower::loop_exits_on(),
+            )
+        };
         let more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
             .unwrap_or_default()
             .into_iter()
@@ -1044,9 +1281,112 @@ fn widen(
 }
 
 /// Whether a translation asks for wider waves than the host's: 64 lanes on a host of
-/// 32-lane waves, which [`emit`] refuses.
+/// 32-lane waves, which [`emit_once`] refuses.
 fn too_wide(wave: Option<u32>) -> bool {
     wave == Some(64) && lower::host_max_wave() == 32
+}
+
+fn wave_pairs_on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_PAIRS.get() {
+        return v;
+    }
+    std::env::var_os("VICTORY_WAVE_PAIRS").is_some_and(|v| v == "1")
+}
+
+// Paired lanes from PR #854 (PiloteCode), including the per-wave CFG used by 840243e2.
+#[cfg(test)]
+fn paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    paired_with(c, native, p, None)
+}
+
+fn paired_with(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    io_res: Option<(&io::Io, &resource::Resources)>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired lanes outside compute",
+        });
+    };
+    if crate::spill::is_spilled(native) {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired Wave64 for spilled DispatchX programs is not validated",
+        });
+    }
+    let threads = cs.threads.iter().product::<u32>();
+    if threads == 0 || threads > 1024 || threads % 64 != 0 {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired lanes in a thread group that does not fill its console waves",
+        });
+    }
+    if p.blocks.first().is_some_and(|b| !b.preds.is_empty()) {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired Wave64 requires a single-entry wave prologue",
+        });
+    }
+    let lds = cs.lds_bytes();
+    if lds > 32 * 1024 {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired Wave64 exceeds the compute group shared-memory limit",
+        });
+    }
+    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+    let accesses_lds = insts().any(lower::accesses_lds);
+    if accesses_lds && lds == 0 {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "an LDS operation not supported by paired Wave64",
+        });
+    }
+    let waits = (accesses_lds && threads <= 64) || insts().any(|i| i.name() == "s_barrier");
+    // Multi-wave paired programs fence LDS between instructions and do not wait at
+    // synthetic barriers; only explicit title s_barrier or single-wave barriers wait.
+    if group_sync() == 0 && (threads > 64 || waits) {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired Wave64 would require an unavailable group rendezvous",
+        });
+    }
+    // every per-lane branch the wave's; again while that leaves another branch per lane
+    let mut wide = std::collections::HashSet::new();
+    let st = loop {
+        let st = structure::structure_wide(p, &wide)?;
+        let lanes: Vec<usize> = (0..st.exits.len())
+            .filter(|b| !wide.contains(b))
+            .filter(|&b| {
+                matches!(st.exits[b], structure::LaneExit::Branch { when, .. }
+                    if !st.bools.support(when).iter().all(|a| matches!(a, structure::Atom::Uniform(_))))
+            })
+            .collect();
+        if lanes.is_empty() {
+            break st;
+        }
+        wide.extend(lanes);
+    };
+    let owned;
+    let (io, res) = match io_res {
+        Some(pair) => pair,
+        None => {
+            owned = (
+                io::raise(p, native)?,
+                resource::track(p, &native.layout, native.stage, Some(&st))?,
+            );
+            (&owned.0, &owned.1)
+        }
+    };
+    lower::with_paired_lanes(|| emit_program(c, native, p, &st, io, res))
 }
 
 /// The translated program, and the wave size it requires of the host.
@@ -1072,10 +1412,11 @@ fn loops_wave(native: &NativeProgram) -> bool {
 /// one given if it needs no wider waves and the host has waves that wide ([`too_wide`]).
 /// One that still asks for 64 lanes on a host of 32 is no better than the first, and the
 /// first keeps the blocks its lowering named ([`lower::take_needs`]), around which
-/// [`widen`] takes the per-lane branches wave-wide: taken with the retry, `widen` saw none,
-/// stopped at waves of 64 and the program was refused (likely issue #539: from 64d4931 on,
-/// a compute program bound in dives no longer translates, "no wave32 lowering for this
-/// wave64 program", and the scene under water is not drawn).
+/// [`widen`] takes the per-lane branches wave-wide. Taken with the retry, `widen` saw none
+/// and stopped at waves of 64: [`emit_once`] went on to its approximate forms, and the
+/// program was refused ("no wave32 lowering for this wave64 program") unless it also
+/// translates with no loop branches taken together ([`emit`]'s second try).
+/// `02384a60fda6f2d0` (`CS_DefragHeap_ComputeRelocations`) did not (main at 8fc2254).
 ///
 /// Why: the lowering turns the console's wave loops into loops each lane leaves on its own,
 /// and takes the code behind a loop as code the whole wave runs together. On NVIDIA the lanes
@@ -2338,6 +2679,142 @@ mod tests {
                 })
                 .collect();
             assert!(bad.is_empty(), "{label}: {} of {} texels: {:?}", bad.len(), lit.len(), bad[0]);
+        }
+    }
+
+    /// A pixel program translated for the console's sample mask
+    /// ([`with_pixel_mask`]) draws only the pixels of each 2x2 quad whose
+    /// bit the host's dword sets, under a mesh program as the title draws
+    /// its fading levels of detail: with `SV_Position` in its signature and
+    /// without (the translation then adds one). Complementary masks cover
+    /// every pixel once.
+    #[test]
+    #[cfg(windows)]
+    fn a_pixel_mask_draws_only_its_pixels_of_each_quad() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let out = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 3,
+            half: false,
+        };
+        // White: v0..v3 = 1.0, exported to mrt0.
+        let words = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0x7E02_02F2,    // v_mov_b32 v1, 1.0
+            0x7E04_02F2,    // v_mov_b32 v2, 1.0
+            0x7E06_02F2,    // v_mov_b32 v3, 1.0
+            0xF800_180F,
+            0x0302_0100, // exp mrt0 v0, v1, v2, v3 done vm
+            0xBF81_0000,
+        ];
+        let translate = |inputs: &[SigElement], input_addr: u32, masked: bool| {
+            let native = emit_native(&words, input_addr);
+            let isg1 = container::signature(inputs, true);
+            let osg1 = container::signature(std::slice::from_ref(&out), false);
+            let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let run = || emit(&c, &native, &p, &st, &io, &res);
+            let ps = if masked { with_pixel_mask(run) } else { run() }.unwrap();
+            if let Some(path) = super::validator::Validator::default_path() {
+                let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+                v.validate(&mut ps.dxil.clone()).unwrap();
+            }
+            ps
+        };
+        let ms = triangle_mesh(TRIANGLE).unwrap();
+        let mut ran = false;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                continue;
+            };
+            for (signature, inputs, input_addr) in [
+                ("with SV_Position", vec![position.clone()], 1 << 1 | 1 << 8 | 1 << 9),
+                ("without SV_Position", vec![], 1 << 1),
+            ] {
+                let mut lit_by_mask = Vec::new();
+                for (mask, masked) in [(0xf, false), (0b0110, true), (0b1001, true), (0b0001, true), (0b1110, true), (0, true)] {
+                    let ps = translate(&inputs, input_addr, masked);
+                    let word = ps
+                        .user_data
+                        .iter()
+                        .find(|u| u.root == RootType::Other(USER_PIXEL_MASK));
+                    assert_eq!(word.is_some(), masked, "{label} {signature}: the mask's dword");
+                    let mut data = vec![0; ps.user_data_dwords().max(1) as usize];
+                    if let Some(u) = word {
+                        data[u.index as usize] = mask;
+                    }
+                    let Ok(root) = host.root_signature_for(&[
+                        (&ms, D3D12_SHADER_VISIBILITY_MESH),
+                        (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+                    ]) else {
+                        continue;
+                    };
+                    let pso = match host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) {
+                        Ok(pso) => pso,
+                        Err(e) => panic!("{label} {signature} mask {mask:#06b}: pipeline: {e}"),
+                    };
+                    let texels = host
+                        .draw(
+                            &root,
+                            &pso,
+                            &Draw {
+                                roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(data))],
+                                textures: &[],
+                                samplers: &[],
+                                vertices: &[],
+                                stride: 0,
+                                size: (16, 16),
+                                mesh_groups: 1,
+                            },
+                        )
+                        .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                    let lit: Vec<bool> = texels.iter().map(|t| t[0] != 0.0).collect();
+                    for (n, &on) in lit.iter().enumerate() {
+                        let (x, y) = (n % 16, n / 16);
+                        let want = mask >> ((x & 1) | (y & 1) << 1) & 1 == 1;
+                        assert_eq!(on, want, "{label} {signature} mask {mask:#06b}: pixel ({x}, {y})");
+                    }
+                    lit_by_mask.push((mask, lit));
+                    ran = true;
+                }
+                // Complementary pairs cover every pixel exactly once.
+                for pair in [[0b0110, 0b1001], [0b0001, 0b1110]] {
+                    let [a, b] = pair.map(|m| &lit_by_mask.iter().find(|l| l.0 == m).unwrap().1);
+                    assert!(a.iter().zip(b).all(|(a, b)| a != b), "{label} {signature}: {pair:?}");
+                }
+            }
+        }
+        if !ran {
+            eprintln!("no device with mesh shaders; skipped");
         }
     }
 

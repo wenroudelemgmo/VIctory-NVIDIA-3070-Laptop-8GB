@@ -35,6 +35,8 @@
 //! the existing stand-in to be enabled, and does not read depth or UI pixels.
 //!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
+//! `VICTORY_AMBIENT_PROBE_OUTLIERS=1` fades unusually bright probe samples
+//! toward the local diffuse estimate on dim surfaces.
 //! `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
 //!
@@ -231,6 +233,9 @@ const SOURCE: &str = r#"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
+#ifdef RAISE_OUTLIERS
+#define RAISE
+#endif
 #define PX 160
 #define PY 90
 cbuffer Set : register(b0) {
@@ -335,7 +340,8 @@ void gather(uint3 at : SV_DispatchThreadID) {
 RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
-// window the air outside may be as bright as the sky is).
+// window the air outside may be as bright as the sky is). In dark interiors
+// or menus, the near air must not exceed the surface light in that direction (#1395).
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
@@ -345,8 +351,11 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float cells_luma = max(dot(cells[CELLS].rgb, LUMA), 0.0);
+    float room = min(cells_luma, seen_luma);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = air * lerp(room, seen_luma, far);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -538,6 +547,16 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 now = max(was, found);
+#ifdef RAISE_OUTLIERS
+    // The temporal resolve can retain tiles of high radiance on a dim floor.
+    // Fade them only where the unbounded probe greatly exceeds the estimate.
+    float predicted = max(dot(found, LUMA), 1e-6);
+    float dim = 1.0 - smoothstep(0.06, 0.18, predicted);
+    float reject = dim * smoothstep(2.0, 5.0, has / predicted);
+    now = lerp(now, found, reject);
+    // Only the retained probe contribution feeds the one-bounce estimate.
+    was *= 1.0 - reject;
+#endif
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -600,7 +619,16 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
-    let raise = pipeline("RAISE", s!("raise"))?;
+    let raise = if std::env::var_os("VICTORY_AMBIENT_PROBE_OUTLIERS").is_some_and(|v| v == "1") {
+        pipeline("RAISE_OUTLIERS", s!("raise"))
+            .inspect(|_| tracing::info!("using the diffuse probe outlier filter"))
+            .or_else(|e| {
+                tracing::warn!(%e, "could not build the diffuse probe outlier filter");
+                pipeline("RAISE", s!("raise"))
+            })?
+    } else {
+        pipeline("RAISE", s!("raise"))?
+    };
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
@@ -1214,6 +1242,12 @@ mod tests {
     }
 
     #[test]
+    fn diffuse_probe_outlier_shader_compiles() {
+        let code = format!("#define RAISE_OUTLIERS\n{SOURCE}");
+        crate::host::compile(&code, s!("raise"), s!("cs_5_1")).unwrap();
+    }
+
+    #[test]
     fn settings() {
         assert_eq!(parse(""), Set::Off);
         assert_eq!(parse("off"), Set::Off);
@@ -1243,6 +1277,42 @@ mod tests {
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+    }
+
+    /// In dark interiors or menus, the near air cap must not exceed the local
+    /// surface radiance seen in that direction, avoiding milky haze (#1395).
+    #[test]
+    fn clear_air_cap_bounds_dark_interiors() {
+        let luma = [0.2126f32, 0.7152, 0.0722];
+        let dot_luma = |rgb: [f32; 3]| rgb[0] * luma[0] + rgb[1] * luma[1] + rgb[2] * luma[2];
+
+        // Scenario 1: Wardrobe menu / mod shop / lamp: screen average is elevated
+        // by UI or a distant lamp, but the viewer looks at a dark interior wall.
+        let cells_rgb = [0.8f32, 0.8, 0.8]; // Screen mean inflated by white menu
+        let seen_rgb = [0.01f32, 0.01, 0.01]; // Dark bedroom / garage wall
+        let cells_luma = dot_luma(cells_rgb);
+        let seen_luma = dot_luma(seen_rgb);
+        let room = cells_luma.min(seen_luma);
+        let air = 1.5f32;
+
+        // At near slices (far = 0), cap must be bounded by the wall, not the menu.
+        let cap_near = air * (room + (seen_luma - room) * 0.0);
+        let cap_far = air * (room + (seen_luma - room) * 1.0);
+        assert!((cap_near - air * seen_luma).abs() < 1e-6);
+        assert!((cap_far - air * seen_luma).abs() < 1e-6);
+        assert!(cap_near < 0.02, "cap_near {cap_near} should not blow out to menu level");
+
+        // Scenario 2: Dark room looking towards a bright window.
+        let room_dark = [0.03f32, 0.03, 0.03];
+        let window_bright = [2.0f32, 2.0, 2.0];
+        let r_luma = dot_luma(room_dark);
+        let w_luma = dot_luma(window_bright);
+        let room_win = r_luma.min(w_luma);
+        let cap_room_near = air * (room_win + (w_luma - room_win) * 0.0);
+        let cap_room_far = air * (room_win + (w_luma - room_win) * 1.0);
+        assert!((cap_room_near - air * r_luma).abs() < 1e-6);
+        assert!((cap_room_far - air * w_luma).abs() < 1e-6);
+        assert!(cap_room_near < cap_room_far);
     }
 
     /// The keep and raise as they act on the light, frame after frame, for

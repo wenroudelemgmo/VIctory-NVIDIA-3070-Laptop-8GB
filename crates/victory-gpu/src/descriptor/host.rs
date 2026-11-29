@@ -173,15 +173,16 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
-    /// Dynamic slots taken by lists not yet reset, and where to search next.
-    slots: Mutex<DynamicSlots>,
-    /// How many dynamic slots are free (changed under the slots lock): with
+    /// Where the search for free dynamic slots starts, and which are taken
+    /// (by lists not yet reset).
+    next: Mutex<(u32, super::taken::Taken)>,
+    /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
     /// slot before it was refused.
     free: std::sync::atomic::AtomicU32,
     /// The shortest table that found no run of free slots since slots were
-    /// last given back (changed under the slots lock; `u32::MAX`: none).
+    /// last given back (changed under `next`'s lock; `u32::MAX`: none).
     /// Until something is given back the free runs only shrink, so a table
     /// of that length or longer is refused without the search. Enough
     /// slots were free, but in pieces, and every such table walked the
@@ -211,6 +212,10 @@ pub(crate) struct HostHeap {
     textures: Mutex<TextureQueue>,
     /// What `textures` holds, read without its lock ([`QueueMarks`]).
     marks: std::sync::Arc<QueueMarks>,
+    /// Per-slot `(seq << 1) | keeps` generation bumped under `made.lock(index)`
+    /// on every `TextureQueue` state change so published [`QueueBatch`] flushes
+    /// drop superseded ops and stay linearizable with lock-free `marks` skips.
+    slot_state: Box<[std::sync::atomic::AtomicU32]>,
     /// Capacity hints for [`Due`] (`again`, `fresh`, `checked`), pre-allocated
     /// before taking `textures`'s lock so steady-state passes avoid reallocs
     /// inside the critical section.
@@ -245,23 +250,17 @@ pub(crate) struct HostHeap {
 pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
-/// when the slot is not in it ([`HostHeap::spanned`]; `VICTORY_SPANS_QUICK=1`;
-/// off by default: its lock is taken for every write, as before).
-///
-/// Ported from Belobug/VIctory-Belobug-AMD a284ca7 (on by default there).
-/// Every record the pass over records copied as bytes mirrors went by that
-/// one lock of the heap, from six threads, with the title's own threads and
-/// the texture passes: 4 of the 16 ms a frame the submitting thread waited
-/// for that pass were its threads waiting there (their run city4, timeline
-/// 113). What is done is the same: forgetting a slot that is not there does
-/// nothing.
+/// when the slot is not in it ([`HostHeap::spanned`]; `VICTORY_SPANS_QUICK=0`:
+/// off; on by default). Ported from Belobug/VIctory-Belobug-AMD a284ca7
+/// (on by default there). Saved 4 of the 16 ms the submitting thread waited
+/// for the records pass with six recording threads (run city4, timeline 113).
 fn spans_quick() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_SPANS_QUICK") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_none_or(|v| v != "0"))
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -1340,13 +1339,18 @@ impl TextureQueue {
     /// the host slot from a view the queue may hold already, which then
     /// stays as it is.
     fn written(&mut self, index: u32, frame: u64, due: u64, seen: bool) {
+        let _ = self.written_returning(index, frame, due, seen);
+    }
+
+    fn written_returning(&mut self, index: u32, frame: u64, due: u64, seen: bool) -> Option<u64> {
         if seen && self.by_slot.contains_key(&index) {
-            return;
+            return None;
         }
         self.writes += 1;
         let write = self.writes;
         self.marks.note_write(write);
         self.put(index, Entry { due, written: frame, write, index, looks: 0, flags: 0 });
+        Some(write)
     }
 
     fn remove(&mut self, index: u32) {
@@ -1581,8 +1585,15 @@ impl TextureQueue {
 
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
+        let _ = self.done_if(index, write);
+    }
+
+    fn done_if(&mut self, index: u32, write: u64) -> bool {
         if self.same_pos(index, write).is_some() {
             self.take_out(index);
+            true
+        } else {
+            false
         }
     }
 
@@ -1762,10 +1773,11 @@ impl TextureQueue {
 /// `WRITE` lock acquisitions across bulk descriptor mirroring loops.
 #[derive(Clone, Copy, Debug)]
 enum QueueOp {
-    Write { index: u32, frame: u64, due: u64, seen: bool },
-    /// Conditional removal guarded by the `write` number observed under the
-    /// slot's [`Made`] lock so a concurrent newer write is never clobbered.
-    RemoveIf { index: u32, write: u64 },
+    Write { index: u32, state: u32, frame: u64, due: u64, seen: bool },
+    /// Conditional removal guarded by the `write` number and per-slot `state`
+    /// observed under the slot's [`Made`] lock so a concurrent newer write is
+    /// never clobbered.
+    RemoveIf { index: u32, state: u32, write: u64, frame: u64 },
 }
 
 impl QueueOp {
@@ -1787,7 +1799,22 @@ pub(crate) struct QueueBatch {
     seen_bits: u64,
 }
 
+/// The batch size for [QueueBatch]: ops accumulated before the texture
+/// queue's lock is taken. `VICTORY_QUEUE_BATCH_MAX=N` (1-4096; default 64)
+/// raises it to reduce lock acquisitions in descriptor-mirror loops.
+fn queue_batch_max() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_QUEUE_BATCH_MAX")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1 && n <= 4096)
+            .unwrap_or(64)
+    })
+}
+
 impl QueueBatch {
+    #[allow(dead_code)] // referenced in test comments; flush trigger uses queue_batch_max()
     const LIMIT: usize = 64;
 
     fn has_slot(&self, index: u32) -> bool {
@@ -1798,23 +1825,77 @@ impl QueueBatch {
     fn push(&mut self, host: &HostHeap, op: QueueOp) {
         self.seen_bits |= 1u64 << (op.index() & 63);
         self.ops.push(op);
-        if self.ops.len() >= Self::LIMIT {
+        if self.ops.len() >= queue_batch_max() {
             self.flush(host);
         }
     }
 
-    fn apply(&mut self, textures: &mut TextureQueue) {
-        self.seen_bits = 0;
-        for op in self.ops.drain(..) {
-            match op {
-                QueueOp::Write { index, frame, due, seen } => {
-                    textures.written(index, frame, due, seen);
-                }
-                QueueOp::RemoveIf { index, write } => {
-                    textures.done(index, write);
+    fn apply(&mut self, textures: &mut TextureQueue, slot_state: &[std::sync::atomic::AtomicU32]) {
+        use std::sync::atomic::Ordering::{Acquire, SeqCst};
+        #[derive(Clone, Copy)]
+        enum Applied {
+            Write { index: u32, state: u32, write: u64 },
+            Remove { index: u32, state: u32, frame: u64 },
+        }
+        let verify = |applied: &mut [Option<Applied>; Self::LIMIT], count: &mut usize, textures: &mut TextureQueue| {
+            if *count == 0 {
+                return;
+            }
+            std::sync::atomic::fence(SeqCst);
+            for item in applied[..*count].iter().flatten().copied() {
+                match item {
+                    Applied::Write { index, state, write } => {
+                        if let Some(a) = slot_state.get(index as usize) {
+                            let after = a.load(Acquire);
+                            if after != state && after & 1 == 0 {
+                                textures.done(index, write);
+                            }
+                        }
+                    }
+                    Applied::Remove { index, state, frame } => {
+                        if let Some(a) = slot_state.get(index as usize) {
+                            let after = a.load(Acquire);
+                            if after != state && after & 1 != 0 {
+                                textures.written(index, frame, 0, false);
+                            }
+                        }
+                    }
                 }
             }
+            *count = 0;
+        };
+        self.seen_bits = 0;
+        let mut applied = [None; Self::LIMIT];
+        let mut count = 0usize;
+        for op in self.ops.drain(..) {
+            let atom = slot_state.get(op.index() as usize);
+            match op {
+                QueueOp::Write { index, state, frame, due, seen } => {
+                    if atom.is_some_and(|a| a.load(Acquire) != state) {
+                        continue;
+                    }
+                    if let Some(write) = textures.written_returning(index, frame, due, seen)
+                        && atom.is_some()
+                    {
+                        applied[count] = Some(Applied::Write { index, state, write });
+                        count += 1;
+                    }
+                }
+                QueueOp::RemoveIf { index, state, write, frame } => {
+                    if atom.is_some_and(|a| a.load(Acquire) != state) {
+                        continue;
+                    }
+                    if textures.done_if(index, write) && atom.is_some() {
+                        applied[count] = Some(Applied::Remove { index, state, frame });
+                        count += 1;
+                    }
+                }
+            }
+            if count == Self::LIMIT {
+                verify(&mut applied, &mut count, textures);
+            }
         }
+        verify(&mut applied, &mut count, textures);
     }
 
     pub(crate) fn flush(&mut self, host: &HostHeap) {
@@ -1822,7 +1903,7 @@ impl QueueBatch {
             return;
         }
         let mut textures = host.queue(super::queue_site::WRITE);
-        self.apply(&mut textures);
+        self.apply(&mut textures, &host.slot_state);
     }
 }
 
@@ -1834,7 +1915,7 @@ pub(crate) struct QueueFlusher<'a> {
 }
 
 impl<'a> QueueFlusher<'a> {
-    pub(crate) fn new_unpublished(host: &'a mut HostHeap) -> Self {
+    pub(crate) fn new(host: &'a HostHeap) -> Self {
         QueueFlusher { host, batch: QueueBatch::default() }
     }
 
@@ -2131,8 +2212,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let slots = host.slots.lock().unwrap_or_else(|e| e.into_inner());
-            let taken = slots.taken.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -2295,94 +2375,6 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
-const SMALL_DYNAMIC_MAX: usize = 4;
-
-/// `VICTORY_DYNAMIC_SMALL_HIGH=1` lets small tables take the highest
-/// available slots on a capped view heap, leaving next-fit's cursor to the
-/// larger tables. Off by default.
-fn dynamic_small_high() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DYNAMIC_SMALL_HIGH").is_some_and(|v| v == "1"))
-}
-
-struct DynamicSlots {
-    taken: Vec<bool>,
-    next: usize,
-    /// Exclusive upper bound for a free run of each size from one to four.
-    /// Different bounds let a search skip short holes without losing them
-    /// for a smaller request.
-    small_high: Option<[usize; SMALL_DYNAMIC_MAX]>,
-}
-
-impl DynamicSlots {
-    fn new(capacity: usize, small_high: bool) -> Self {
-        Self {
-            taken: vec![false; capacity],
-            next: 0,
-            small_high: small_high.then_some([capacity; SMALL_DYNAMIC_MAX]),
-        }
-    }
-
-    fn take(&mut self, n: usize) -> Option<usize> {
-        let capacity = self.taken.len();
-        let mut run = 0;
-        let first = if n <= SMALL_DYNAMIC_MAX && let Some(upper) = &mut self.small_high {
-            let end = &mut upper[n - 1];
-            let found = self.taken[..*end].iter().enumerate().rev().find_map(|(at, &taken)| {
-                run = if taken { 0 } else { run + 1 };
-                (run == n).then_some(at)
-            });
-            // The scan ruled out every higher run of this size. Taking the
-            // found range also rules out any other run that overlaps it.
-            *end = found.unwrap_or(0);
-            found?
-        } else {
-            // Search from the cursor on, then from the start (extending
-            // past the cursor by n - 1 to include runs across the cursor).
-            let second_end = self.next.saturating_add(n - 1).min(capacity);
-            let mut starts = (self.next..capacity).chain(0..second_end);
-            let mut last = usize::MAX;
-            let first = starts.find_map(|at| {
-                if at != last.wrapping_add(1) {
-                    run = 0; // A run cannot wrap past the end of the heap.
-                }
-                last = at;
-                run = if self.taken[at] { 0 } else { run + 1 };
-                (run == n).then(|| at + 1 - n)
-            })?;
-            self.next = (first + n) % capacity;
-            first
-        };
-        let end = first + n;
-        self.taken[first..end].fill(true);
-        if let Some(upper) = &mut self.small_high {
-            for bound in upper {
-                // A bound inside the range cannot stop a free run.
-                // Leave any bounds above it in place for the next search.
-                if *bound <= end {
-                    *bound = (*bound).min(first);
-                }
-            }
-        }
-        Some(first)
-    }
-
-    fn release(&mut self, at: usize, end: usize) -> Option<u32> {
-        let capacity = self.taken.len();
-        let slots = self.taken.get_mut(at..end)?;
-        let given = slots.iter().filter(|taken| **taken).count() as u32;
-        slots.fill(false);
-        if given != 0 && let Some(upper) = &mut self.small_high {
-            for (extra, bound) in upper.iter_mut().enumerate() {
-                // A newly available run touches the released range. Its
-                // end can extend past it by at most the run size minus one.
-                *bound = (*bound).max(end.saturating_add(extra).min(capacity));
-            }
-        }
-        Some(given)
-    }
-}
-
 /// Maximum dynamic slots permitted on a host view heap capped at
 /// [`PORTABLE_VIEWS`] (`1_000_000`, e.g. NVIDIA where `null == 999_999`):
 /// `524_288`, leaving at least `475_711` title descriptor slots and ensuring
@@ -2503,7 +2495,6 @@ impl HostHeap {
         } else {
             dynamic_slots(count, null, requested_dynamic)
         };
-        let small_high = !sampler && null != 0 && null < PORTABLE_VIEWS && dynamic_small_high();
         let (heap, count, size) = if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
@@ -2536,16 +2527,6 @@ impl HostHeap {
                 }
             }
         };
-        if small_high {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                tracing::info!(
-                    limit = SMALL_DYNAMIC_MAX,
-                    dynamic = extra,
-                    "small dynamic tables take the highest free slots (VICTORY_DYNAMIC_SMALL_HIGH=1)"
-                );
-            });
-        }
         // SAFETY: a live heap.
         let (cpu, step) = unsafe {
             (
@@ -2598,7 +2579,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            slots: Mutex::new(DynamicSlots::new(extra as usize, small_high)),
+            next: Mutex::new((0, super::taken::Taken::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2606,6 +2587,9 @@ impl HostHeap {
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
             marks,
+            slot_state: (0..if sampler { 0 } else { count as usize })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
             due_hints: [const { std::sync::atomic::AtomicUsize::new(0) }; 3],
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -2777,13 +2761,16 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let (next, taken) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let found = if enough { slots.take(n as usize) } else { None };
+        let n = n as usize;
+        let end = self.dynamic as usize;
+        let (found, _) = if enough { taken.find(*next as usize, n) } else { (None, 0) };
         let Some(first) = found else {
             if enough {
-                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
@@ -2797,7 +2784,9 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+        taken.fill(first, first + n, true);
+        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
     }
 
@@ -3684,6 +3673,7 @@ impl HostHeap {
     /// picked by index makes its texture and the slot again.
     pub(crate) fn texture_slot_sampled_again(&self, index: u32) {
         let frame = crate::frame::current();
+        self.bump_slot_state(index, true);
         self.queue(super::queue_site::WRITE).written(index, frame, 0, false);
     }
 
@@ -3783,6 +3773,9 @@ impl HostHeap {
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
             if tabled_out() {
+                if self.slot_state_keeps(index) {
+                    self.bump_slot_state(index, false);
+                }
                 // Not in the queue: nothing to take out.
                 if self.queued(index) == Some(false) {
                     not_taken(super::queue_site::TABLE);
@@ -3793,15 +3786,20 @@ impl HostHeap {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
             }
-        } else if tabled_out() && reread && self.queued(index) == Some(true) {
-            // Read again in the frame of its first read, and queued since
-            // that read (the title wrote it again, due `TABLED_GRACE` frames
-            // on): this draw brought it up to date too. Asked by the marks
-            // alone (without them, every read would take the lock).
-            let mut textures = self.queue(super::queue_site::TABLE);
-            if textures.take_out(index) {
-                TABLED_WRITES[1].fetch_add(1, Relaxed);
-                TABLED_WRITES[2].fetch_add(1, Relaxed);
+        } else if tabled_out() && reread {
+            if self.slot_state_keeps(index) {
+                self.bump_slot_state(index, false);
+            }
+            if self.queued(index) == Some(true) {
+                // Read again in the frame of its first read, and queued since
+                // that read (the title wrote it again, due `TABLED_GRACE` frames
+                // on): this draw brought it up to date too. Asked by the marks
+                // alone (without them, every read would take the lock).
+                let mut textures = self.queue(super::queue_site::TABLE);
+                if textures.take_out(index) {
+                    TABLED_WRITES[1].fetch_add(1, Relaxed);
+                    TABLED_WRITES[2].fetch_add(1, Relaxed);
+                }
             }
         }
     }
@@ -3834,6 +3832,36 @@ impl HostHeap {
     #[cfg(test)]
     fn queue_texture(&self, index: u32, texture: bool, seen: bool, frame: u64) {
         self.queue_texture_inner(index, texture, seen, frame, None);
+    }
+
+    fn slot_state_keeps(&self, index: u32) -> bool {
+        self.slot_state
+            .get(index as usize)
+            .is_some_and(|a| a.load(std::sync::atomic::Ordering::Acquire) & 1 != 0)
+    }
+
+    fn bump_slot_state(&self, index: u32, keeps: bool) -> u32 {
+        let Some(atom) = self.slot_state.get(index as usize) else {
+            return u32::from(keeps);
+        };
+        let mut prev = atom.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let next = (prev.wrapping_add(2) & !1) | u32::from(keeps);
+            match atom.compare_exchange_weak(
+                prev,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    // Pairs with `QueueBatch::apply`'s `SeqCst` fence so Dekker ordering holds
+                    // against `QueueMarks` `Release`/`Acquire` accesses under the mutex.
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    return next;
+                }
+                Err(cur) => prev = cur,
+            }
+        }
     }
 
     fn queue_texture_inner(
@@ -3869,6 +3897,15 @@ impl HostHeap {
             (true, false) => None,
             (false, _) => Some(false),
         };
+        let slot_keeps_matches = self
+            .slot_state
+            .get(index as usize)
+            .is_none_or(|a| (a.load(std::sync::atomic::Ordering::Acquire) & 1 != 0) == keeps);
+        if slot_keeps_matches && unchanged_if_queued.is_some() && self.queued(index) == unchanged_if_queued {
+            not_taken(super::queue_site::WRITE);
+            return;
+        }
+        let state = self.bump_slot_state(index, keeps);
         if unchanged_if_queued.is_some() && self.queued(index) == unchanged_if_queued {
             not_taken(super::queue_site::WRITE);
             return;
@@ -3881,7 +3918,7 @@ impl HostHeap {
                 } else {
                     0
                 };
-                batch.push(self, QueueOp::Write { index, frame, due, seen });
+                batch.push(self, QueueOp::Write { index, state, frame, due, seen });
                 return;
             }
             // Capture the write number under the slot's `Made` lock so a
@@ -3892,7 +3929,7 @@ impl HostHeap {
                     return;
                 }
                 Some(write) => {
-                    batch.push(self, QueueOp::RemoveIf { index, write });
+                    batch.push(self, QueueOp::RemoveIf { index, state, write, frame });
                     return;
                 }
                 None => {}
@@ -4040,6 +4077,11 @@ impl HostHeap {
                 batch.flush(self);
             }
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            for &(slot, _) in &stale {
+                if self.slot_state_keeps(slot) {
+                    self.bump_slot_state(slot, false);
+                }
+            }
             // Only the ones the queue may hold.
             let queued: Vec<u32> = stale.iter().map(|&(slot, _)| slot).filter(|&slot| self.queued(slot) != Some(false)).collect();
             if queued.is_empty() {
@@ -4088,33 +4130,18 @@ impl HostHeap {
     /// returned), only if `id` matches this host heap.
     ///
     /// [`dynamic`]: HostHeap::dynamic
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
-        self.release_many(id, std::iter::once((first, n)));
-    }
-
-    /// Gives back multiple `(first, n)` dynamic slot ranges under one lock.
-    pub(crate) fn release_many(&self, id: u64, ranges: impl Iterator<Item = (u32, u32)>) {
         if id != self.id {
             return;
         }
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let mut total_given = 0u32;
-        let mut released_any = false;
-        for (first, n) in ranges {
-            let Some(at) = first.checked_sub(self.count) else {
-                continue;
-            };
-            let end = (at + n).min(self.dynamic) as usize;
-            if let Some(given) = slots.release(at as usize, end) {
-                total_given += given;
-                released_any = true;
-            }
-        }
-        if released_any {
-            if total_given > 0 {
-                self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
-            }
+        let Some(at) = first.checked_sub(self.count) else {
+            return;
+        };
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let end = (at + n).min(self.dynamic) as usize;
+        if at <= self.dynamic {
+            let given = guard.1.fill(at as usize, end, false);
+            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -4979,16 +5006,22 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
 
 /// The address a shader finds in a descriptor of title memory: where a
 /// buffer view starts, or the ray-tracing structure of a structure's view
-/// (no resource: the view's description holds the address, and the shader
-/// walks the structure from there itself).
+/// (no resource: the view's description holds the address in words 4-5, and
+/// the shader walks the structure from there itself).
 pub(crate) fn view_address(view: &View) -> Option<u64> {
     const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
-    match view {
-        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => {
-            Some(u64::from(desc[4]) | u64::from(desc[5]) << 32)
-        }
-        _ => buffer_range(view).map(|range| range.0),
+    let words = match view {
+        View::Shader(_, Some(desc)) => Some(&desc[..]),
+        View::Placed(false, _, desc) => Some(&desc[..10]),
+        _ => None,
+    };
+    if let Some(w) = words
+        && w[1] == STRUCTURE
+    {
+        let at = u64::from(w[4]) | u64::from(w[5]) << 32;
+        return (at != 0).then_some(at);
     }
+    buffer_range(view).map(|range| range.0)
 }
 
 /// The title memory the host slot of buffer view `view` is made on
@@ -6689,6 +6722,28 @@ mod tests {
     }
 
     #[test]
+    fn structure_views_report_their_location_as_view_address() {
+        const STRUCTURE: u32 = 11;
+        let location = 0x0000_0007_8000_1200u64;
+        let mut srv = [0u32; 10];
+        srv[1] = STRUCTURE;
+        assert_eq!(view_address(&View::Shader(0, Some(srv))), None);
+        srv[4] = location as u32;
+        srv[5] = (location >> 32) as u32;
+        assert_eq!(view_address(&View::Shader(0, Some(srv))), Some(location));
+
+        let mut placed = [0u32; 16];
+        placed[1] = STRUCTURE;
+        assert_eq!(view_address(&View::Placed(false, [0; 14], placed)), None);
+        placed[4] = location as u32;
+        placed[5] = (location >> 32) as u32;
+        assert_eq!(
+            view_address(&View::Placed(false, [0; 14], placed)),
+            Some(location)
+        );
+    }
+
+    #[test]
     fn ranges_that_touch_are_one() {
         let mut ranges = vec![(40, 50), (30, 40), (35, 40), (10, 20), (45, 60), (60, 61), (1, 1)];
         join(&mut ranges);
@@ -7914,16 +7969,16 @@ mod tests {
 
         let mut batch = QueueBatch::default();
         for op in [
-            QueueOp::RemoveIf { index: 2, write: w2_old },
-            QueueOp::RemoveIf { index: 3, write: w3_cur },
-            QueueOp::Write { index: 4, frame: 12, due: 0, seen: true },
-            QueueOp::Write { index: 6, frame: 12, due: 15, seen: false },
+            QueueOp::RemoveIf { index: 2, state: 0, write: w2_old, frame: 12 },
+            QueueOp::RemoveIf { index: 3, state: 0, write: w3_cur, frame: 12 },
+            QueueOp::Write { index: 4, state: 1, frame: 12, due: 0, seen: true },
+            QueueOp::Write { index: 6, state: 1, frame: 12, due: 15, seen: false },
         ] {
             batch.seen_bits |= 1u64 << (op.index() & 63);
             batch.ops.push(op);
         }
         assert!(batch.has_slot(2) && batch.has_slot(6) && !batch.has_slot(7));
-        batch.apply(&mut q);
+        batch.apply(&mut q, &[]);
         assert!(batch.ops.is_empty() && batch.seen_bits == 0);
 
         // Slot 2 survived because `w2_old != w2_new`; slot 3 was removed;
@@ -7976,73 +8031,50 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_small_high_preserves_holes_and_the_next_fit_cursor() {
-        let mut slots = DynamicSlots::new(20, true);
-        assert_eq!(slots.take(4), Some(16));
-        assert_eq!(slots.take(4), Some(12));
-        assert_eq!(slots.release(18, 19), Some(1));
-        assert_eq!(slots.take(4), Some(8));
-        assert_eq!(slots.take(1), Some(18));
-        assert_eq!(slots.take(5), Some(0));
-    }
+    fn queue_batch_concurrent_published_writes_and_removes_stay_consistent() {
+        use std::sync::{Arc, atomic::Ordering::SeqCst};
 
-    #[test]
-    fn dynamic_small_high_finds_runs_extending_past_a_release() {
-        let mut slots = DynamicSlots::new(12, true);
-        assert_eq!(slots.take(6), Some(0));
-        assert_eq!(slots.take(4), Some(8));
-        assert_eq!(slots.take(3), None);
-        assert_eq!(slots.release(6, 7), Some(0));
-        assert_eq!(slots.take(3), None);
-        assert_eq!(slots.release(5, 6), Some(1));
-        assert_eq!(slots.take(3), Some(5));
-        assert_eq!(slots.take(1), None);
-    }
-
-    #[test]
-    fn dynamic_small_high_matches_full_scans() {
-        const CAPACITY: usize = 79;
-        let mut state = 527_831u64;
-        let mut choose = |limit| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as usize % limit
+        let Some(heap) = HostHeap::new(false, 64).map(Arc::new) else {
+            return; // no host GPU
         };
-        for small_high in [false, true] {
-            let mut slots = DynamicSlots::new(CAPACITY, small_high);
-            let mut reference = [false; CAPACITY];
-            let mut cursor = 0;
-            for event in 0..4000 {
-                if choose(3) == 0 {
-                    let first = choose(CAPACITY + 1);
-                    let end = (first + choose(16)).min(CAPACITY);
-                    let returned = reference[first..end].iter().filter(|&&taken| taken).count() as u32;
-                    assert_eq!(slots.release(first, end), Some(returned));
-                    reference[first..end].fill(false);
-                } else {
-                    let limit = if choose(2) == 0 { SMALL_DYNAMIC_MAX } else { 20 };
-                    let n = choose(limit) + 1;
-                    let fits = |at| reference[at..at + n].iter().all(|&taken| !taken);
-                    let high = small_high && n <= SMALL_DYNAMIC_MAX;
-                    let mut starts = 0..=CAPACITY - n;
-                    let expected = if high {
-                        starts.rev().find(|&at| fits(at))
-                    } else {
-                        starts.clone().find(|&at| at >= cursor && fits(at))
-                            .or_else(|| starts.find(|&at| fits(at)))
-                    };
-                    assert_eq!(slots.take(n), expected, "event {event}, size {n}, small_high {small_high}");
-                    if let Some(first) = expected {
-                        reference[first..first + n].fill(true);
-                        if !high {
-                            cursor = (first + n) % CAPACITY;
+        std::thread::scope(|s| {
+            for tid in 0..8u32 {
+                let heap = heap.clone();
+                s.spawn(move || {
+                    let mut batch = QueueBatch::default();
+                    let mut x = 0x9e37_79b9u32.wrapping_mul(tid + 1);
+                    for iter in 0..2000u32 {
+                        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let slot = (x >> 16) % 32;
+                        let texture = (x & 1) != 0;
+                        let seen = (x & 2) != 0;
+                        let use_batch = (tid & 1) == 0 || (x & 4) != 0;
+                        let frame = 100 + u64::from(iter / 250);
+                        {
+                            let _held = heap.made.lock(slot);
+                            heap.queue_texture_inner(
+                                slot,
+                                texture,
+                                seen,
+                                frame,
+                                use_batch.then_some(&mut batch),
+                            );
+                        }
+                        if iter % 17 == 0 {
+                            batch.flush(&heap);
                         }
                     }
-                }
-                assert_eq!(slots.taken, reference);
-                assert_eq!(slots.next, cursor);
+                    batch.flush(&heap);
+                });
             }
+        });
+        let textures = heap.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in 0..32u32 {
+            let want_queued = (heap.slot_state[slot as usize].load(SeqCst) & 1) != 0;
+            let in_queue = textures.entry(slot).is_some();
+            let marked = heap.marks.get(slot).unwrap_or(0) != 0;
+            assert_eq!(in_queue, want_queued, "slot {slot} queue presence mismatch");
+            assert_eq!(marked, want_queued, "slot {slot} mark presence mismatch");
         }
     }
 
@@ -8104,28 +8136,6 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(heap.id(), last, 1);
         assert_eq!(heap.dynamic(2), None);
-    }
-
-    #[test]
-    fn dynamic_release_many_frees_disjoint_ranges_and_ignores_wrong_id() {
-        let Some(heap) = HostHeap::new(false, 4) else {
-            eprintln!("no host descriptor heap; skipped");
-            return;
-        };
-        let a = heap.dynamic(3).unwrap();
-        let b = heap.dynamic(2).unwrap();
-        let c = heap.dynamic(4).unwrap();
-        let rest = heap.dynamic(heap.dynamic - 9).unwrap();
-        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), 0);
-        heap.release_many(heap.id().wrapping_add(1), [(a, 3), (c, 4)].into_iter());
-        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), 0);
-        heap.release_many(heap.id(), [(a, 3), (c, 4), (a, 3)].into_iter());
-        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), 7);
-        assert_eq!(heap.dynamic(3), Some(a));
-        assert_eq!(heap.dynamic(4), Some(c));
-        assert_eq!(heap.dynamic(1), None);
-        heap.release_many(heap.id(), [(a, 3), (b, 2), (c, 4), (rest, heap.dynamic - 9)].into_iter());
-        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), heap.dynamic);
     }
 
     #[test]

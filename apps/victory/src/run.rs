@@ -322,6 +322,10 @@ pub fn run(
     // VICTORY_SKIP_BINK asks for it (bound as before otherwise); beneath
     // the FidelityFX interposer, which only looks at its own DLL.
     let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
+    // The builder's two methods get wrappers when compacted sizes are
+    // answered; every other import binds as before.
+    #[cfg(windows)]
+    let with_dlls = BuilderWatch(&with_dlls);
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -389,8 +393,17 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    // The title's engine settings asked for (`VICTORY_LOW_SHADOWS`,
+    // `VICTORY_LOW_VOLUMETRIC`, `VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`,
+    // `VICTORY_VEHICLE_LOD_BIAS`; each off without it), before any of its
+    // code runs. Each site is compared byte for byte first.
+    // SAFETY: the image stays mapped and nothing of it has run yet.
+    unsafe {
+        victory_loader::engine::apply_asked(image.base(), image.info().size_of_image as usize);
+    }
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    quiet_title_watchdog(image.base(), image.info().size_of_image as usize);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -508,6 +521,53 @@ fn timers(base: usize, size: usize) {
     });
 }
 
+/// The title's watchdog thread ends the process when the title's heartbeat has not changed for 30
+/// one-second ticks: it writes `0x4D8BD421` to address 0 (`+0x23cf683`, an access violation
+/// that reads as a crash). Here a stall that recovers (a long shader build or stream-in on a slow
+/// PC) is not a hang, and every run on an RTX 5060 Laptop that ended at `+0x23cf683` had stood 30 s
+/// with its frames stopped first. Bit 0 of the byte at `+0x71b6340` is the watchdog's quit flag:
+/// set, its thread leaves before it counts (found in trustno1-coder/VIctory-NVIDIA#1428). Set here
+/// only for the image this was read from: the trap must be where it was found. Set again every
+/// half second, as the title may clear it while it starts. `VICTORY_TITLE_WATCHDOG=1`: the
+/// title's watchdog is left alone.
+#[cfg(windows)]
+fn quiet_title_watchdog(base: usize, size: usize) {
+    const TRAP: usize = 0x23cf683;
+    const TRAP_BYTES: [u8; 11] = [0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d];
+    const QUIT: usize = 0x71b6340;
+    if std::env::var_os("VICTORY_TITLE_WATCHDOG").is_some_and(|v| v == "1") {
+        return;
+    }
+    if TRAP + TRAP_BYTES.len() > size || QUIT >= size {
+        return;
+    }
+    // SAFETY: inside the mapped image (checked above); code is readable.
+    let found = unsafe { std::slice::from_raw_parts((base + TRAP) as *const u8, TRAP_BYTES.len()) };
+    if found != TRAP_BYTES {
+        eprintln!("VIctory: the title's watchdog was not found where it is in the image this was made for: left alone");
+        return;
+    }
+    eprintln!(
+        "VIctory: the title's 30 s watchdog is told to quit, so a long stall is not ended as a crash at +0x23cf683 \
+         (VICTORY_TITLE_WATCHDOG=1: left alone)"
+    );
+    let flag = base + QUIT;
+    let started = std::thread::Builder::new().name("victory-watchdog-off".to_owned()).spawn(move || {
+        loop {
+            // SAFETY: a byte of the image's writable data (the flag the watchdog reads), checked above.
+            let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+            byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+    if let Err(error) = started {
+        eprintln!("VIctory: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+#[cfg(not(windows))]
+fn quiet_title_watchdog(_: usize, _: usize) {}
+
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
 /// loop has not ticked for a while (the game: 30 s) runs on
@@ -540,6 +600,33 @@ fn poke(base: usize, size: usize) {
 #[cfg(windows)]
 fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
     !host.allows(dll) && !victory_hle::registry().iter().any(|m| m.serves(dll))
+}
+
+/// Binds imports of the title's acceleration-structure builder to the
+/// wrappers that answer its compacted-size queries, when they are on.
+#[cfg(windows)]
+struct BuilderWatch<'a>(&'a dyn victory_loader::ImportResolver);
+
+#[cfg(windows)]
+impl victory_loader::ImportResolver for BuilderWatch<'_> {
+    fn resolve(&self, dll: &str, symbol: &victory_pe::ImportSymbol) -> victory_loader::Resolution {
+        use victory_loader::{Provenance, Resolution};
+        let found = self.0.resolve(dll, symbol);
+        if let Resolution::Found {
+            address,
+            provenance: Provenance::Title,
+        } = found
+            && dll.eq_ignore_ascii_case("XboxBvhBuilder.dll")
+            && let victory_pe::ImportSymbol::Name { name, .. } = symbol
+            && let Some(wrapper) = victory_hle::dxr::hook(name, address)
+        {
+            return Resolution::Found {
+                address: wrapper,
+                provenance: Provenance::Title,
+            };
+        }
+        found
+    }
 }
 
 /// The DLLs among `imported` (the main image's static imports) that must

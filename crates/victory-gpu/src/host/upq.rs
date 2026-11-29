@@ -236,12 +236,7 @@ mod tests {
 
     #[test]
     fn uploads_preserve_bytes_and_reuse_only_after_drawing() {
-        // This PC's Direct3D 12 may lack Shader Model 6.6 (Windows 10): the
-        // device is then unavailable and the upload queue cannot run here.
-        let Some(host) = host() else {
-            eprintln!("no D3D12 device with Shader Model 6.6 here: upload queue test skipped");
-            return;
-        };
+        let host = host().expect("D3D12 device required for upload queue test");
         // SAFETY: test-owned buffers; all commands finish before resources are reused.
         unsafe {
             let (source, data) = host.upload_buffer(1024).unwrap();

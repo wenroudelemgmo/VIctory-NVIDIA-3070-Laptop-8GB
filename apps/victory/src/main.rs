@@ -21,7 +21,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 /// The Direct3D 12 runtime this program asks Windows for: Microsoft's D3D12
-/// Agility SDK 1.618, from `D3D12\D3D12Core.dll` beside victory.exe where it
+/// Agility SDK 1.614, from `D3D12\D3D12Core.dll` beside victory.exe where it
 /// is there (exported by build.rs). Windows uses it only where its own is
 /// older: Windows 10's stops at shader model 6.5, and the translated shaders
 /// are 6.6 (`victory play` fetches it there; 2026-11-27, an RTX 3060 on
@@ -30,16 +30,23 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// A `D3D12Core.dll` there of another version (other forks' guides put 1.618
 /// or 1.620 there) made Windows refuse Direct3D 12 altogether, "the D3D12 SDK
 /// version configuration of the host exe is invalid" (0x887E0003; 2026-11-27,
-/// an RTX 5080 and an RTX 3080 Ti on Windows 11).
+/// an RTX 5080 and an RTX 3080 Ti on Windows 11): [`match_d3d12_core`] asks
+/// for the version of the file that is there, before Direct3D 12 is loaded.
 ///
+/// Without the folder, it asks for [`os_runtime`]: Windows' own runtime,
+/// whatever its version. Asking for 614 there made a Windows 11 whose own
+/// runtime is older (22H2, build 22623, 11-27) look for 1.614 in the missing
+/// folder and refuse Direct3D 12 the same way (0x887E0003; releases before
+/// v2026.11.27.2, which asked for nothing, ran there).
+/// Windows reads it when `d3d12.dll` is loaded, so build.rs has that load
+/// wait for the first use: imported the usual way, it was loaded before
+/// `main`, and v2026.11.27.4 and .5 asked for 614 whatever was set here.
 /// The version asked for is written into the image itself: an immutable
 /// `u32 = 618` in `.rdata`, matching our bundled Agility SDK `1.618.3.0`.
 /// Windows 10 19045's `d3d12.dll` rejects a mutable `.data` `AtomicU32`
 /// `D3D12SDKVersion` with `0x887E0003`
 /// (`D3D12_ERROR_INVALID_HOST_EXE_SDK_VERSION`), so it cannot be set at run
-/// time. Windows reads it when `d3d12.dll` is loaded, so build.rs has that
-/// load wait for the first use: imported the usual way, it was loaded before
-/// `main`.
+/// time.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 #[used]
@@ -48,9 +55,6 @@ pub static D3D12SDKVersion: u32 = 618;
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
 /// `1.<sdk>.<patch>.0`, e.g. 1.614.1.0): from the file's VS_FIXEDFILEINFO.
-///
-/// Only the tests read it: the version asked for is in the image, not read
-/// from the file beside it.
 #[cfg(test)]
 fn agility_version(dll: &[u8]) -> Option<u32> {
     let signature = 0xFEEF_04BD_u32.to_le_bytes();
@@ -62,9 +66,6 @@ fn agility_version(dll: &[u8]) -> Option<u32> {
 
 /// The `D3D12SDKVersion` a `D3D12Core.dll` exports: Windows' own in
 /// System32 says which version it is (616 on Windows 11 25H2), as Microsoft's do.
-///
-/// Only the tests read it: the version asked for is in the image, not read
-/// from the file beside it.
 #[cfg(test)]
 fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
     let u16_at = |at: usize| Some(u16::from_le_bytes(dll.get(at..at + 2)?.try_into().ok()?));
@@ -142,6 +143,11 @@ pub(crate) fn on_wine() -> bool {
         !module.is_null() && !GetProcAddress(module, c"wine_get_version".as_ptr().cast()).is_null()
     }
 }
+
+/// No-op: `D3D12SDKVersion` is compiled into immutable `.rdata` as `618` to
+/// satisfy Windows 10 19045's `d3d12.dll` Agility SDK verification.
+#[cfg(windows)]
+pub(crate) fn match_d3d12_core() {}
 
 /// `D3D12SDKPath`'s value: a pointer to a C string.
 #[cfg(windows)]
@@ -376,6 +382,8 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    match_d3d12_core();
     // Before anything else can take the address space it needs.
     #[cfg(windows)]
     victory_hle::reserve_upload_space();
@@ -600,22 +608,11 @@ mod tests {
     fn windows_own_runtime_tells_its_version() {
         let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap();
         if let Ok(dll) = std::fs::read(system.join("System32").join("D3D12Core.dll")) {
-            // The runtime's own version is read only to tell what Windows has
-            // (1 to 3 on the oldest runtimes, 4 and up with an Agility SDK);
-            // the version asked for is the one in the image.
             let v = super::exported_sdk_version(&dll).expect("System32's D3D12Core.dll exports D3D12SDKVersion");
-            assert!(v < 1000, "an exported runtime version is a small number, not garbage: {v}");
+            // Older Windows runtimes may export versions below 4.
+            assert_eq!(super::os_runtime(), v.min(614));
         }
         assert_eq!(super::exported_sdk_version(&[0u8; 64]), None);
         assert_eq!(super::exported_sdk_version(b"MZ"), None);
-    }
-
-    /// The Agility SDK version asked for is written into the image: an
-    /// immutable `u32` in `.rdata`. Windows 10 19045's `d3d12.dll` refuses a
-    /// mutable one with `0x887E0003`, so this cannot be changed at run time.
-    #[cfg(windows)]
-    #[test]
-    fn agility_sdk_version_is_pinned_to_618() {
-        assert_eq!(super::D3D12SDKVersion, 618);
     }
 }

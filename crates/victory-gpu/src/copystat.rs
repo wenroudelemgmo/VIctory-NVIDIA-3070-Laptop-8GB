@@ -134,6 +134,10 @@ pub(crate) enum C {
     GroupsEndWrites,
     GroupsBeginWrites,
     GroupsOther,
+    /// Root views bound as the list bound them before, and looked up
+    /// (`draw.rs` `State::root_view`, `VICTORY_ROOT_SAME`).
+    RootSameHit,
+    RootSameMiss,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -162,50 +166,7 @@ fn bank() -> usize {
     .unwrap_or(0)
 }
 
-/// Whether the detailed timings, maps and allocator counts are kept
-/// (`VICTORY_COPYSTAT=0` turns them off: the maps and the per-allocation
-/// atomics cost the submitting thread time, and a diagnostics build that
-/// is only being profiled for the frame does not need them).
-///
-/// The raw environment query is also safe to call from the allocator (no heap
-/// allocations, no `OnceLock` re-entrancy).
-pub(crate) fn on() -> bool {
-    use std::sync::atomic::AtomicU8;
-    // 0 = uninitialized, 1 = off, 2 = on
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    match STATE.load(Relaxed) {
-        2 => return true,
-        1 => return false,
-        _ => {}
-    }
-    #[cfg(windows)]
-    let enabled = {
-        unsafe extern "system" {
-            fn GetEnvironmentVariableW(
-                lp_name: *const u16,
-                lp_buffer: *mut u16,
-                n_size: u32,
-            ) -> u32;
-        }
-        const NAME: [u16; 17] = [
-            b'V' as u16, b'I' as u16, b'C' as u16, b'T' as u16, b'O' as u16, b'R' as u16, b'Y' as u16, b'_' as u16,
-            b'C' as u16, b'O' as u16, b'P' as u16, b'Y' as u16, b'S' as u16, b'T' as u16, b'A' as u16, b'T' as u16, 0,
-        ];
-        let mut buf = [0u16; 8];
-        // SAFETY: valid NUL-terminated UTF-16 name and stack output buffer; does not allocate.
-        let n = unsafe { GetEnvironmentVariableW(NAME.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-        !(n == 1 && buf[0] == b'0' as u16)
-    };
-    #[cfg(not(windows))]
-    let enabled = true;
-    STATE.store(if enabled { 2 } else { 1 }, Relaxed);
-    enabled
-}
-
 pub(crate) fn add(c: C, n: u64) {
-    if !on() {
-        return;
-    }
     COUNT[bank()].0[c as usize].fetch_add(n, Relaxed);
 }
 
@@ -242,9 +203,6 @@ static WHOLE: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(No
 /// `len` bytes at `src`, memory that is not watched, were copied whole in
 /// `us`.
 pub(crate) fn whole(src: usize, len: usize, us: u64) {
-    if !on() {
-        return;
-    }
     add(C::WholeUs, us);
     let mut map = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
@@ -268,9 +226,6 @@ static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex
 /// A command took `ms` on the card (timing run). `op` is its note: the
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
-    if !on() {
-        return;
-    }
     let us = (ms * 1e3) as u64;
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
     let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
@@ -294,9 +249,6 @@ fn command_key(op: &str) -> String {
 /// The card was waited for `us` for a submission; `what` names it if it is
 /// the longest since the last line.
 pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
-    if !on() {
-        return;
-    }
     let (n, t) = match us {
         0..2_000 => (C::CardUnder2, C::CardUnder2Us),
         2_000..8_000 => (C::Card2To8, C::Card2To8Us),
@@ -354,9 +306,6 @@ static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new
 /// `len` bytes at `src` were compared after a submission and `written` of
 /// them put back into title memory.
 pub(crate) fn compared(src: usize, len: usize, written: usize) {
-    if !on() {
-        return;
-    }
     let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
     e.0 += 1;
@@ -365,9 +314,6 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
 
 /// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
 pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
-    if !on() {
-        return;
-    }
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)
@@ -485,7 +431,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { std::alloc::System.alloc(layout) };
-        if !at.is_null() && on() {
+        if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
         }
@@ -495,7 +441,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
-        if !at.is_null() && on() {
+        if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
         }
@@ -503,10 +449,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
-        if on() {
-            own(layout.size(), false);
-            big(at, layout.size(), false);
-        }
+        own(layout.size(), false);
+        big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
         unsafe { std::alloc::System.dealloc(at, layout) };
     }
@@ -514,7 +458,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
-        if !moved.is_null() && on() {
+        if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);
             big(at, layout.size(), false);
@@ -898,23 +842,6 @@ fn log_memory() {
             mb(block_bytes)
         );
     }
-    {
-        // The block order the sweep evicts by (`VICTORY_EVICT_ORDER=block`):
-        // standalone copies first, then the emptiest pool blocks.
-        let evict = crate::resource::eviction_counts();
-        let block_mib = crate::pool::block_bytes() >> 20;
-        tracing::info!(
-            "eviction since the start: {} host copies let go under host pressure ({:.0} MB), {} made again ({:.0} MB), {} copies let go though table slots showed them ({:.0} MB), {} of those back within two seconds; a block is {} MB",
-            evict[0],
-            mb(evict[1]),
-            evict[2],
-            mb(evict[3]),
-            evict[4],
-            mb(evict[5]),
-            evict[6],
-            block_mib
-        );
-    }
     }
     let targets = crate::resource::targets_census();
     let [targets_made, targets_released] = crate::resource::TARGET_TEXTURES.each_ref().map(|n| n.load(Relaxed));
@@ -1157,9 +1084,6 @@ pub(crate) fn recorded(started: std::time::Instant) {
     let took = started.elapsed();
     let ns = took.as_nanos() as u64;
     crate::timeline::called(took);
-    if !on() {
-        return;
-    }
     add(C::RecordCalls, 1);
     add(C::RecordNs, ns);
     if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
@@ -1186,9 +1110,6 @@ pub(crate) fn recorded(started: std::time::Instant) {
 /// A submission is called on this thread (before it waits for the
 /// submission lock).
 pub(crate) fn submission_begins() {
-    if !on() {
-        return;
-    }
     let now = now_us();
     INSIDE.fetch_add(1, Relaxed);
     if !SUBMITTED_SINCE.load(Relaxed) && !SUBMITTED_SINCE.swap(true, Relaxed) {
@@ -1210,9 +1131,6 @@ pub(crate) fn submission_begins() {
 /// The submission returns; it waited `lock` microseconds for the
 /// submission lock.
 pub(crate) fn submission_ends(lock: u64) {
-    if !on() {
-        return;
-    }
     let now = now_us();
     INSIDE.fetch_sub(1, Relaxed);
     SUBMITTED_AT.store(now, Relaxed);
@@ -1246,17 +1164,11 @@ pub(crate) fn phase() -> u32 {
 
 /// The title calls its present (before our own copy to the window runs).
 pub(crate) fn present_begins() {
-    if !on() {
-        return;
-    }
     add(C::TailUs, now_us().saturating_sub(SUBMITTED_AT.load(Relaxed)));
 }
 
 /// A frame was presented.
 pub(crate) fn presented() {
-    if !on() {
-        return;
-    }
     add(C::Frames, 1);
     PRESENTED_AT.store(now_us(), Relaxed);
     RECORDED_SINCE.store(false, Relaxed);
@@ -1283,9 +1195,6 @@ fn page_faults() -> u64 {
 /// second or more: a 4 s frame after an unlogged 4 s frame showed two
 /// frames' counts as one's).
 pub(crate) fn log(frames: f64) {
-    if !on() {
-        return;
-    }
     let counted = taken(C::Frames as usize);
     let frames = if counted > 0 { counted as f64 } else { frames };
     static FAULTS: AtomicU64 = AtomicU64::new(0);
@@ -1506,6 +1415,11 @@ pub(crate) fn log(frames: f64) {
         c[C::GroupsEndWrites as usize],
         c[C::GroupsBeginWrites as usize],
         c[C::GroupsOther as usize]
+    );
+    tracing::info!(
+        "  root views, per frame: {:.0} bound as the list bound them before, {:.0} looked up (VICTORY_ROOT_SAME)",
+        c[C::RootSameHit as usize],
+        c[C::RootSameMiss as usize]
     );
     let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();

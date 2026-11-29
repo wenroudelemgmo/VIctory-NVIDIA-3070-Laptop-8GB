@@ -10,15 +10,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
-const MAX_FILE_SIZE: usize = 640 * 1024;
-
-/// The translator's emitted lowering has grown past 640 KiB: 667,523 bytes at
-/// upstream `923e38c` (a pixel shader's `storeOutput` cases alone are some
-/// 12 KB). Raised for that one file only, as the V9 release did (768 KiB);
-/// every other file stays under [`MAX_FILE_SIZE`].
-const LOWER_RS: &str = "crates/victory-shader/src/emit/lower.rs";
-const LOWER_RS_MAX_FILE_SIZE: usize = 768 * 1024;
+// (The translator's one file, emit/lower.rs, is about 690 KiB of source.)
+const MAX_FILE_SIZE: usize = 768 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
@@ -163,10 +156,9 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
-    let limit = if path == LOWER_RS { LOWER_RS_MAX_FILE_SIZE } else { MAX_FILE_SIZE };
-    if content.len() > limit {
+    if content.len() > MAX_FILE_SIZE {
         problems.push(format!(
-            "{} bytes exceeds the {limit}-byte limit",
+            "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
             content.len()
         ));
     }

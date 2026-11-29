@@ -106,8 +106,6 @@ pub(super) struct Front {
     submitted: bool,
     /// Calls are translated here, at the call ([`in_order`]).
     here: bool,
-    /// Where in `words` the call [`Self::put`] wrote last begins.
-    last: Option<usize>,
 }
 
 impl Drop for Front {
@@ -126,7 +124,6 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
-        self.last = None;
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -177,7 +174,6 @@ impl Front {
     fn run_here(&mut self) {
         let Some(recording) = &self.recording else { return };
         let words = std::mem::take(&mut self.words);
-        self.last = None;
         let draw = words.first().is_some_and(|&w| {
             let op = w & 0xffff;
             op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 || op == Plain::EXECUTE_INDIRECT as u64
@@ -191,11 +187,6 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        if coalesce() && repeats(&self.words, self.last, op, args) {
-            REPEATS.fetch_add(1, Relaxed);
-            return;
-        }
-        self.last = Some(self.words.len());
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.here {
@@ -211,7 +202,6 @@ impl Front {
             return;
         }
         let at = self.words.len();
-        self.last = None;
         self.words.push(0);
         self.words.extend_from_slice(args);
         for blob in blobs {
@@ -238,7 +228,6 @@ impl Front {
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
-        self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
@@ -517,7 +506,7 @@ pub(crate) fn line(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={}); repeated state calls left out {:.0}",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={})",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -526,8 +515,7 @@ pub(crate) fn line(frames: f64) {
         s[4],
         s[4] * frames,
         s[5] / 1000.0,
-        in_order(),
-        REPEATS.swap(0, Relaxed) as f64 / frames
+        in_order()
     );
 }
 
@@ -561,31 +549,6 @@ impl Word for f32 {
     fn unword(w: u64) -> Self {
         f32::from_bits(w as u32)
     }
-}
-
-/// Whether a state call written again right after itself is left out of the
-/// stream (`VICTORY_THIN_COALESCE=1`, off by default).
-fn coalesce() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_COALESCE").is_some_and(|v| v == "1"))
-}
-
-/// Calls left out as repeats since the last line of the log.
-static REPEATS: AtomicU64 = AtomicU64::new(0);
-
-/// Whether the call `op` with `args` is the one that begins at `last` in
-/// `words` once more, with nothing written since, and run twice in a row it
-/// does what it does run once: true of the plain ops up to `SET_PIPELINE`
-/// (root arguments, the pipeline, topology, stencil reference, depth
-/// bounds). Draws, dispatches, copies, writes and waits behind them do their
-/// work each time and are never left out.
-fn repeats(words: &[u64], last: Option<usize>, op: u64, args: &[u64]) -> bool {
-    op <= Plain::SET_PIPELINE as u64
-        && last.is_some_and(|at| {
-            words.len() == at + 1 + args.len()
-                && words[at] == op | (args.len() as u64) << 16
-                && words[at + 1..] == *args
-        })
 }
 
 /// The methods whose arguments are all plain values: the one the title calls,
@@ -644,6 +607,7 @@ plain! {
     WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
+    SAMPLE_MASK sample_mask = super::sample_mask_x, (mask: u64);
 }
 
 const fn after(n: u64) -> u64 {
@@ -766,26 +730,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    if count > 0 && crate::host::place::narrow_groups() {
-        match super::pack_barrier_groups(count, groups) {
-            super::PackedGroups::Skip => {
-                crate::host::place::NARROW_STATS[1].fetch_add(1, Relaxed);
-                // Keep a zero-item marker so replay still invokes `state.synced()`.
-                front(this).put(BARRIER_GROUPS, &[1u64 << 63]);
-                return;
-            }
-            super::PackedGroups::Narrow(items) => {
-                front(this).put_with(
-                    BARRIER_GROUPS,
-                    &[u64::from(items.len() as u32) | (1u64 << 63)],
-                    &[bytes_of(items.as_ptr(), items.len())],
-                );
-                return;
-            }
-            super::PackedGroups::Global => {}
-        }
-    }
+extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
@@ -966,13 +911,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => {
-                if w[0] & (1u64 << 63) != 0 {
-                    super::replay_narrow_barrier_groups(list, (w[0] & 0xFFFF_FFFF) as usize, at_or(w, 1));
-                } else {
-                    super::barrier_groups(list, n as u32, std::ptr::null());
-                }
-            }
+            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -1049,6 +988,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         i += 1;
     }
     if newer {
+        f[142] = sample_mask as *const ();
         f[146] = barrier_groups as *const ();
         f[148] = allocate_upload as *const ();
     }
@@ -1107,81 +1047,6 @@ const MINE: [(usize, *const ()); 50] = [
     (130, sync as *const ()),
     (137, list_reset_x as *const ()),
 ];
-
-#[cfg(test)]
-mod repeat_tests {
-    use super::{CLOSE, Plain, repeats};
-
-    /// A stream holding one call, and where it begins (behind another word).
-    fn written(op: u64, args: &[u64]) -> (Vec<u64>, Option<usize>) {
-        let mut words = vec![7, op | (args.len() as u64) << 16];
-        words.extend_from_slice(args);
-        (words, Some(1))
-    }
-
-    fn after(first: (u64, &[u64]), op: u64, args: &[u64]) -> bool {
-        let (words, last) = written(first.0, first.1);
-        repeats(&words, last, op, args)
-    }
-
-    #[test]
-    fn a_state_call_written_again_is_a_repeat() {
-        let pipeline = Plain::SET_PIPELINE as u64;
-        let table = Plain::GRAPHICS_TABLE as u64;
-        assert!(after((pipeline, &[0x1000]), pipeline, &[0x1000]));
-        assert!(after((table, &[2, 0x5000]), table, &[2, 0x5000]));
-    }
-
-    #[test]
-    fn another_call_or_other_words_are_not() {
-        let table = Plain::GRAPHICS_TABLE as u64;
-        assert!(!after((table, &[2, 0x5000]), table, &[2, 0x5008]));
-        assert!(!after(
-            (table, &[2, 0x5000]),
-            Plain::COMPUTE_TABLE as u64,
-            &[2, 0x5000]
-        ));
-        // The words that end a call are not taken for a call: a draw whose
-        // base vertex is 4 and first instance 0 (TOPOLOGY's number), then
-        // topology 4.
-        let draw = Plain::DRAW_INDEXED as u64;
-        assert!(!after(
-            (draw, &[36, 1, 0, 4, 0]),
-            Plain::TOPOLOGY as u64,
-            &[4]
-        ));
-        // A constant at the offset that is CLOSE's number, then the close.
-        assert!(!after(
-            (Plain::COMPUTE_CONSTANT as u64, &[0, 7, CLOSE]),
-            CLOSE,
-            &[]
-        ));
-    }
-
-    #[test]
-    fn work_is_done_each_time() {
-        for op in [
-            Plain::DRAW,
-            Plain::DISPATCH,
-            Plain::COPY_RESOURCE,
-            Plain::WRITE32,
-            Plain::SYNC,
-        ] {
-            let op = op as u64;
-            assert!(!after((op, &[1, 1, 1]), op, &[1, 1, 1]));
-        }
-        assert!(!after((CLOSE, &[]), CLOSE, &[]));
-    }
-
-    #[test]
-    fn nothing_may_be_written_between() {
-        let table = Plain::GRAPHICS_TABLE as u64;
-        let (mut words, last) = written(table, &[2, 0x5000]);
-        words.push(0);
-        assert!(!repeats(&words, last, table, &[2, 0x5000]));
-        assert!(!repeats(&words, None, table, &[2, 0x5000]));
-    }
-}
 
 #[cfg(test)]
 mod tests {

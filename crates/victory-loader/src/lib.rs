@@ -24,10 +24,14 @@
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+/// Engine-level graphics settings of the title (`VICTORY_LOD_SCALE` and others).
+pub mod engine;
 pub mod frame_rate;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
+/// Byte-verified, all-or-nothing patches of the title image ([`engine`]).
+pub mod site_patch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]

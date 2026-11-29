@@ -78,10 +78,6 @@ debug = "line-tables-only"
 [profile.diag]
 inherits = "release"
 
-# The shipped build: `release` with thin LTO across crates and one codegen
-# unit per crate, which the launcher's `V11-release` and `V11-diag` builds
-# use (`--profile release-native`). It costs build time and buys the
-# cross-crate inlining the per-frame paths want (ported from V10-A).
 [profile.release-native]
 inherits = "release"
 lto = "thin"
