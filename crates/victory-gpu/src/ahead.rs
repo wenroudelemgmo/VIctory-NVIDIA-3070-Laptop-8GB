@@ -16,6 +16,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -24,19 +25,6 @@ pub(crate) const SIZE: u64 = 1 << 16;
 
 /// Kept in store once the first lot is made.
 const KEPT: usize = 1024;
-/// Warm floor kept in [`SHARED`] under host memory pressure when plenty of
-/// physical RAM is free (`crate::host::keeps_under_pressure`, 16 MiB).
-const SHARED_PRESSURE_FLOOR: usize = 256;
-/// VRAM budget percentage up to which [`CARD`] refills.
-const CARD_FILL_PERCENT: u128 = 70;
-/// VRAM budget percentage at or above which idle [`CARD`] buffers are
-/// reclaimed, leaving a 15-point hysteresis band above [`CARD_FILL_PERCENT`].
-const CARD_TRIM_PERCENT: u128 = 85;
-/// Initial and maximum backoff after a failed pre-allocation in [`fill`].
-const FAIL_BACKOFF_START_MS: u64 = 100;
-const FAIL_BACKOFF_MAX_MS: u64 = 1_000;
-/// Pause while host memory is pressured or commit headroom is critical.
-const PRESSURE_PAUSE_MS: u64 = 200;
 
 /// A buffer the CPU maps, and where.
 struct Shared(ID3D12Resource, usize);
@@ -60,7 +48,15 @@ static TAKEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 fn first() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096).min(16384)
+        // A fraction on a small host: these are L0 buffers, and with under
+        // 24 GiB of RAM the L0 caches of ours add up past the 8 GiB Windows
+        // gives the card (issue #1520). A switch decides as before.
+        crate::residency::scaled_default(
+            std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<u64>().ok()),
+            512,
+            4096,
+        )
+        .min(16384) as usize
     })
 }
 
@@ -114,118 +110,78 @@ pub(crate) fn card() -> Option<ID3D12Resource> {
     Some(made.0)
 }
 
-fn card_has_room(memory: Option<[u64; 4]>) -> bool {
-    memory.is_none_or(|[budget, used, ..]| {
-        budget > 0 && u128::from(used.saturating_add(SIZE)) * 100 <= u128::from(budget) * CARD_FILL_PERCENT
-    })
+// Opt-in: only idle, never-issued buffers are affected. The original path is unchanged.
+fn adaptive() -> bool {
+    std::env::var_os("VICTORY_LOWSPEC_ADAPTIVE").is_some_and(|v| v == "1")
 }
 
-fn card_trim_limit(memory: Option<[u64; 4]>, critical: bool) -> Option<usize> {
-    if critical {
-        return Some(0);
-    }
-    let tight = memory.is_some_and(|[budget, used, ..]| {
-        budget > 0 && u128::from(used) * 100 >= u128::from(budget) * CARD_TRIM_PERCENT
-    });
-    tight.then_some(0)
-}
+const GIB: u64 = 1 << 30;
 
-fn shared_trim_limit(pressured: bool, critical: bool, keeps_under_pressure: bool) -> Option<usize> {
-    if critical {
-        Some(0)
-    } else if pressured {
-        Some(if keeps_under_pressure { SHARED_PRESSURE_FLOOR } else { 0 })
+fn ram_pressure(was: bool, physical: u64, commit_free: u64) -> bool {
+    if was {
+        physical < 3 * GIB || commit_free < 2 * GIB
     } else {
-        None
+        physical < 2 * GIB || commit_free < GIB
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FillEvent {
-    /// Host memory is pressured or commit headroom is critical (including the
-    /// 500 ms `residency::allocation_error` window after an OOM).
-    PressurePause,
-    /// Neither store needs more buffers right now.
-    Idle,
-    /// Allocation attempt succeeded.
-    Allocated,
-    /// Allocation attempt failed while the device is still live.
-    Failed,
+fn card_pressure(was: bool, budget: u64, used: u64) -> bool {
+    budget == 0 || used >= budget / 100 * if was { 65 } else { 80 }
 }
 
-/// Updates `backoff_ms` and returns `(next_backoff_ms, sleep_ms)` for a step
-/// of [`fill`]. `PressurePause` preserves `backoff_ms` so sustained OOMs still
-/// escalate `100 -> 200 -> 400 -> 800 -> 1000 ms` across intervening 500 ms
-/// `critical_commit()` windows; only `Allocated` or `Idle` resets it to `0`.
-fn step_backoff_ms(current_ms: u64, event: FillEvent) -> (u64, u64) {
-    match event {
-        FillEvent::PressurePause => (current_ms, PRESSURE_PAUSE_MS.max(current_ms)),
-        FillEvent::Idle | FillEvent::Allocated => (0, 0),
-        FillEvent::Failed => {
-            let next = if current_ms == 0 {
-                FAIL_BACKOFF_START_MS
-            } else {
-                current_ms.saturating_mul(2).min(FAIL_BACKOFF_MAX_MS)
-            };
-            (next, next)
-        }
-    }
-}
-
-fn trim_vec<T>(store: &Mutex<Vec<T>>, keep: usize) -> usize {
-    let dropped: Vec<T> = {
-        let mut vec = store.lock().unwrap_or_else(|e| e.into_inner());
-        if vec.len() <= keep {
-            return 0;
-        }
-        vec.drain(keep..).collect()
+fn system_commit_free() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let mut info = PERFORMANCE_INFORMATION {
+        cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
     };
-    let count = dropped.len();
-    // Drop COM resources outside the store mutex.
-    drop(dropped);
-    count
+    // SAFETY: the structure and length describe writable storage.
+    if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } == 0 {
+        return None;
+    }
+    Some((info.CommitLimit.saturating_sub(info.CommitTotal) as u64).saturating_mul(info.PageSize as u64))
 }
 
-/// Releases idle pre-allocated buffers when VRAM or host memory is tight.
-/// Called by the once-per-second host sweep.
-pub(crate) fn trim(memory: Option<[u64; 4]>) {
-    if first() == 0 {
-        return;
-    }
-    let critical = crate::residency::critical_commit();
-    let pressured = crate::residency::pressured();
-    let keeps = crate::host::keeps_under_pressure();
-    let freed_shared = shared_trim_limit(pressured, critical, keeps).map_or(0, |keep| trim_vec(&SHARED, keep));
-    let freed_card = card_trim_limit(memory, critical).map_or(0, |keep| trim_vec(&CARD, keep));
-    if freed_shared > 0 || freed_card > 0 {
-        tracing::info!(
-            freed_shared,
-            freed_card,
-            freed_shared_mb = (freed_shared as u64 * SIZE) >> 20,
-            freed_card_mb = (freed_card as u64 * SIZE) >> 20,
-            pressured,
-            critical,
-            "reclaimed idle 64 KiB ahead buffers"
-        );
-    }
+fn trim_idle<T>(pool: &Mutex<Vec<T>>, keep: usize) {
+    let gone = {
+        let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let keep = keep.min(pool.len());
+        pool.split_off(keep)
+    };
+    // Release COM resources outside the lock. These have never been handed to a title list.
+    drop(gone);
 }
 
-/// Releases all idle pre-allocated buffers (hard flush or device removal).
-pub(crate) fn drop_all() {
-    let freed_shared = trim_vec(&SHARED, 0);
-    let freed_card = trim_vec(&CARD, 0);
-    if freed_shared > 0 || freed_card > 0 {
-        tracing::info!(
-            freed_shared,
-            freed_card,
-            freed_shared_mb = (freed_shared as u64 * SIZE) >> 20,
-            freed_card_mb = (freed_card as u64 * SIZE) >> 20,
-            "dropped all idle 64 KiB ahead buffers"
-        );
+/// A buffer of [`SIZE`] in the card's memory, if [`CARD_WANTED`] is already set and one is
+/// in store. Never starts [`fill`], so tools like `victory warm` do not spawn it.
+pub(crate) fn card_if_ready() -> Option<ID3D12Resource> {
+    if first() == 0 || !CARD_WANTED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let made = CARD.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
+    TAKEN[1].fetch_add(1, Ordering::Relaxed);
+    Some(made.0)
+}
+
+// A failing speculative allocation must not turn the refill worker into a
+// tight retry loop. Keep the CPU-visible and card-local lanes independent.
+const RETRY_DELAY: Duration = Duration::from_millis(50);
+
+#[derive(Default)]
+struct RetryGate(Option<Instant>);
+
+impl RetryGate {
+    fn ready(&self, needed: bool, now: Instant) -> bool {
+        needed && self.0.is_none_or(|at| now >= at)
+    }
+
+    fn completed(&mut self, now: Instant, success: bool) {
+        self.0 = if success { None } else { Some(now + RETRY_DELAY) };
     }
 }
 
 fn fill() {
+    crate::cores::keep_off_the_frames_cores("victory-ahead");
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
@@ -247,23 +203,48 @@ fn fill() {
     let began = std::time::Instant::now();
     let mut want = first();
     let mut said = false;
-    let mut backoff_ms = 0u64;
+    let adaptive = adaptive();
+    let mut ram_high = false;
+    let mut card_high = false;
+    let mut sampled = None::<std::time::Instant>;
+    let mut shared_retry = RetryGate::default();
+    let mut card_retry = RetryGate::default();
     loop {
-        if crate::residency::pressured() || crate::residency::critical_commit() {
-            let (next, sleep_ms) = step_backoff_ms(backoff_ms, FillEvent::PressurePause);
-            backoff_ms = next;
-            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
-            continue;
+        if adaptive && sampled.is_none_or(|t| t.elapsed().as_secs() >= 1) {
+            let physical = crate::host::available_physical_ram();
+            let commit = system_commit_free();
+            let memory = host.video_memory();
+            let next_ram = match (physical, commit) {
+                (Some(p), Some(c)) => ram_pressure(ram_high, p, c),
+                _ => true,
+            };
+            let next_card = memory.is_none_or(|[budget, used, ..]| card_pressure(card_high, budget, used));
+            if sampled.is_none() || next_ram != ram_high || next_card != card_high {
+                tracing::info!(?physical, ?commit, ?memory, ram_pressure = next_ram, card_pressure = next_card,
+                    "lowspec ahead pool pressure (bytes)");
+            }
+            ram_high = next_ram;
+            card_high = next_card;
+            if ram_high {
+                trim_idle(&SHARED, 0);
+            }
+            if ram_high || card_high {
+                trim_idle(&CARD, 0);
+            }
+            sampled = Some(std::time::Instant::now());
         }
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
-        let card_room = card_wanted && card_has_room(host.video_memory());
-        let (more_shared, more_card) = (shared < want, card < want && card_room);
+        let card_room = card_wanted
+            && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
+        let (more_shared, more_card) = (
+            shared < want && !ram_high,
+            card < want && card_room && !ram_high && !card_high,
+        );
         if !more_shared && !more_card {
-            (backoff_ms, _) = step_backoff_ms(backoff_ms, FillEvent::Idle);
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
                 said = true;
                 tracing::info!(
@@ -282,35 +263,43 @@ fn fill() {
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
             continue;
         }
-        let mut failed = false;
-        if more_shared {
-            match host.shared_buffer_now(SIZE) {
-                Some((buffer, data)) => {
-                    SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
-                }
-                None => failed = true,
+        // Under host memory pressure the store fills no further: what is made
+        // sits in L0 whole, and filling it under pressure helped a 16 GB PC's
+        // commit reach its cap in ~95 s of world load (issue #1520). What is
+        // there keeps being served; the loop comes back once the pressure is
+        // gone.
+        if crate::residency::pressured() || crate::residency::critical_commit() {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            continue;
+        }
+        let try_shared = shared_retry.ready(more_shared, Instant::now());
+        if try_shared {
+            let made = host.shared_buffer_now(SIZE);
+            shared_retry.completed(Instant::now(), made.is_some());
+            if let Some((buffer, data)) = made {
+                SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
             }
         }
-        if more_card && !failed {
-            match host.uav_buffer(SIZE) {
-                Some(buffer) => {
-                    CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
-                }
-                None => failed = true,
+        let try_card = card_retry.ready(more_card, Instant::now());
+        if try_card {
+            let made = host.uav_buffer_now(SIZE);
+            card_retry.completed(Instant::now(), made.is_some());
+            if let Some(buffer) = made {
+                CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
             }
         }
-        if failed {
-            // SAFETY: plain query on a live D3D12 device.
-            if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
-                drop_all();
-                tracing::info!("buffers of 64 KiB made ahead stopped: host device removed");
-                return;
+        if !try_shared && !try_card {
+            // Work is wanted, but every eligible lane is cooling down.
+            // Sleep instead of polling memory budgets and locks in a spin.
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if adaptive {
+            // Back off if allocation fails rather than repeatedly hammering the driver.
+            let shared_now = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
+            let card_now = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
+            if shared_now <= shared && card_now <= card {
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            let (next, sleep_ms) = step_backoff_ms(backoff_ms, FillEvent::Failed);
-            backoff_ms = next;
-            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
-        } else {
-            (backoff_ms, _) = step_backoff_ms(backoff_ms, FillEvent::Allocated);
         }
     }
 }
@@ -320,154 +309,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn card_room_and_trim_leave_a_hysteresis_band() {
-        const BUDGET: u64 = 5000 << 20;
-        let fill_edge = (BUDGET * CARD_FILL_PERCENT as u64) / 100;
-        let trim_edge = (BUDGET * CARD_TRIM_PERCENT as u64) / 100;
-
-        // Below 70%: refill allowed, no trim.
-        assert!(card_has_room(Some([BUDGET, fill_edge - SIZE, 0, 0])));
-        assert_eq!(card_trim_limit(Some([BUDGET, fill_edge - SIZE, 0, 0]), false), None);
-
-        // Just past 70% up to below 85%: stop refilling, do not trim yet.
-        assert!(!card_has_room(Some([BUDGET, fill_edge - SIZE + 1, 0, 0])));
-        assert_eq!(card_trim_limit(Some([BUDGET, fill_edge + (100 << 20), 0, 0]), false), None);
-        assert_eq!(card_trim_limit(Some([BUDGET, trim_edge - 1, 0, 0]), false), None);
-
-        // At or above 85% (and over budget): reclaim all idle VRAM buffers.
-        assert!(!card_has_room(Some([BUDGET, trim_edge, 0, 0])));
-        assert_eq!(card_trim_limit(Some([BUDGET, trim_edge, 0, 0]), false), Some(0));
-        assert_eq!(card_trim_limit(Some([BUDGET, BUDGET + (300 << 20), 0, 0]), false), Some(0));
-
-        // Critical commit/OOM reclaims even when VRAM looks low or unknown.
-        assert_eq!(card_trim_limit(Some([BUDGET, 500 << 20, 0, 0]), true), Some(0));
-        assert_eq!(card_trim_limit(None, true), Some(0));
-
-        // Zero budget refuses refill; missing DXGI stats on a live device still allow refill.
-        assert!(!card_has_room(Some([0, 0, 0, 0])));
-        assert_eq!(card_trim_limit(Some([0, 0, 0, 0]), false), None);
-        assert!(card_has_room(None));
-        assert_eq!(card_trim_limit(None, false), None);
+    fn ram_pressure_has_hysteresis() {
+        assert!(ram_pressure(false, GIB, 4 * GIB));
+        assert!(ram_pressure(false, 4 * GIB, GIB - 1));
+        assert!(ram_pressure(true, 2 * GIB, 3 * GIB));
+        assert!(!ram_pressure(true, 3 * GIB, 2 * GIB));
+        assert!(!ram_pressure(false, 2 * GIB, GIB));
     }
 
     #[test]
-    fn shared_trim_tracks_pressure_physical_ram_and_critical_commit() {
-        assert_eq!(shared_trim_limit(false, false, false), None);
-        assert_eq!(shared_trim_limit(false, false, true), None);
-        assert_eq!(shared_trim_limit(true, false, true), Some(SHARED_PRESSURE_FLOOR));
-        assert_eq!(shared_trim_limit(true, false, false), Some(0));
-        assert_eq!(shared_trim_limit(false, true, true), Some(0));
-        assert_eq!(shared_trim_limit(true, true, true), Some(0));
-        assert_eq!(shared_trim_limit(true, true, false), Some(0));
+    fn card_pressure_has_hysteresis() {
+        assert!(card_pressure(false, 1000, 800));
+        assert!(card_pressure(true, 1000, 700));
+        assert!(!card_pressure(true, 1000, 649));
+        assert!(card_pressure(false, 0, 0));
     }
 
     #[test]
-    fn allocation_failure_backoff_doubles_to_cap_and_resets_on_success() {
-        let mut backoff = 0;
-        let mut seen = Vec::new();
-        for _ in 0..6 {
-            let (next, sleep) = step_backoff_ms(backoff, FillEvent::Failed);
-            assert_eq!(next, sleep);
-            backoff = next;
-            seen.push(backoff);
+    fn only_idle_pool_is_trimmed() {
+        let pool = Mutex::new(vec![1, 2, 3]);
+        trim_idle(&pool, 1);
+        assert_eq!(*pool.lock().unwrap(), vec![1]);
+        trim_idle(&pool, 0);
+        assert!(pool.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+
+    #[test]
+    fn card_if_ready_stays_inert_without_starting_ahead_thread() {
+        if !CARD_WANTED.load(Ordering::Relaxed) {
+            assert!(card_if_ready().is_none());
+            assert!(!CARD_WANTED.load(Ordering::Relaxed));
         }
-        assert_eq!(seen, [100, 200, 400, 800, 1_000, 1_000]);
-        assert_eq!(step_backoff_ms(backoff, FillEvent::Allocated), (0, 0));
-        assert_eq!(step_backoff_ms(backoff, FillEvent::Idle), (0, 0));
     }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
 
     #[test]
-    fn sustained_oom_escalates_across_critical_commit_pauses_and_resets_on_recovery() {
-        // Without prior failure, a pressure pause sleeps PRESSURE_PAUSE_MS and keeps backoff at 0.
-        assert_eq!(step_backoff_ms(0, FillEvent::PressurePause), (0, PRESSURE_PAUSE_MS));
-
-        // Simulate repeated OOM failures interspersed with 500 ms `critical_commit()` pauses:
-        // backoff must still climb 100 -> 200 -> 400 -> 800 -> 1000 ms rather than resetting.
-        let mut backoff = 0;
-        let mut failure_sleeps = Vec::new();
-        let mut pause_sleeps = Vec::new();
-        for _ in 0..6 {
-            let (next, fail_sleep) = step_backoff_ms(backoff, FillEvent::Failed);
-            backoff = next;
-            failure_sleeps.push(fail_sleep);
-
-            // Two pressure-pause iterations during the 500 ms OOM window preserve `backoff`.
-            for _ in 0..2 {
-                let (kept, pause_sleep) = step_backoff_ms(backoff, FillEvent::PressurePause);
-                assert_eq!(kept, backoff);
-                backoff = kept;
-                pause_sleeps.push(pause_sleep);
+    fn failed_refills_are_rate_limited_and_success_clears_the_gate() {
+        let start = Instant::now();
+        let mut gate = RetryGate::default();
+        let mut calls = 0;
+        // Deterministic virtual time; no sleeps or GPU needed.
+        for ms in 0..1000 {
+            let now = start + Duration::from_millis(ms);
+            if gate.ready(true, now) {
+                calls += 1;
+                gate.completed(now, false);
             }
         }
-        assert_eq!(failure_sleeps, [100, 200, 400, 800, 1_000, 1_000]);
-        assert_eq!(
-            pause_sleeps,
-            [200, 200, 200, 200, 400, 400, 800, 800, 1_000, 1_000, 1_000, 1_000]
-        );
-
-        // Once memory recovers and an allocation succeeds, backoff resets immediately.
-        assert_eq!(step_backoff_ms(backoff, FillEvent::Allocated), (0, 0));
+        assert_eq!(calls, 20);
+        let now = start + Duration::from_secs(1);
+        assert!(gate.ready(true, now));
+        gate.completed(now, true);
+        assert!(gate.ready(true, now));
+        assert!(!gate.ready(false, now));
     }
 
     #[test]
-    fn trim_vec_reclaims_excess_and_drops_outside_the_lock() {
-        use std::sync::Arc;
-
-        struct Probe {
-            store: Arc<Mutex<Vec<Probe>>>,
-            dropped_unlocked: Arc<AtomicUsize>,
+    fn failing_one_refill_lane_does_not_throttle_the_other() {
+        let start = Instant::now();
+        let mut shared = RetryGate::default();
+        let mut card = RetryGate::default();
+        shared.completed(start, false);
+        let before = start + RETRY_DELAY - Duration::from_millis(1);
+        assert!(!shared.ready(true, before));
+        for _ in 0..400 {
+            assert!(card.ready(true, before));
+            card.completed(before, true);
         }
-
-        impl Drop for Probe {
-            fn drop(&mut self) {
-                assert!(self.store.try_lock().is_ok(), "reclaimed buffer dropped while store mutex was held");
-                self.dropped_unlocked.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        let store = Arc::new(Mutex::new(Vec::new()));
-        let dropped_unlocked = Arc::new(AtomicUsize::new(0));
-        {
-            let mut vec = store.lock().unwrap();
-            for _ in 0..10 {
-                vec.push(Probe { store: Arc::clone(&store), dropped_unlocked: Arc::clone(&dropped_unlocked) });
-            }
-        }
-
-        assert_eq!(trim_vec(&store, 12), 0);
-        assert_eq!(store.lock().unwrap().len(), 10);
-        assert_eq!(dropped_unlocked.load(Ordering::Relaxed), 0);
-
-        assert_eq!(trim_vec(&store, 4), 6);
-        assert_eq!(store.lock().unwrap().len(), 4);
-        assert_eq!(dropped_unlocked.load(Ordering::Relaxed), 6);
-
-        assert_eq!(trim_vec(&store, 0), 4);
-        assert_eq!(store.lock().unwrap().len(), 0);
-        assert_eq!(dropped_unlocked.load(Ordering::Relaxed), 10);
-    }
-
-    #[test]
-    fn trim_vec_drops_real_d3d12_buffers_cleanly() {
-        let Some(host) = crate::host::host() else { return };
-        let (s0, p0) = host.shared_buffer_own(SIZE).expect("first shared ahead buffer");
-        let (s1, p1) = host.shared_buffer_own(SIZE).expect("second shared ahead buffer");
-        let c0 = host.uav_buffer(SIZE).expect("first card ahead buffer");
-        let c1 = host.uav_buffer(SIZE).expect("second card ahead buffer");
-
-        let shared = Mutex::new(vec![Shared(s0, p0 as usize), Shared(s1, p1 as usize)]);
-        let card = Mutex::new(vec![Card(c0), Card(c1)]);
-
-        assert_eq!(trim_vec(&shared, 1), 1);
-        assert_eq!(shared.lock().unwrap().len(), 1);
-        assert_eq!(trim_vec(&shared, 0), 1);
-        assert!(shared.lock().unwrap().is_empty());
-
-        assert_eq!(trim_vec(&card, 0), 2);
-        assert!(card.lock().unwrap().is_empty());
-
-        // SAFETY: plain query on a live D3D12 device.
-        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
-        assert_eq!(host.log_messages(), None, "the debug layer found an error");
+        assert!(shared.ready(true, start + RETRY_DELAY));
+        card.completed(start + RETRY_DELAY, false);
+        assert!(!card.ready(true, start + RETRY_DELAY));
+        assert!(shared.ready(true, start + RETRY_DELAY));
     }
 }
