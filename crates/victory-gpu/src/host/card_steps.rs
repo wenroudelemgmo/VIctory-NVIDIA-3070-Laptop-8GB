@@ -857,7 +857,9 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 Step::Fill(_, src, len, to) => Does::Fill {
                     src: *src,
                     len: *len,
-                    asked: read_blocked(written, *src, *len) && !place::forwarded(&forwards, n, i),
+                    asked: read_blocked(written, *src, *len)
+                        && !place::forwarded(&forwards, n, i)
+                        && !(put_off::on() && late::on() && late::written(*src, *src + *len)),
                     to: to.is_some(),
                     slot: matches!(to, Some(FillTo::Slot(..))),
                 },
@@ -1164,12 +1166,18 @@ pub(super) struct Taken {
 /// steps (the frame waits on the card; runs at one place, within their
 /// spread). Only with `VICTORY_CARD_STEPS_LEARN=1`; off by default.
 mod late {
+    use std::collections::HashSet;
+    use std::hash::BuildHasherDefault;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{OnceLock, RwLock};
 
     const PAGE: usize = 4096;
+    const CLEAN_THRESHOLD: u8 = 8;
 
-    static PAGES: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+    type PageSet = HashSet<usize, BuildHasherDefault<super::AddressHash>>;
+    type CleanMap = super::HashMap<usize, u8>;
+
+    static STATE: RwLock<Option<(PageSet, CleanMap)>> = RwLock::new(None);
     /// Fills done on the card compared, found written again, submissions
     /// refused for a learned page; pages learned in all; fills done on the CPU
     /// compared, found written again; fills put off to the card's turn, and
@@ -1183,8 +1191,49 @@ mod late {
 
     /// Whether the title was found writing a page of `[from, to)` late.
     pub(super) fn written(from: usize, to: usize) -> bool {
-        let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        pages.as_ref().is_some_and(|p| (from / PAGE..to.div_ceil(PAGE)).any(|page| p.contains(&page)))
+        let state = STATE.read().unwrap_or_else(|e| e.into_inner());
+        state
+            .as_ref()
+            .is_some_and(|(pages, _)| (from / PAGE..to.div_ceil(PAGE)).any(|page| pages.contains(&page)))
+    }
+
+    /// Whether any 4 KiB page of `[from, to)` is neither learned nor yet
+    /// verified clean across [`CLEAN_THRESHOLD`] landings.
+    pub(super) fn needs_check(from: usize, to: usize) -> bool {
+        let state = STATE.read().unwrap_or_else(|e| e.into_inner());
+        let Some((pages, clean)) = state.as_ref() else {
+            return true;
+        };
+        (from / PAGE..to.div_ceil(PAGE))
+            .any(|page| !pages.contains(&page) && clean.get(&page).copied().unwrap_or(0) < CLEAN_THRESHOLD)
+    }
+
+    /// Whether every 4 KiB page of `[from, to)` has been verified clean across
+    /// [`CLEAN_THRESHOLD`] landings and none was found written late.
+    pub(super) fn verified_clean(from: usize, to: usize) -> bool {
+        if to <= from {
+            return false;
+        }
+        let state = STATE.read().unwrap_or_else(|e| e.into_inner());
+        let Some((pages, clean)) = state.as_ref() else {
+            return false;
+        };
+        (from / PAGE..to.div_ceil(PAGE))
+            .all(|page| !pages.contains(&page) && clean.get(&page).copied().unwrap_or(0) >= CLEAN_THRESHOLD)
+    }
+
+    fn note_clean(from: usize, to: usize) {
+        if !needs_check(from, to) {
+            return;
+        }
+        let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
+        let (pages, clean) = state.get_or_insert_with(Default::default);
+        for page in from / PAGE..to.div_ceil(PAGE) {
+            if !pages.contains(&page) {
+                let count = clean.entry(page).or_insert(0);
+                *count = count.saturating_add(1).min(CLEAN_THRESHOLD);
+            }
+        }
     }
 
     /// The submission has landed: what the fills of `sent` (place, length,
@@ -1218,6 +1267,7 @@ mod late {
             }
             COUNTS[0].fetch_add(1, Ordering::Relaxed);
             if now == read {
+                note_clean(src, src + len);
                 continue;
             }
             COUNTS[1].fetch_add(1, Ordering::Relaxed);
@@ -1240,6 +1290,7 @@ mod late {
             let read = unsafe { std::slice::from_raw_parts(dst as *const u8, len) };
             COUNTS[4].fetch_add(1, Ordering::Relaxed);
             if now == read {
+                note_clean(src, src + len);
                 continue;
             }
             COUNTS[5].fetch_add(1, Ordering::Relaxed);
@@ -1248,9 +1299,10 @@ mod late {
     }
 
     fn learn(from: usize, to: usize, by: &str) {
-        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let pages = pages.get_or_insert_with(Default::default);
+        let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
+        let (pages, clean) = state.get_or_insert_with(Default::default);
         for page in from / PAGE..to.div_ceil(PAGE) {
+            clean.remove(&page);
             if pages.insert(page) {
                 COUNTS[3].fetch_add(1, Ordering::Relaxed);
                 tracing::info!(
@@ -1263,6 +1315,12 @@ mod late {
             }
         }
     }
+}
+
+/// Whether `[from, to)` has been verified clean at landing by [`late`] and
+/// [`put_off`] is active so late-written pages are deferred separately.
+pub(super) fn late_verified_clean(from: usize, to: usize) -> bool {
+    late::on() && put_off::on() && late::verified_clean(from, to)
 }
 
 /// Why a submission is refused for [`late`].
@@ -1352,6 +1410,12 @@ pub(super) mod put_off {
     }
 
     fn worker(signals: Fence) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        // SAFETY: this thread's own priority; the D3D12 command queue waits on
+        // `signals` before executing the submission.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         crate::cores::keep_on_fast_cores("victory-late-fills");
         // SAFETY: a plain event of our own.
         let event: Option<HANDLE> = unsafe { CreateEventW(None, false, false, None) }.ok();
@@ -1368,6 +1432,11 @@ pub(super) mod put_off {
             // SAFETY: live fences and our event. (A removed device reads
             // every value as reached.)
             unsafe {
+                let mut spins = 0u32;
+                while job.card.0.GetCompletedValue() < job.after && spins < 256 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                }
                 if job.card.0.GetCompletedValue() < job.after {
                     match event {
                         Some(event) if job.card.0.SetEventOnCompletion(job.after, event).is_ok() => {
@@ -1494,7 +1563,14 @@ impl Host {
             }
             (line.blocking().clone(), copies(&line))
         };
-        let blocked = blocked_by(&written, runs, false).is_some();
+        let has_learned = late::on()
+            && put_off::on()
+            && runs.iter().any(|list| {
+                list.deferred().copies.iter().any(|step| {
+                    matches!(step, &Step::Fill(_, src, len, _) if late::written(src, src + len))
+                })
+            });
+        let blocked = blocked_by(&written, runs, false).is_some() || has_learned;
         let mut forwards = Vec::new();
         let seen = copied_reads(&copies, runs, forward_on().then_some(&mut forwards));
         if let Some(seen) = seen {
@@ -1549,7 +1625,7 @@ impl Host {
             late::COUNTS[2].fetch_add(1, Ordering::Relaxed);
             return Err(WRITTEN_LATE);
         }
-        if chosen.is_empty() && served.is_empty() && forwards.is_empty() {
+        if chosen.is_empty() && served.is_empty() && forwards.is_empty() && learned.is_empty() {
             return Ok(None);
         }
         // The fills given a copy at its place's bytes: the slot, and where in
@@ -1744,15 +1820,19 @@ impl Host {
         // where its bytes are in the buffer between.
         let mut sent: Vec<(usize, usize, u64)> = Vec::new();
         if let Some(back) = own.back.as_ref().filter(|_| late::on() && end > 0) {
-            // (The buffer between is readable as constants and as a copy
-            // source after the last level.)
-            // SAFETY: an open list; both buffers live and `BETWEEN` long.
-            unsafe { own.list.list.CopyBufferRegion(back, 0, &own.between, 0, end) };
             let mut seen: HashMap<(usize, usize), ()> = HashMap::default();
             for op in ops.iter().filter(|op| !matches!(op.to, To::Copy(..))) {
-                if seen.insert((op.from.1, op.len), ()).is_none() {
+                if late::needs_check(op.from.1, op.from.1 + op.len)
+                    && seen.insert((op.from.1, op.len), ()).is_none()
+                {
                     sent.push((op.from.1, op.len, op.at));
                 }
+            }
+            if let Some(copy_end) = sent.iter().map(|&(_, len, at)| at + len as u64).max() {
+                // (The buffer between is readable as constants and as a copy
+                // source after the last level.)
+                // SAFETY: an open list; both buffers live and `BETWEEN` long.
+                unsafe { own.list.list.CopyBufferRegion(back, 0, &own.between, 0, copy_end) };
             }
         }
         own.list.close();
@@ -1821,9 +1901,10 @@ impl Host {
                     if let &Step::Fill(dst, src, len, _) = step
                         && !steps.contains(&(at, i))
                     {
-                        cpu.push((dst, src, len));
                         if put_off.contains(&(at, i)) {
                             later.push((dst, src, len));
+                        } else if late::needs_check(src, src + len) {
+                            cpu.push((dst, src, len));
                         }
                     }
                 }
@@ -2430,15 +2511,20 @@ mod tests {
         // Without an in-flight texture readback, the registered Shadow holds `[start + 256, start + 320)`.
         assert!(holder(&[], start + 256, start + 320).is_ok());
 
+        let back = vec![(shadow.clone(), vec![(start, start + 4096)])];
+        let textures = vec![(start + 256, start + 512), (start + 8192, start + 8256)];
+        let written = super::super::flight_written(&back, &textures);
+        assert_eq!(written, [(start, start + 4096), (start + 8192, start + 8256)]);
         let items = [Late::Run(Flight {
+            written,
             number: 1,
             fence: 1,
             lists: Vec::new(),
             order: Vec::new(),
             card: None,
-            back: vec![(shadow.clone(), vec![(start, start + 4096)])],
+            back,
             own: None,
-            texture_back_ranges: vec![(start + 256, start + 512)],
+            texture_back_ranges: textures,
         })];
         let active = writers(&items);
         assert!(

@@ -535,9 +535,22 @@ pub(crate) fn land(back: &Back) {
     let size = end - at;
     let data = back.buffer.data();
     let capacity = back.buffer.capacity() as usize;
+    let covers_all = !back.layout.thick
+        && back.layout.size as usize == size
+        && back.layout.mips.len() == 1
+        && back.footprints.subresources.len() == back.layout.slices as usize
+        && {
+            let m = &back.layout.mips[0];
+            m.tail.is_none()
+                && m.offset == 0
+                && m.width == m.pitch
+                && m.height == m.rows
+                && m.depth == m.depth_pitch
+        };
     let landed = with_tiled_scratch(size, |tiled| {
-        // Keep title bytes the subresources do not cover.
-        if !crate::host::read_into(at as *const u8, tiled) {
+        // Keep title bytes the subresources do not cover, or read the prior
+        // allocation when `VICTORY_TEXBACK_SAME=1` compares before writing.
+        if (!covers_all || same()) && !crate::host::read_into(at as *const u8, tiled) {
             return false;
         }
         let title = same().then(|| tiled.to_vec());

@@ -454,14 +454,22 @@ fn xor_family(swizzle: Swizzle, thick: bool) -> Option<usize> {
 /// `ComputeOffsetFromSwizzlePattern`: each address bit is the parity of
 /// the coordinate bits its pattern entry names.
 fn xor_offset(pattern: &XorPattern, bits: u32, x: u32, y: u32, z: u32) -> u64 {
-    pattern[..bits as usize]
-        .iter()
-        .enumerate()
-        .map(|(i, &[px, py, pz])| {
-            let parity = (x & u32::from(px)) ^ (y & u32::from(py)) ^ (z & u32::from(pz));
-            u64::from(parity.count_ones() & 1) << i
-        })
-        .sum()
+    let bits = bits as usize;
+    (xor_axis(pattern, bits, 0, x) ^ xor_axis(pattern, bits, 1, y) ^ xor_axis(pattern, bits, 2, z))
+        as u64
+}
+
+/// One coordinate axis's GF(2) parity contribution to [`xor_offset`].
+/// Because parity over GF(2) is linear, the full block offset is the XOR
+/// of the three axes' contributions.
+#[inline]
+fn xor_axis(pattern: &XorPattern, bits: usize, axis: usize, coord: u32) -> usize {
+    let mut out = 0usize;
+    for (i, entry) in pattern[..bits].iter().enumerate() {
+        let parity = (coord & u32::from(entry[axis])).count_ones() & 1;
+        out |= (parity as usize) << i;
+    }
+    out
 }
 
 type SwizzlePattern = [Vec<u32>; 3];
@@ -1214,6 +1222,10 @@ impl Layout {
 
     /// [`Layout::walk`] for an XOR mode: runs of elements whose x bits land
     /// on consecutive address bits, the rest one element at a time.
+    ///
+    /// Because [`xor_offset`] is linear over GF(2), the x-coordinate block
+    /// and parity contribution are precomputed once per column run, and each
+    /// row only XORs its `(y, z)` parity into the run offsets.
     #[allow(clippy::too_many_arguments)]
     fn walk_xor<const DETILE: bool>(
         &self,
@@ -1243,22 +1255,55 @@ impl Layout {
                 })
         };
         let run = 1u32 << (0..16).take_while(|&i| plain(i)).count();
+        let [bw, bh, _] = self.block;
         let tail_x = m.tail.map_or(0, |t| t.x);
+        let tail_y = m.tail.map_or(0, |t| t.y);
+        let mut runs = Vec::with_capacity((m.width / run.max(1) + 2) as usize);
+        let mut x = 0;
+        while x < m.width {
+            let len = if (x + tail_x).is_multiple_of(run) && x + run <= m.width {
+                run
+            } else {
+                1
+            };
+            let x_t = x + tail_x;
+            let x_combined = (((x_t / bw) as usize) << bits) | xor_axis(pattern, bits, 0, x_t);
+            runs.push((x_combined, x as usize * n, len as usize * n));
+            x += len;
+        }
+        let (body, last) = runs.split_at(runs.len().saturating_sub(1));
+        let chunk_size = body.first().map(|r| r.2).filter(|&size| {
+            body.iter()
+                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
+        });
+        let blocks_per_row = u64::from(m.pitch / bw);
         for z in 0..m.depth {
+            let z_coord = first + z;
+            let (slice, _) = self.split(z_coord);
+            let slice_base = u64::from(slice) * self.slice_size + m.offset;
+            let z_xor = xor_axis(pattern, bits, 2, z_coord);
             for y in 0..m.height {
                 let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                let mut x = 0;
-                while x < m.width {
-                    let len = if (x + tail_x).is_multiple_of(run) && x + run <= m.width {
-                        run
-                    } else {
-                        1
-                    };
-                    let tiled = self.xor_address(pattern, m, x, y, first + z) as usize;
-                    let at = linear_row + x as usize * n;
-                    copy_run::<DETILE>(src, dst, tiled, at, len as usize * n);
-                    x += len;
+                let y_t = y + tail_y;
+                let tiled_row =
+                    (slice_base + ((u64::from(y_t / bh) * blocks_per_row) << bits)) as usize;
+                let row_xor = xor_axis(pattern, bits, 1, y_t) ^ z_xor;
+                match chunk_size {
+                    Some(4) if tiled_row.is_multiple_of(4) && row_xor.is_multiple_of(4) => {
+                        copy_runs_xor::<4, DETILE>(src, dst, body, tiled_row, row_xor, linear_row)
+                    }
+                    Some(8) if tiled_row.is_multiple_of(8) && row_xor.is_multiple_of(8) => {
+                        copy_runs_xor::<8, DETILE>(src, dst, body, tiled_row, row_xor, linear_row)
+                    }
+                    Some(16) if tiled_row.is_multiple_of(16) && row_xor.is_multiple_of(16) => {
+                        copy_runs_xor::<16, DETILE>(src, dst, body, tiled_row, row_xor, linear_row)
+                    }
+                    Some(32) if tiled_row.is_multiple_of(32) && row_xor.is_multiple_of(32) => {
+                        copy_runs_xor::<32, DETILE>(src, dst, body, tiled_row, row_xor, linear_row)
+                    }
+                    _ => copy_runs_xor::<0, DETILE>(src, dst, body, tiled_row, row_xor, linear_row),
                 }
+                copy_runs_xor::<0, DETILE>(src, dst, last, tiled_row, row_xor, linear_row);
             }
         }
     }
@@ -1351,6 +1396,45 @@ fn copy_runs<const N: usize, const DETILE: bool>(
         let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
         for (input, &(offset, ..)) in linear.iter().zip(runs) {
             tiled[(tiled_row + offset) / N] = *input;
+        }
+    }
+}
+
+/// [`copy_runs`] for an XOR mode, where each run's column offset is XORed
+/// with the row's `(y, z)` parity before adding the row base.
+fn copy_runs_xor<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    runs: &[(usize, usize, usize)],
+    tiled_row: usize,
+    row_xor: usize,
+    linear_row: usize,
+) {
+    if N == 0 {
+        for &(x_off, linear, len) in runs {
+            copy_run::<DETILE>(
+                src,
+                dst,
+                tiled_row + (x_off ^ row_xor),
+                linear_row + linear,
+                len,
+            );
+        }
+    } else if DETILE {
+        let tiled = src.as_chunks::<N>().0;
+        let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
+        let base_chunk = tiled_row / N;
+        let xor_chunk = row_xor / N;
+        for (out, &(x_off, ..)) in linear.iter_mut().zip(runs) {
+            *out = tiled[base_chunk + ((x_off / N) ^ xor_chunk)];
+        }
+    } else {
+        let tiled = dst.as_chunks_mut::<N>().0;
+        let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
+        let base_chunk = tiled_row / N;
+        let xor_chunk = row_xor / N;
+        for (input, &(x_off, ..)) in linear.iter().zip(runs) {
+            tiled[base_chunk + ((x_off / N) ^ xor_chunk)] = *input;
         }
     }
 }
