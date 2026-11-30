@@ -417,6 +417,22 @@ fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
 /// protection for the page's own.
 static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Instruction addresses replaced at runtime (`rip -> replacement[0]`) so a
+/// racing thread whose fault landed right as another thread patched `[rip]`
+/// retries execution on the replacement instead of failing `decode`.
+fn patched_sites() -> &'static std::sync::Mutex<std::collections::HashMap<usize, u8>> {
+    static SITES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u8>>> = std::sync::OnceLock::new();
+    SITES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn note_patched(at: usize, first_byte: u8) {
+    patched_sites().lock().unwrap_or_else(|e| e.into_inner()).insert(at, first_byte);
+}
+
+fn is_patched(at: usize, first_byte: u8) -> bool {
+    patched_sites().lock().unwrap_or_else(|e| e.into_inner()).get(&at).copied() == Some(first_byte)
+}
+
 /// Replaces the bytes at `at`, which are `was`, by `patch`, in one store that other threads
 /// see whole: whether they are replaced now (not where they cross 16 aligned bytes, or the page
 /// cannot be written).
@@ -447,11 +463,13 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
             let bytes = &now.to_le_bytes()[here.clone()];
             if bytes == patch {
                 // (Another thread's fault at the same place: done already.)
+                note_patched(at, patch[0]);
                 break true;
             }
             let Some(new) = (bytes == was).then(|| with_patch(now, at, &patch)).flatten() else {
                 break false;
             };
+            note_patched(at, patch[0]);
             let there = std::arch::x86_64::cmpxchg16b(word, now, new, SeqCst, SeqCst);
             if there == now {
                 break true;
@@ -621,7 +639,17 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        // Another thread may have patched `[rip]` to `jmp stub` / `nop` / `pause`
+        // between this thread's fault and `emulate` reading `code`: retry at `rip`
+        // so execution continues through the patched instruction instead of crashing.
+        if let Some(&first) = code.first()
+            && is_patched(rip, first)
+        {
+            return CONTINUE_EXECUTION;
+        }
+        return 0;
+    };
     let code_len = len;
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
@@ -640,14 +668,18 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
             // nothing to write back on the PC: patched to NOPs, no exception next time
+            use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
             use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
             let mut old = 0u32;
             let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the instruction's own bytes, made writable for the patch and restored.
             unsafe {
                 if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+                    note_patched(rip, 0x90);
                     std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
                     VirtualProtect(rip as *const _, len, old, &mut old);
+                    FlushInstructionCache(GetCurrentProcess(), rip as *const _, len);
                 }
             }
         }
@@ -1109,5 +1141,42 @@ mod tests {
         // (other tests may reserve a region or two meanwhile)
         let more = regions() - before;
         assert!(more < 10, "{more} regions reserved for a loop that was not replaced");
+    }
+
+    #[test]
+    fn concurrent_patch_race_restarts_at_patched_rip() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        if !patches_sse4a() || !std::is_x86_feature_detected!("cmpxchg16b") {
+            return;
+        }
+        // SAFETY: self-contained RWX allocation freed before return.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            let at = page + 16;
+            let orig = [0x66u8, 0x0f, 0x78, 0xc0, 0x0c, 0x08];
+            std::ptr::copy_nonoverlapping(orig.as_ptr(), at as *mut u8, orig.len());
+            let mut ctx1: CONTEXT = std::mem::zeroed();
+            ctx1.Rip = at as u64;
+            assert_eq!(emulate(&mut ctx1), CONTINUE_EXECUTION);
+            assert_eq!(ctx1.Rip, at as u64 + 6);
+            assert_eq!(*(at as *const u8), 0xe9);
+
+            // Second thread trapped at `at` right before seeing the `e9` patch:
+            // must continue execution at `at` (the jmp stub) instead of returning 0.
+            let mut ctx2: CONTEXT = std::mem::zeroed();
+            ctx2.Rip = at as u64;
+            assert_eq!(emulate(&mut ctx2), CONTINUE_EXECUTION);
+            assert_eq!(ctx2.Rip, at as u64);
+
+            // Unpatched ordinary code at another address still returns 0.
+            let unpatched = page + 48;
+            std::ptr::copy_nonoverlapping([0x90u8; 8].as_ptr(), unpatched as *mut u8, 8);
+            let mut ctx3: CONTEXT = std::mem::zeroed();
+            ctx3.Rip = unpatched as u64;
+            assert_eq!(emulate(&mut ctx3), 0);
+
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
+        }
     }
 }
