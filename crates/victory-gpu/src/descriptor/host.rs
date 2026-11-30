@@ -985,23 +985,63 @@ impl RemapQueue {
         }
     }
 
-    /// Coalesce consecutive pages until a heap takes a snapshot of the range.
+    /// Coalesce overlapping or touching unpublished ranges until a heap takes
+    /// a snapshot of the queue. When full, compact the unpublished suffix
+    /// before evicting published history so multi-threaded bursts over the
+    /// same texture regions do not force spurious full-heap rescans.
     fn record(&mut self, start: u64, end: u64, limit: usize) -> bool {
         self.latest += 1;
-        if let Some((sequence, (_, last_end))) = self.ranges.back_mut()
+        if limit == 0 {
+            self.evicted = self.latest;
+            return true;
+        }
+        if let Some((sequence, (last_start, last_end))) = self.ranges.back_mut()
             && *sequence > self.published
-            && *last_end == start
+            && start <= *last_end
+            && end >= *last_start
         {
             *sequence = self.latest;
-            *last_end = end;
+            *last_start = (*last_start).min(start);
+            *last_end = (*last_end).max(end);
             return false;
         }
-        let overflow = self.ranges.len() == limit;
-        if overflow {
+        if self.ranges.len() == limit {
+            let first_unpub = self.ranges.partition_point(|(seq, _)| *seq <= self.published);
+            let unpub_len = self.ranges.len() - first_unpub;
+            if unpub_len > 0 {
+                let mut unpub: Vec<(u64, u64)> = Vec::with_capacity(unpub_len + 1);
+                for (_, range) in self.ranges.drain(first_unpub..) {
+                    unpub.push(range);
+                }
+                unpub.push((start, end));
+                join(&mut unpub);
+                let needed = first_unpub + unpub.len();
+                let mut overflow = false;
+                if needed > limit {
+                    let drop_n = needed - limit;
+                    for _ in 0..drop_n.min(self.ranges.len()) {
+                        self.evicted = self.ranges.pop_front().unwrap().0;
+                        overflow = true;
+                    }
+                    let room = limit.saturating_sub(self.ranges.len());
+                    if unpub.len() > room {
+                        self.evicted = self.latest;
+                        overflow = true;
+                        let keep_from = unpub.len() - room;
+                        unpub.drain(..keep_from);
+                    }
+                }
+                for range in unpub {
+                    self.ranges.push_back((self.latest, range));
+                }
+                return overflow;
+            }
             self.evicted = self.ranges.pop_front().unwrap().0;
+            self.ranges.push_back((self.latest, (start, end)));
+            return true;
         }
         self.ranges.push_back((self.latest, (start, end)));
-        overflow
+        false
     }
 
     /// `None` means the heap missed an evicted range and must rescan.
@@ -3551,6 +3591,7 @@ impl HostHeap {
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        *cursor = latest;
         if slots.is_empty() {
             return 0;
         }
@@ -3564,7 +3605,6 @@ impl HostHeap {
                 textures.changed(slot, frame, frame + 1);
             }
         }
-        *cursor = latest;
         drop(gone);
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
@@ -5995,6 +6035,21 @@ fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
 /// these that could not be moved there (null).
 pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Whether `at` is a slot of this thread's own heaps the card does not see,
+/// where a descriptor is plain memory that [`move_raw`] may read and change:
+/// its staged twin slot ([`staged`]) or a slot of its list views
+/// ([`ListViews`], whose twins are copied into the heap after). Before, only
+/// the staged slot was taken, so every unaligned twin of a list's dynamic
+/// views was left null: about 870 a frame in the world on an RX 9070 XT
+/// (2026-11-28), among them the tree culling's batch lists.
+fn beside(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    staged(false, 1).is_some_and(|s| s.ptr == at.ptr)
+        || LIST_VIEW_SLOTS.with(|range| {
+            let (start, end) = range.get();
+            (start..end).contains(&at.ptr)
+        })
+}
+
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
 /// twin whose view begins between two multiples of 16, where the host makes
@@ -6145,7 +6200,7 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(beside(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -6269,7 +6324,7 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(beside(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -8093,6 +8148,58 @@ void main() {
         }
     }
 
+    /// A list's own view slots, like the staged twin slot, are slots whose
+    /// descriptors may be moved ([`beside`]); slots past them, and a slot of
+    /// a heap the card sees, are not.
+    #[test]
+    fn a_list_views_twin_slot_may_be_moved() {
+        let Some(views) = ListViews::new() else {
+            return; // no host GPU here
+        };
+        assert!(beside(views.slot(1)), "a twin of the list's views");
+        assert!(beside(views.slot(ListViews::SLOTS - 1)), "its last slot");
+        let past = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.slot(ListViews::SLOTS - 1).ptr + views.step };
+        assert!(!beside(past), "past its slots");
+        assert!(!beside(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }), "no slot");
+        if let Some(staged) = staged(false, 1) {
+            assert!(beside(staged), "the staged twin slot, as before");
+        }
+    }
+
+    /// A list's twin of a raw view 8 bytes off 16 is moved there, not left
+    /// null, on a card whose descriptors [`move_raw`] knows.
+    #[test]
+    fn a_list_views_unaligned_twin_is_moved() {
+        let (Some(host), Some(views)) = (host(), ListViews::new()) else {
+            return; // no host GPU here
+        };
+        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
+        let twin = views.slot(1);
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { FirstElement: 8, NumElements: 100, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+            },
+        };
+        // SAFETY: a slot of this thread's list views, a live buffer.
+        let start = unsafe {
+            host.device.CreateShaderResourceView(&buffer, Some(&desc), twin);
+            buffer.GetGPUVirtualAddress() + 32
+        };
+        let mut before = [0u8; 16];
+        assert!(crate::host::read_into(twin.ptr as *const u8, &mut before));
+        let known = before[..8] == start.to_le_bytes() && before[8..12] == 400u32.to_le_bytes();
+        assert_eq!(beside(twin) && move_raw(twin, start, 400, 8), known, "moved where the descriptor is known");
+        if known {
+            let mut after = [0u8; 16];
+            assert!(crate::host::read_into(twin.ptr as *const u8, &mut after));
+            assert_eq!(after[..8], (start + 8).to_le_bytes());
+            assert_eq!(after[8..12], 392u32.to_le_bytes());
+        }
+    }
+
     /// Views that begin where no host view can: raw ones off 16 bytes,
     /// structured ones off their elements (and off 16 bytes, where they are
     /// made raw), typed ones off theirs.
@@ -8599,6 +8706,81 @@ void main() {
         assert_eq!(history.snapshot(captured), Some(vec![(30, 40), (60, 70)]));
         assert_eq!(history.snapshot(history.latest), Some(Vec::new()));
         assert_eq!(history.ranges.len(), 2);
+    }
+
+    #[test]
+    fn remap_history_compacts_unpublished_bursts_without_evicting() {
+        // 1. Overlapping, identical, and descending-adjacent back-to-back writes
+        //    coalesce in O(1) without growing the queue.
+        let mut history = RemapQueue::new();
+        assert!(!history.record(20, 30, 4));
+        assert!(!history.record(10, 20, 4)); // descending-adjacent
+        assert!(!history.record(15, 25, 4)); // interior duplicate
+        assert_eq!(history.ranges.len(), 1);
+        let first_snap = history.latest;
+        assert_eq!(history.snapshot(0), Some(vec![(10, 30)]));
+
+        // 2. Interleaved multi-threaded bursts over the same two spans compact
+        //    on overflow without evicting the already-published entry `(10, 30)`.
+        for _ in 0..20 {
+            assert!(!history.record(100, 200, 4));
+            assert!(!history.record(300, 400, 4));
+            assert!(!history.record(150, 250, 4));
+        }
+        assert_eq!(history.evicted, 0, "compacting unpublished tail must not evict");
+        // Earlier cursor still sees published `(10, 30)` plus compacted unpublished spans.
+        let mut from_zero = history.snapshot(0).expect("must not evict");
+        join(&mut from_zero);
+        assert_eq!(from_zero, vec![(10, 30), (100, 250), (300, 400)]);
+        // Cursor that already saw `first_snap` gets only the compacted unpublished spans.
+        let mut from_snap = history.snapshot(first_snap).expect("must not evict");
+        join(&mut from_snap);
+        assert_eq!(from_snap, vec![(100, 250), (300, 400)]);
+
+        // 3. Truly exceeding `limit` with disjoint spans still sets `evicted`
+        //    and signals overflow (`None` for lagged cursors).
+        let mut small = RemapQueue::new();
+        assert!(!small.record(10, 20, 2));
+        assert!(!small.record(30, 40, 2));
+        assert!(small.record(50, 60, 2));
+        assert_eq!(small.snapshot(0), None);
+        assert_eq!(small.ranges.len(), 2);
+    }
+
+    #[test]
+    fn refresh_remapped_advances_cursor_when_no_slots_match() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let at = 0x7fec_0000_0000u64;
+        let mut desc = [0u32; 16];
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+        assert!(heap.note_buffer(1, Some(&view), false).is_empty());
+        let (_, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
+        heap.texture_slot_done(1, write, None);
+
+        let history = Mutex::new(RemapQueue::new());
+        *heap.remap_cursor.lock().unwrap() = 0;
+        // Record unrelated ranges that do not touch slot 1 -> `slots.is_empty()`.
+        {
+            let mut q = history.lock().unwrap();
+            assert!(!q.record(at + 0x10_0000, at + 0x10_1000, 2));
+            assert!(!q.record(at + 0x20_0000, at + 0x20_1000, 2));
+        }
+        assert_eq!(heap.refresh_remapped(&history, 10), 0);
+        // Cursor must have advanced even though 0 slots matched!
+        let cursor_after = *heap.remap_cursor.lock().unwrap();
+        assert_eq!(cursor_after, history.lock().unwrap().latest);
+        // Now push one more unrelated range so the oldest entry is evicted.
+        // Because `cursor_after` advanced past the evicted entry, `refresh_remapped`
+        // must NOT trigger a spurious full-heap rescan that marks slot 1 due.
+        {
+            let mut q = history.lock().unwrap();
+            assert!(q.record(at + 0x30_0000, at + 0x30_1000, 2));
+        }
+        assert_eq!(heap.refresh_remapped(&history, 11), 0);
+        assert!(heap.texture_slots_due(12, 8).0.is_empty(), "slot 1 must not be spuriously rescanned");
     }
 
     /// Memory the runtime maps under a slot's texture makes the slot due
@@ -10247,6 +10429,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            LIST_VIEW_SLOTS.with(|range| range.set((start, start + Self::SLOTS as usize * step)));
             Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
         }
     }
@@ -10259,6 +10442,9 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    /// The CPU addresses of this thread's [`ListViews`] slots ([`beside`]),
+    /// kept apart so they can be asked while `LIST_VIEWS` is borrowed.
+    static LIST_VIEW_SLOTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.

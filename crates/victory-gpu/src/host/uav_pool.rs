@@ -150,7 +150,7 @@ fn retire_uavs_at(buffers: Vec<(ID3D12Resource, u64)>, started: u64, finished: u
         drop(buffers);
         return;
     }
-    if started <= finished {
+    if super::bury_lag() == 0 && started <= finished {
         give_uavs(buffers);
         return;
     }

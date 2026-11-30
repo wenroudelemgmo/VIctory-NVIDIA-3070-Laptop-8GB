@@ -6,7 +6,7 @@
 //! page instead of faulting: some 35,000 calls a frame, each of which locks
 //! the pages it copies, 39 ms of kernel time on the submitting thread alone.
 //!
-//! [`copy`] is one `rep movsb`. A fault in it is taken by the handler of
+//! [`copy`] is one `rep movsb` (SSE2 moves under [`small_copy`]'s limit). A fault in it is taken by the handler of
 //! [`crate::watch`] (`on_write`, the first in the process), which opens a
 //! block we guard ourselves and lets the copy go on, and otherwise sends it
 //! to its failing exit. `VICTORY_SAFE_COPY=0`: through the kernel, as before.
@@ -18,20 +18,23 @@ std::arch::global_asm!(
     ".globl victory_safe_copy_at",
     ".globl victory_safe_copy_after",
     ".globl victory_safe_copy_failed",
-    // rcx destination, rdx source, r8 bytes; eax: whether all were copied.
+    // rcx destination, rdx source, r8 bytes, r9 the small-copy limit
+    // ([`small_copy`]); eax: whether all were copied.
     // Pure leaf leaving rsp untouched; saves rsi/rdi in r10/r11 via zero-cycle
     // register-rename mov elimination so `victory_safe_copy_failed` restores
     // them cleanly from any faulting instruction inside `at..after`.
-    // Hybrid small/large layout (avoids short rep movsb startup overhead, especially on pre-FSRM CPUs):
-    // - 0..=256 B: overlapping GP/XMM copies (no YMM/vzeroupper, no AVX2 clock drop,
-    //   covers 256 B D3D12 CBVs without short `rep movsb` startup penalty).
-    // - >256 B: hardware ERMS `rep movsb` (64 B WC streaming engine, ~9.3 GB/s).
+    // Hybrid small/large layout (avoids short rep movsb startup overhead):
+    // - 0..=256 B (when < small_copy): overlapping GP/XMM copies
+    // - 257..small_copy: 32-byte SSE2 loop
+    // - >= small_copy: hardware ERMS `rep movsb`
     "victory_safe_copy:",
     "test r8, r8",
     "jz 91f",
     "mov r10, rsi",
     "mov r11, rdi",
     "victory_safe_copy_at:",
+    "cmp r8, r9",
+    "jae 50f",
     "cmp r8, 16",
     "ja 20f",
     "cmp r8, 8",
@@ -141,6 +144,45 @@ std::arch::global_asm!(
     "mov rdi, rcx",
     "mov rsi, rdx",
     "mov rcx, r8",
+    // Under `VICTORY_SMALL_COPY` (on by default, 1024): 16-byte SSE2 moves,
+    // then 8-byte ones and single bytes, all inside the fault range.
+    "cmp rcx, r9",
+    "jae 67f",
+    "cmp rcx, 32",
+    "jb 63f",
+    "62:",
+    "movdqu xmm0, xmmword ptr [rsi]",
+    "movdqu xmm1, xmmword ptr [rsi + 16]",
+    "movdqu xmmword ptr [rdi], xmm0",
+    "movdqu xmmword ptr [rdi + 16], xmm1",
+    "add rsi, 32",
+    "add rdi, 32",
+    "sub rcx, 32",
+    "cmp rcx, 32",
+    "jae 62b",
+    "63:",
+    "cmp rcx, 8",
+    "jb 65f",
+    "64:",
+    "mov rax, qword ptr [rsi]",
+    "mov qword ptr [rdi], rax",
+    "add rsi, 8",
+    "add rdi, 8",
+    "sub rcx, 8",
+    "cmp rcx, 8",
+    "jae 64b",
+    "65:",
+    "test rcx, rcx",
+    "jz victory_safe_copy_after",
+    "66:",
+    "mov al, byte ptr [rsi]",
+    "mov byte ptr [rdi], al",
+    "inc rsi",
+    "inc rdi",
+    "dec rcx",
+    "jnz 66b",
+    "jmp victory_safe_copy_after",
+    "67:",
     "rep movsb",
     "victory_safe_copy_after:",
     "mov rsi, r10",
@@ -288,7 +330,7 @@ std::arch::global_asm!(
 );
 
 unsafe extern "system" {
-    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize, small: usize) -> u32;
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
@@ -512,7 +554,18 @@ pub(crate) fn on() -> bool {
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_copy(dst, src, len) != 0 }
+    unsafe { victory_safe_copy(dst, src, len, small_copy()) != 0 }
+}
+
+/// Copies under this many bytes go by SSE2 moves, the rest by `rep movsb`
+/// (`VICTORY_SMALL_COPY=<bytes>`, 1024; `0`: all by `rep movsb`, as before).
+/// On a Ryzen 7 3700X `rep movsb` copied 256-byte pieces at 3.9-6.0 GB/s
+/// and a plain memcpy at 15-16 GB/s; from 4 KiB the two were alike.
+fn small_copy() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_SMALL_COPY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024)
+    })
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if
@@ -572,8 +625,8 @@ mod tests {
         let (a, b) = (Pages::new(1 << 16), Pages::new(1 << 16));
         a.fill();
         for len in [
-            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 159, 160, 161, 255, 256, 257,
-            4095, 4096, 4097, 60_000,
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 127, 128, 129, 159, 160, 161, 255,
+            256, 257, 513, 1023, 1024, 1025, 4095, 4096, 4097, 60_000,
         ] {
             for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2), (31, 17)] {
                 // SAFETY: inside the two allocations.
@@ -864,7 +917,7 @@ mod tests {
         let plain = Pages::new(N);
         plain.fill();
         for (what, to) in [("a buffer the card reads", shared), ("plain memory", plain.0)] {
-            for piece in [16usize, 64, 256, 4 << 10, 64 << 10] {
+            for piece in [16usize, 64, 256, 1 << 10, 4 << 10, 64 << 10] {
                 let count = (N / piece).min(4096);
                 // A different, scattered piece each time.
                 let at = |i: usize| (i * 7919 % (N / piece)) * piece;
@@ -914,6 +967,10 @@ mod tests {
             assert!(!copy(b.0, a.0, b.1));
             assert!(copy(b.0, a.0, 4096));
             assert!(!copy(b.0, a.0.add(8191), 1));
+            // Small copies (SSE2 moves) that run into the forbidden page fail too.
+            assert!(!copy(b.0, a.0.add(4096 - 20), 40));
+            assert!(!copy(b.0, a.0.add(4096 - 3), 8));
+            assert!(copy(b.0, a.0.add(4096 - 40), 40));
             assert!(copy(b.0, a.0.add(8192), 4096));
             VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
             VirtualFree(a.0.add(8192).cast(), 4096, MEM_DECOMMIT);

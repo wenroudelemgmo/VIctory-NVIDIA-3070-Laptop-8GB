@@ -136,6 +136,17 @@ pub(crate) fn given_total() -> u64 {
     STATS[2].load(Ordering::Relaxed)
 }
 
+/// Whether full-VRAM uploads may map held mips using already-resident free
+/// holes in `POOL` without allocating new D3D12 heaps (`VICTORY_TILES_REUSE_FULL`,
+/// on by default; `0`: disabled).
+fn reuse_when_full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TILES_REUSE_FULL").is_none_or(|v| v != "0"))
+}
+
+/// Tiles mapped into existing free pool holes while VRAM had no room for new heaps.
+static REUSED_FULL: AtomicU64 = AtomicU64::new(0);
+
 /// One heap of the pool and its free runs of tiles (first tile, tiles), in
 /// order, no two touching.
 struct Heap {
@@ -156,7 +167,13 @@ static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 /// tiles first in the fullest heap that can hold the whole level:
 /// the heap, its place in the pool and the runs (first tile, tiles). A new
 /// heap is made when no heap has that many free.
+#[cfg_attr(not(test), allow(dead_code))]
 fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+    take_inner(device, count, true)
+}
+
+/// [`take`], creating a new heap only when `allow_new_heap` is `true`.
+fn take_inner(device: &ID3D12Device, count: u32, allow_new_heap: bool) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
@@ -173,6 +190,9 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     let index = match found {
         Some(index) => index,
         None => {
+            if !allow_new_heap {
+                return None;
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: u64::from(HEAP_TILES) * TILE,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -394,7 +414,11 @@ impl Tiled {
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        // Under `!room`, still allow held mips to reuse already-resident
+        // free holes in `POOL` (zero new heap allocations), tail-first.
+        let grow_may = if room { named } else { card };
+        let existing_may = if !room && reuse_when_full() { held & !grow_may } else { 0 };
+        let changed = self.give_locked(&mut given, queue, device, texture, named, grow_may, existing_may);
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -431,6 +455,7 @@ impl Tiled {
             texture,
             prev | levels | self.held.load(Ordering::Relaxed),
             levels,
+            0,
         );
         // Only levels that actually received tiles (or already had them) saw
         // the card's write; a level that got no tiles saw its zeros and write
@@ -520,9 +545,10 @@ impl Tiled {
         may: u32,
     ) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        self.give_locked(&mut given, queue, device, texture, named, may)
+        self.give_locked(&mut given, queue, device, texture, named, may, 0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn give_locked(
         &self,
         given: &mut Given,
@@ -531,24 +557,58 @@ impl Tiled {
         texture: &ID3D12Resource,
         named: u32,
         may: u32,
+        existing_only_may: u32,
     ) -> bool {
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
-        let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
+        let can_grow = |level: u32| level < 32 && named & may & (1 << level) != 0;
+        let can_existing = |level: u32| level < 32 && named & existing_only_may & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
-        // (subresource, tiles, the level if it has tiles of its own) to map now.
-        let mut wanted: Vec<(u32, u32, Option<usize>)> = Vec::new();
-        for level in 0..first_packed {
-            if !given.levels[level as usize] && now(level) {
-                wanted.push((level, self.standard[level as usize], Some(level as usize)));
+        // (subresource, tiles, the level if it has tiles of its own, allow_new_heap) to map now.
+        // When reusing free holes under full VRAM, map the packed tail and smallest
+        // standard mips first so `first_shown` advances contiguously instead of spending
+        // scarce free tiles on an unshowable mip 0.
+        let mut wanted: Vec<(u32, u32, Option<usize>, bool)> = Vec::new();
+        let packed_grow = self.packed > 0 && !given.packed && (first_packed..self.levels).any(can_grow);
+        let packed_existing =
+            self.packed > 0 && !given.packed && !packed_grow && (first_packed..self.levels).any(can_existing);
+        if existing_only_may != 0 {
+            if packed_grow || packed_existing {
+                wanted.push((first_packed, self.packed, None, packed_grow));
+            }
+            for level in (0..first_packed).rev() {
+                if !given.levels[level as usize] {
+                    if can_grow(level) {
+                        wanted.push((level, self.standard[level as usize], Some(level as usize), true));
+                    } else if can_existing(level) {
+                        wanted.push((level, self.standard[level as usize], Some(level as usize), false));
+                    }
+                }
+            }
+        } else {
+            for level in 0..first_packed {
+                if !given.levels[level as usize] && can_grow(level) {
+                    wanted.push((level, self.standard[level as usize], Some(level as usize), true));
+                }
+            }
+            if packed_grow {
+                wanted.push((first_packed, self.packed, None, true));
             }
         }
-        if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
-            wanted.push((first_packed, self.packed, None));
-        }
-        for (subresource, tiles, level) in wanted {
-            let Some((heap, index, runs)) = take(device, tiles) else {
+        for (subresource, tiles, level, allow_new_heap) in wanted {
+            let Some((heap, index, runs)) = take_inner(device, tiles, allow_new_heap) else {
                 continue;
             };
+            if !allow_new_heap {
+                let n = REUSED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_power_of_two() {
+                    tracing::info!(
+                        so_far = n,
+                        subresource,
+                        tiles,
+                        "tile levels mapped into existing free pool holes while VRAM is full (VICTORY_TILES_REUSE_FULL=0: off)"
+                    );
+                }
+            }
             let at = D3D12_TILED_RESOURCE_COORDINATE {
                 X: 0,
                 Y: 0,
@@ -1571,8 +1631,8 @@ void look() {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(TILE, Ordering::Relaxed);
         let mut tiled = Tiled {
-            // Level 0 demands > HEAP_TILES so `take()` fails deterministically.
-            standard: vec![HEAP_TILES + 1, 1],
+            // Both levels demand > HEAP_TILES so `take_inner()` rejects them deterministically.
+            standard: vec![HEAP_TILES + 1, HEAP_TILES + 1],
             packed: 0,
             levels: 2,
             full: TILE,
@@ -1599,5 +1659,67 @@ void look() {
         assert!(!changed && waiting);
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);
+    }
+
+    #[test]
+    fn existing_only_maps_packed_and_smallest_mips_without_growing_heaps() {
+        let Some(host) = host() else {
+            return;
+        };
+        // Seed `POOL` with at least one heap having free tiles, then drop `seed` so its
+        // tiles return to `POOL` without changing the heap count below.
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 10,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            ..Default::default()
+        };
+        let make_reserved = || {
+            let mut tex: Option<ID3D12Resource> = None;
+            // SAFETY: plain reserved resource on the host device.
+            unsafe {
+                host.device
+                    .CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex)
+                    .unwrap();
+            }
+            let tex = tex.unwrap();
+            let tiled = Tiled::make(&host.device, &tex, 10).unwrap();
+            (tex, tiled)
+        };
+        {
+            let (seed_tex, seed_tiled) = make_reserved();
+            assert!(seed_tiled.give_on(host.queue(), &host.device, &seed_tex, 1 << 9, 1 << 9));
+        }
+        let heaps_before = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|h| h.is_some()).count();
+        assert!(heaps_before >= 1);
+
+        let (tex, tiled) = make_reserved();
+        let every = tiled.every_level();
+        let (changed, _waiting) = tiled.uploaded_on(host.queue(), &host.device, &tex, every, false);
+        assert!(changed);
+        assert!(tiled.has_tiles(9), "packed tail must map first from existing holes");
+        assert!(tiled.first_shown().is_some());
+        let heaps_after = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|h| h.is_some()).count();
+        assert_eq!(heaps_after, heaps_before, "existing-only reuse must never allocate a new D3D12 heap");
+
+        // Asking `take_inner(..., false)` for more free tiles than any existing heap holds fails without growing.
+        let free_max = POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .flatten()
+            .map(|h| h.free_tiles)
+            .max()
+            .unwrap_or(0);
+        if free_max < HEAP_TILES {
+            assert!(take_inner(&host.device, free_max + 1, false).is_none());
+            let heaps_unchanged = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|h| h.is_some()).count();
+            assert_eq!(heaps_unchanged, heaps_before);
+        }
     }
 }

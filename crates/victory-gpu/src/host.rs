@@ -858,7 +858,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 /// were page faults in memory nothing of ours named any more, at no command
 /// in particular. Objects let go while nothing runs wait as well: lists
 /// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
-fn bury_lag() -> u64 {
+pub(super) fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
         let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
@@ -866,11 +866,61 @@ fn bury_lag() -> u64 {
     })
 }
 
+/// Parses `VICTORY_BURY_BESIDE` (default enabled; `"0"` disables offloading).
+fn parse_bury_beside(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| v.trim() != "0")
+}
+
+/// Whether retired objects are dropped on a dedicated low-priority background
+/// thread (`VICTORY_BURY_BESIDE=0` restores inline drops in [`bury`]). Offloading
+/// `ID3D12Resource::Release` keeps relay landings from burning tens of
+/// milliseconds per frame contending with command-list translation threads.
+fn bury_beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bury_beside(std::env::var("VICTORY_BURY_BESIDE").ok().as_deref()))
+}
+
+/// Sends `done` to the dedicated `victory-graveyard` drop thread, or drops it
+/// inline if the background thread could not be created or exited.
+fn graveyard(done: Vec<(u64, Retired)>) {
+    type Grave = std::sync::mpsc::Sender<Vec<(u64, Retired)>>;
+    static GRAVE: OnceLock<Option<Mutex<Grave>>> = OnceLock::new();
+    let grave = GRAVE.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        let made = std::thread::Builder::new().name("victory-graveyard".into()).spawn(move || {
+            #[cfg(windows)]
+            // SAFETY: sets this worker thread's own scheduling priority below normal.
+            unsafe {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            while let Ok(done) = receive.recv() {
+                drop(done);
+            }
+        });
+        match made {
+            Ok(_) => {
+                tracing::info!("retired GPU objects drop on background graveyard thread (VICTORY_BURY_BESIDE=0: inline)");
+                Some(Mutex::new(send))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not start graveyard thread; dropping retired objects inline");
+                None
+            }
+        }
+    });
+    if let Some(send) = grave
+        && let Err(err) = send.lock().unwrap_or_else(|e| e.into_inner()).send(done)
+    {
+        drop(err.0);
+    }
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order within each thread's shard.
 fn bury(finished: u64) {
-    uav_pool::drain_retired_uavs(finished);
     let finished = finished.saturating_sub(bury_lag());
+    uav_pool::drain_retired_uavs(finished);
     let timing = relay_timing().then(Instant::now);
     let mut done: Vec<(u64, Retired)> = Vec::new();
     let mut lock_time = timing.map(|_| Duration::ZERO);
@@ -890,7 +940,11 @@ fn bury(finished: u64) {
     }
     let count = done.len();
     let drained = timing.map(|_| Instant::now());
-    drop(done);
+    if !done.is_empty() && bury_beside() {
+        graveyard(done);
+    } else {
+        drop(done);
+    }
     if let (Some(start), Some(lock_time), Some(drained)) = (timing, lock_time, drained) {
         let total = start.elapsed();
         if total >= Duration::from_millis(5) {
@@ -905,6 +959,36 @@ fn bury(finished: u64) {
                 "slow retirement"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod graveyard_tests {
+    use super::{Retired, graveyard, parse_bury_beside};
+
+    #[test]
+    fn bury_beside_defaults_on_and_honors_zero_opt_out() {
+        assert!(parse_bury_beside(None));
+        assert!(parse_bury_beside(Some("1")));
+        assert!(!parse_bury_beside(Some("0")));
+        assert!(!parse_bury_beside(Some(" 0 ")));
+    }
+
+    #[test]
+    fn graveyard_drops_retired_objects_on_worker_thread() {
+        struct Notify(std::sync::mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for Notify {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let caller = std::thread::current().id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        graveyard(vec![(0, Retired::Any(Box::new(Notify(tx))))]);
+        let dropped_on = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("graveyard worker must drop retired objects promptly");
+        assert_ne!(dropped_on, caller);
     }
 }
 
@@ -9827,9 +9911,40 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            self.close_refused(&e);
+        }
+    }
+
+    /// A list that would not close (the host refused a command recorded into
+    /// it): its frame's work in it is given up and the list closes empty, so
+    /// that one bad command costs a glitch, not the run. After the device went
+    /// or a number of refusals (`CLOSE_REFUSALS_KEPT`: the same fault again and
+    /// again is not a glitch) it ends the run as before.
+    fn close_refused(&self, error: &windows::core::Error) {
+        const CLOSE_REFUSALS_KEPT: u64 = 1000;
+        static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let times = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        let host = host();
+        // SAFETY: a plain query of the device.
+        let removed = host.is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err());
+        let said = host.and_then(|h| h.log_messages());
+        if removed || times > CLOSE_REFUSALS_KEPT {
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list did not close ({error}): a command recorded into it was invalid"
             ));
+        }
+        if times.is_power_of_two() {
+            tracing::warn!(
+                %error,
+                times,
+                debug_layer = said,
+                "a host command list did not close: its commands are dropped and it closes empty"
+            );
+        }
+        self.reset();
+        // SAFETY: our list, open and empty after the reset.
+        if let Err(e) = unsafe { self.list.Close() } {
+            fail(format_args!("a host command list did not close empty either ({e})"));
         }
     }
 

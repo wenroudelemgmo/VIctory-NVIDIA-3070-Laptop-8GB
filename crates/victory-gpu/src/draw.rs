@@ -653,6 +653,12 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// The host list (its address) and its epoch the tracking above is valid
+    /// for. Another list, or the same list once its `HostList::reset` gave it
+    /// a new epoch, has none of what the tracking says bound: a change here
+    /// clears it, so a pipeline whose root signature a previous recording
+    /// bound does not skip `Set*RootSignature` on a list without one (#2237).
+    host_list: (usize, u64),
     /// The host list's [`HostList::rests`] when this state last bound: a
     /// rest pipeline since replaced the pipeline and graphics root
     /// signature it bound (`crate::mesh_rest`).
@@ -1940,6 +1946,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_list = (0, 0);
         self.fresh_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -2641,6 +2648,21 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
         let l = &list.list;
+        // The tracking of what the host list already has (`host_roots` and the
+        // rest) is valid for one recording of one host list: another list, or
+        // the same list after a reset began a new recording, has none of it
+        // bound, so the tracking is cleared when either changed. Without
+        // this, a pipeline whose root signature the previous recording bound
+        // skipped `Set*RootSignature` on the new recording, whose draws the
+        // driver refused at `Close` (0x80070057).
+        let list_now = (std::ptr::from_ref(list) as usize, list.epoch());
+        if self.host_list != list_now {
+            self.host_list = list_now;
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = [0; 2];
+            self.host_heaps_set = false;
+        }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {

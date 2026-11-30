@@ -812,6 +812,18 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    /// Its DXGI format.
+    pub(crate) fn format(&self) -> u32 {
+        self.format
+    }
+
+    /// The same footprint read as `format`: the bytes and their layout are
+    /// unchanged (a copy into a placed twin of another family whose blocks
+    /// are as wide, `crate::list`).
+    pub(crate) fn with_format(self, format: u32) -> Self {
+        Self { format, ..self }
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
@@ -1408,6 +1420,8 @@ struct Hosted {
     /// made after that came back: not taken so again for [`PROTECT_MS`].
     slot_evicted: std::sync::atomic::AtomicU64,
     slot_returned: std::sync::atomic::AtomicU64,
+    /// Last millisecond (+1) a sweep saw this placed texture's first page mapped (`0`: never).
+    mapped_seen: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
 }
@@ -2996,6 +3010,7 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
+    let began = std::time::Instant::now();
     // First, whatever the card's use: copies of placed textures the title
     // streamed out (their first page unmapped) that nothing holds and nothing
     // asked for in `STREAMED_OUT_IDLE_MS`. The title cannot read them, and by
@@ -3007,7 +3022,13 @@ pub(crate) fn let_go_idle() {
         const PART: usize = 8192;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let (mut looked, mut next) = (0, 0);
+        let mut cut = false;
         for &at in all.range(FROM.load(Relaxed)..).take(PART) {
+            if looked % 64 == 63 && over_budget(began) {
+                next = at;
+                cut = true;
+                break;
+            }
             looked += 1;
             next = at + 1;
             // SAFETY: as below.
@@ -3019,7 +3040,8 @@ pub(crate) fn let_go_idle() {
                 used,
                 used != 0 && crate::host::long_ago(used, STREAMED_OUT_IDLE_MS, IDLE_FRAMES),
                 crate::texture::host_wrote(at),
-            ) || crate::texture::committed(r.data().cast_const(), 1)
+            ) || mapped_lately(r)
+                || seen_mapped(r, crate::texture::committed(r.data().cast_const(), 1))
             {
                 continue;
             }
@@ -3033,6 +3055,8 @@ pub(crate) fn let_go_idle() {
                 if free {
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
+                    r.host.used.store(0, Relaxed);
+                    r.host.mapped_seen.store(0, Relaxed);
                     made.take()
                 } else {
                     None
@@ -3052,7 +3076,7 @@ pub(crate) fn let_go_idle() {
                 crate::host::retire(host);
             }
         }
-        FROM.store(if looked == PART { next } else { 0 }, Relaxed);
+        FROM.store(if looked == PART || cut { next } else { 0 }, Relaxed);
     }
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
@@ -3083,7 +3107,6 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
-    let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
@@ -3211,6 +3234,7 @@ pub(crate) fn let_go_idle() {
                 });
                 if idle {
                     r.host.used.store(0, Relaxed);
+                    r.host.mapped_seen.store(0, Relaxed);
                     r.host.twin_tried.store(false, Relaxed);
                     made.take()
                 } else {
@@ -3677,6 +3701,57 @@ fn sweep_unmapped_on() -> bool {
 #[cfg(any(windows, test))]
 fn streamed_out_candidate(placed: bool, fills: bool, used: u64, idle: bool, host_wrote: bool) -> bool {
     placed && fills && used != 0 && idle && !host_wrote
+}
+
+fn parse_mapped_recheck_ms(val: Option<&str>) -> u64 {
+    val.and_then(|v| v.trim().parse().ok()).unwrap_or(10_000)
+}
+
+#[cfg(windows)]
+fn mapped_recheck_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| parse_mapped_recheck_ms(std::env::var("VICTORY_MAPPED_RECHECK_MS").ok().as_deref()))
+}
+
+#[cfg(any(windows, test))]
+fn mapped_lately_at(seen: u64, now: u64, window: u64) -> bool {
+    window > 0 && seen != 0 && now.saturating_add(1) < seen.saturating_add(window)
+}
+
+#[cfg(windows)]
+fn mapped_lately(r: &Resource) -> bool {
+    mapped_lately_at(
+        r.host.mapped_seen.load(std::sync::atomic::Ordering::Relaxed),
+        crate::host::now_ms(),
+        mapped_recheck_ms(),
+    )
+}
+
+#[cfg(windows)]
+fn seen_mapped(r: &Resource, mapped: bool) -> bool {
+    if mapped {
+        r.host
+            .mapped_seen
+            .store(crate::host::now_ms().saturating_add(1), std::sync::atomic::Ordering::Relaxed);
+    }
+    mapped
+}
+
+#[cfg(windows)]
+fn sweep_budget() -> Option<std::time::Duration> {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_BUDGET_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    });
+    (ms > 0).then(|| std::time::Duration::from_millis(ms))
+}
+
+#[cfg(windows)]
+fn over_budget(began: std::time::Instant) -> bool {
+    sweep_budget().is_some_and(|budget| began.elapsed() > budget)
 }
 
 /// Since the start, of the sweeps that had a limit (the card over its
@@ -4398,6 +4473,7 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
+            mapped_seen: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
         },
     });
@@ -6656,6 +6732,24 @@ float4 lit() : SV_Target { return 1.0; }
         // Never asked for (no copy made yet) or asked for lately.
         assert!(!streamed_out_candidate(true, true, 0, true, false));
         assert!(!streamed_out_candidate(true, true, 7, false, false));
+    }
+
+    #[test]
+    fn mapped_recheck_ms_defaults_to_10s_and_allows_zero_opt_out() {
+        assert_eq!(parse_mapped_recheck_ms(None), 10_000);
+        assert_eq!(parse_mapped_recheck_ms(Some("invalid")), 10_000);
+        assert_eq!(parse_mapped_recheck_ms(Some(" 0 ")), 0);
+        assert_eq!(parse_mapped_recheck_ms(Some("2500")), 2_500);
+    }
+
+    #[test]
+    fn mapped_lately_respects_window_and_zero_opt_out() {
+        let seen = 1_000 + 1;
+        assert!(mapped_lately_at(seen, 1_000, 10_000));
+        assert!(mapped_lately_at(seen, 10_999, 10_000));
+        assert!(!mapped_lately_at(seen, 11_000, 10_000));
+        assert!(!mapped_lately_at(0, 1_000, 10_000));
+        assert!(!mapped_lately_at(seen, 1_000, 0));
     }
 
     #[test]

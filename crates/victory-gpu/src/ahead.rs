@@ -166,6 +166,21 @@ pub(crate) fn card_if_ready() -> Option<ID3D12Resource> {
 // A failing speculative allocation must not turn the refill worker into a
 // tight retry loop. Keep the CPU-visible and card-local lanes independent.
 const RETRY_DELAY: Duration = Duration::from_millis(50);
+const SHARED_PRESSURE_FLOOR: usize = 64;
+
+fn should_refill_shared(shared: usize, want: usize, pressured: bool, critical: bool, ram_high: bool) -> bool {
+    !pressured && !critical && !ram_high && shared < want
+}
+
+fn shared_trim_len(len: usize, pressured: bool, critical: bool) -> usize {
+    if critical {
+        0
+    } else if pressured {
+        len.min(SHARED_PRESSURE_FLOOR)
+    } else {
+        len
+    }
+}
 
 #[derive(Default)]
 struct RetryGate(Option<Instant>);
@@ -233,7 +248,21 @@ fn fill() {
             }
             sampled = Some(std::time::Instant::now());
         }
-        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let pressured = crate::residency::pressured();
+        let critical = crate::residency::critical_commit();
+        let shared = {
+            let mut pool = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let target = shared_trim_len(pool.len(), pressured, critical);
+            let dropped: Vec<_> = if target < pool.len() {
+                pool.drain(target..).collect()
+            } else {
+                Vec::new()
+            };
+            let len = pool.len();
+            drop(pool);
+            drop(dropped);
+            len
+        };
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
         // On the card only while it has room to spare: a store there must not take what
@@ -241,7 +270,7 @@ fn fill() {
         let card_room = card_wanted
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
         let (more_shared, more_card) = (
-            shared < want && !ram_high,
+            should_refill_shared(shared, want, pressured, critical, ram_high),
             card < want && card_room && !ram_high && !card_high,
         );
         if !more_shared && !more_card {
@@ -389,5 +418,20 @@ mod retry_tests {
         card.completed(start + RETRY_DELAY, false);
         assert!(!card.ready(true, start + RETRY_DELAY));
         assert!(shared.ready(true, start + RETRY_DELAY));
+    }
+
+    #[test]
+    fn shared_refill_pauses_and_trims_under_host_pressure() {
+        assert!(should_refill_shared(10, 64, false, false, false));
+        assert!(!should_refill_shared(64, 64, false, false, false));
+        assert!(!should_refill_shared(10, 64, true, false, false));
+        assert!(!should_refill_shared(10, 64, false, true, false));
+        assert!(!should_refill_shared(10, 64, false, false, true));
+
+        assert_eq!(shared_trim_len(1024, false, false), 1024);
+        assert_eq!(shared_trim_len(1024, true, false), SHARED_PRESSURE_FLOOR);
+        assert_eq!(shared_trim_len(32, true, false), 32);
+        assert_eq!(shared_trim_len(1024, false, true), 0);
+        assert_eq!(shared_trim_len(1024, true, true), 0);
     }
 }
