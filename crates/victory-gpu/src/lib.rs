@@ -178,6 +178,8 @@ mod memguard;
 mod compilemem;
 pub mod resource;
 pub mod save_share;
+#[cfg(windows)]
+mod rootcache;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;

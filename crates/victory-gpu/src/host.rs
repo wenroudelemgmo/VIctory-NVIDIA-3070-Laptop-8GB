@@ -1808,11 +1808,13 @@ fn create() -> anyhow::Result<Host> {
         // Streamline is given the device (DLSS, `VICTORY_DLSS`); for frame
         // generation (`VICTORY_FRAMEGEN`) the direct queue is made through
         // its device proxy.
+        prio::process_class();
         let queue: ID3D12CommandQueue = match crate::streamline::device_made(&device) {
             Some(queue) => queue,
             None => device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    Priority: prio::drawing_queue(),
                     ..Default::default()
                 })
                 .context("CreateCommandQueue(DIRECT)")?,
@@ -3754,6 +3756,31 @@ fn take_upload(shared: bool, class: u64) -> Option<Chunk> {
     UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).take_if(class, |c| !c.wb)
 }
 
+/// Drops retired GPU/CPU buffers on a single background thread so periodic
+/// pressure sweeps do not stall the submitting thread on `Release` / `VirtualFree`.
+pub(crate) fn drop_aside<T: Send + 'static>(value: T) {
+    static REAPER: OnceLock<Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = OnceLock::new();
+    let tx = REAPER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new()
+            .name("victory-reaper".into())
+            .spawn(move || {
+                for job in rx {
+                    job();
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(tx) = tx {
+        if let Err(std::sync::mpsc::SendError(job)) = tx.send(Box::new(move || drop(value))) {
+            job();
+        }
+    } else {
+        drop(value);
+    }
+}
+
 /// The copy sources of a list whose submissions have run.
 fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
     if pooled.is_empty() {
@@ -3766,8 +3793,10 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
             freed.push(chunk);
         }
     }
-    // Freed outside the lock.
-    drop(freed);
+    // Freed off-thread outside the lock.
+    if !freed.is_empty() {
+        drop_aside(freed);
+    }
 }
 
 /// Under memory pressure: the kept copy sources down to [`SPARE_MOST`] of
@@ -3778,7 +3807,9 @@ fn trim_spare_uploads() {
     let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
     for spare in &UPLOAD_SPARE {
         let freed = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to(most);
-        drop(freed); // Release D3D12 objects outside the lock.
+        if !freed.is_empty() {
+            drop_aside(freed); // Release D3D12 objects off-thread outside the lock.
+        }
     }
 }
 
@@ -3850,7 +3881,7 @@ pub fn trim_spare_chunks() -> u64 {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    drop_aside(freed);
     bytes
 }
 
@@ -4603,6 +4634,9 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// The last `(shadow, address, len)` inserted into `refreshed`: consecutive
+    /// draws often ask for the exact same range.
+    last_refresh: (usize, usize, usize),
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -4619,7 +4653,7 @@ struct Deferred {
     /// slot shows it ([`HostList::constants_held`]).
     constants: std::collections::HashMap<(usize, usize), (ID3D12Resource, u64, usize, bool), std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -4681,9 +4715,14 @@ impl Deferred {
         len: usize,
     ) {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if !self.refreshed.insert(key) {
+        if self.last_refresh == key {
             return;
         }
+        if !self.refreshed.insert(key) {
+            self.last_refresh = key;
+            return;
+        }
+        self.last_refresh = key;
         if refresh_gather() {
             let at = std::sync::Arc::as_ptr(shadow);
             let end = address.saturating_add(len);
@@ -4717,6 +4756,7 @@ impl Deferred {
             self.flush_refreshes();
         }
         self.refreshed.clear();
+        self.last_refresh = (0, 0, 0);
         self.gpu_written.clear();
         self.filled.clear();
         self.constants.clear();
@@ -4740,6 +4780,7 @@ impl Deferred {
         self.kept.clear();
         self.bound.clear();
         self.refreshed.clear();
+        self.last_refresh = (0, 0, 0);
         self.gpu_written.clear();
         self.filled.clear();
         self.constants.clear();
@@ -6007,11 +6048,38 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 /// What can go wrong: a constant a flight's shader really writes, in a
 /// block that the title (or an earlier flight's copy-back) also wrote, or
 /// for the first time, is read as it was before that flight.
-fn fill_is_titles(src: usize, len: usize) -> bool {
+#[cfg(feature = "diagnostics")]
+pub(crate) static PLACED_TITLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a small copy at its place in a list (`place`) into bytes that
+/// flights in the air declare written, but that no shader's write went into
+/// lately, is taken for the title's own (on unless `VICTORY_PLACED_TITLE=0`).
+fn placed_is_titles(dst: usize, len: usize, declared: bool) -> bool {
     const SMALL: usize = 64 << 10;
     static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"));
-    on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_TITLE").is_none_or(|v| v != "0"));
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    let on = crate::ab::pick("VICTORY_PLACED_TITLE").unwrap_or(on);
+    on && len <= SMALL && (!declared || !crate::watch::landed_lately(dst, len, 600))
+}
+
+fn fill_is_titles(src: usize, len: usize) -> bool {
+    const SMALL: usize = 64 << 10;
+    static MODE: OnceLock<u32> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_FILL_TITLE").ok().as_deref() {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => 2,
+    });
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    let mode = crate::ab::pick("VICTORY_FILL_TITLE").map_or(mode, |on| if on { 2 } else { 0 });
+    if mode == 0 || len > SMALL {
+        return false;
+    }
+    if mode == 1 && crate::watch::written_since_taken(src, len) {
+        return true;
+    }
+    !crate::watch::landed_lately(src, len, 600)
 }
 
 /// Diagnostics: the waits for flights, by what waited, why it was not done
@@ -7487,6 +7555,7 @@ pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
 pub(crate) mod place;
 mod pacing;
+mod prio;
 mod recycle;
 
 /// A buffer of at least `size` bytes for one recording of a list: taken
@@ -13149,13 +13218,18 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
-                    if free {
+                    let titles = !free && p.titles(air);
+                    if free || titles {
                         batch.title_written_at(p.dst, p.len);
                     } else {
                         batch.fill();
                     }
+                    #[cfg(feature = "diagnostics")]
+                    if titles {
+                        PLACED_TITLES.fetch_add(1, Ordering::Relaxed);
+                    }
                     let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
-                    match p.prepare(free, kept) {
+                    match p.prepare(free, titles, kept) {
                         Some((bytes, true)) => {
                             if kept {
                                 batch.kept.push(((n, i), bytes.clone()));
@@ -14464,8 +14538,12 @@ impl Batch {
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
+        thread_local! {
+            static KEPT_TOUCHES: std::cell::Cell<Vec<Touch>> = const { std::cell::Cell::new(Vec::new()) };
+        }
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut touches = Vec::new();
+        let mut touches = KEPT_TOUCHES.take();
+        touches.clear();
         'steps: for list in runs {
             for (i, step) in list.deferred().steps().iter().enumerate() {
                 touches.push(match step {
@@ -14481,10 +14559,11 @@ impl Batch {
                 });
             }
         }
-        let mut due: Vec<_> = written_spans(touches.into_iter())
+        let mut due: Vec<_> = written_spans(touches.drain(..))
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
+        KEPT_TOUCHES.set(touches);
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }

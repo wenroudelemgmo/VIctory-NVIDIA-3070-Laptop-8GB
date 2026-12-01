@@ -524,6 +524,10 @@ pub(crate) struct HostPipeline {
     /// (`DepthEnable && DepthWriteMask == ALL`): used by VRS to restrict
     /// coarse shading to opaque 3D depth-writing geometry passes.
     pub(crate) depth_write: bool,
+    /// Graphics/mesh pipeline enables exact-depth testing
+    /// (`DepthEnable && DepthFunc == EQUAL`): identifies opaque G-buffer /
+    /// forward shading passes running after a Z-prepass (used by VRS Tier 2).
+    pub(crate) depth_equal: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -803,6 +807,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 depth_write: false,
+                depth_equal: false,
                 state: String::new(),
             });
         }
@@ -890,6 +895,8 @@ impl HostPipeline {
                 rects: false,
                 depth_write: g.depth.DepthEnable.as_bool()
                     && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL,
+                depth_equal: g.depth.DepthEnable.as_bool()
+                    && g.depth.DepthFunc == D3D12_COMPARISON_FUNC_EQUAL,
                 state: String::new(),
             });
         }
@@ -1019,6 +1026,8 @@ impl HostPipeline {
             rects: rect_gs.is_some(),
             depth_write: g.depth.DepthEnable.as_bool()
                 && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL,
+            depth_equal: g.depth.DepthEnable.as_bool()
+                && g.depth.DepthFunc == D3D12_COMPARISON_FUNC_EQUAL,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

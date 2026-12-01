@@ -3362,7 +3362,21 @@ impl HostHeap {
         } else {
             dynamic_slots(count, null, requested_dynamic)
         };
-        let (heap, count, size) = if null == 0 {
+        // A sampler heap has all 2,048 slots a host allows, whatever the title's count: shaders clamp
+        // a sampler index to 2,047 (`victory-shader`, `emit/shader.rs`), not to the bound heap's own
+        // count, so a smaller heap would let them read past its end. The slots past the title's
+        // count are null point samplers (`fill_null` below makes every slot of the heap one).
+        const SAMPLERS: u32 = 2048;
+        let (heap, count, size) = if sampler {
+            let count = count.min(SAMPLERS);
+            match make(SAMPLERS) {
+                Ok(heap) => (heap, count, SAMPLERS),
+                Err(e) => {
+                    tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
+                    return None;
+                }
+            }
+        } else if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
                 Err(e) => {
@@ -4638,10 +4652,20 @@ impl HostHeap {
         frame: u64,
         cutoff: u64,
     ) -> Vec<(u32, usize, u64, bool, bool, bool)> {
+        if raws.is_empty() {
+            return Vec::new();
+        }
         self.kept
             .iter()
             .enumerate()
             .filter_map(|(i, slot)| {
+                let hint = self
+                    .kept_raw
+                    .get(i)
+                    .map_or(0, |r| r.load(std::sync::atomic::Ordering::Acquire));
+                if hint == 0 || !raws.contains(&hint) {
+                    return None;
+                }
                 let i = i as u32;
                 let (raw, key) = {
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -7837,6 +7861,22 @@ impl Copied<'_> {
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    #[cfg(target_arch = "x86_64")]
+    if step == 32 && last.len() == records.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is verified above; `last` and `records` have equal length.
+        unsafe { changed_records_avx2_32(last, records, first, out) };
+        return;
+    }
+    changed_records_scalar(last, records, step, first, out);
+}
+
+fn changed_records_scalar(
+    last: &mut [u8],
+    records: &[u8],
+    step: usize,
+    first: u32,
+    out: &mut Vec<u32>,
+) {
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -7852,19 +7892,103 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_records_avx2_32(
+    last: &mut [u8],
+    records: &[u8],
+    first: u32,
+    out: &mut Vec<u32>,
+) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+        _mm256_storeu_si256,
+    };
+
+    let count = last.len() / 32;
+    let dst = last.as_mut_ptr();
+    let src = records.as_ptr();
+    let mut i = 0usize;
+
+    while i + 4 <= count {
+        let base = i * 32;
+        // SAFETY: `i + 4 <= count`, so `base + 128 <= last.len() == records.len()`.
+        unsafe {
+            let o0 = _mm256_loadu_si256(dst.add(base) as *const __m256i);
+            let n0 = _mm256_loadu_si256(src.add(base) as *const __m256i);
+            let o1 = _mm256_loadu_si256(dst.add(base + 32) as *const __m256i);
+            let n1 = _mm256_loadu_si256(src.add(base + 32) as *const __m256i);
+            let o2 = _mm256_loadu_si256(dst.add(base + 64) as *const __m256i);
+            let n2 = _mm256_loadu_si256(src.add(base + 64) as *const __m256i);
+            let o3 = _mm256_loadu_si256(dst.add(base + 96) as *const __m256i);
+            let n3 = _mm256_loadu_si256(src.add(base + 96) as *const __m256i);
+
+            let e0 = _mm256_cmpeq_epi8(o0, n0);
+            let e1 = _mm256_cmpeq_epi8(o1, n1);
+            let e2 = _mm256_cmpeq_epi8(o2, n2);
+            let e3 = _mm256_cmpeq_epi8(o3, n3);
+            let all = _mm256_and_si256(_mm256_and_si256(e0, e1), _mm256_and_si256(e2, e3));
+            if _mm256_movemask_epi8(all) != -1 {
+                if _mm256_movemask_epi8(e0) != -1 {
+                    _mm256_storeu_si256(dst.add(base) as *mut __m256i, n0);
+                    out.push(first + i as u32);
+                }
+                if _mm256_movemask_epi8(e1) != -1 {
+                    _mm256_storeu_si256(dst.add(base + 32) as *mut __m256i, n1);
+                    out.push(first + (i + 1) as u32);
+                }
+                if _mm256_movemask_epi8(e2) != -1 {
+                    _mm256_storeu_si256(dst.add(base + 64) as *mut __m256i, n2);
+                    out.push(first + (i + 2) as u32);
+                }
+                if _mm256_movemask_epi8(e3) != -1 {
+                    _mm256_storeu_si256(dst.add(base + 96) as *mut __m256i, n3);
+                    out.push(first + (i + 3) as u32);
+                }
+            }
+        }
+        i += 4;
+    }
+
+    while i < count {
+        let base = i * 32;
+        // SAFETY: `i < count`, so `base + 32 <= last.len() == records.len()`.
+        unsafe {
+            let o = _mm256_loadu_si256(dst.add(base) as *const __m256i);
+            let n = _mm256_loadu_si256(src.add(base) as *const __m256i);
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(o, n)) != -1 {
+                _mm256_storeu_si256(dst.add(base) as *mut __m256i, n);
+                out.push(first + i as u32);
+            }
+        }
+        i += 1;
+    }
+}
+
 #[cfg(test)]
 mod changed_records_tests {
-    use super::changed_records;
+    use super::{changed_records, changed_records_scalar};
 
     #[test]
     fn changed_records_are_those_that_differ_one_by_one() {
-        for (step, count) in [(32usize, 128usize), (32, 2048), (16, 77), (32, 5), (32, 17)] {
+        for (step, count) in [
+            (32usize, 0usize),
+            (32, 1),
+            (32, 3),
+            (32, 4),
+            (32, 5),
+            (32, 17),
+            (32, 128),
+            (32, 2048),
+            (16, 77),
+        ] {
             let mut seed = 7u64;
             let mut random = move || {
                 seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
                 (seed >> 33) as usize
             };
             let mut last: Vec<u8> = (0..step * count).map(|_| random() as u8).collect();
+            let mut last_scalar = last.clone();
             let mut now = last.clone();
             let mut differ = Vec::new();
             for slot in 0..count {
@@ -7874,9 +7998,13 @@ mod changed_records_tests {
                 }
             }
             let mut out = Vec::new();
+            let mut out_scalar = Vec::new();
             changed_records(&mut last, &now, step, 1000, &mut out);
+            changed_records_scalar(&mut last_scalar, &now, step, 1000, &mut out_scalar);
             assert_eq!(out, differ);
+            assert_eq!(out, out_scalar);
             assert_eq!(last, now);
+            assert_eq!(last, last_scalar);
             out.clear();
             changed_records(&mut last, &now, step, 1000, &mut out);
             assert!(out.is_empty());
@@ -8086,6 +8214,20 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host sampler heap has all 2,048 slots, whatever the title's count, so a sampler index the
+    /// shader clamps to 2,047 (`victory-shader`, `emit/shader.rs`) stays inside it.
+    #[test]
+    fn sampler_heaps_have_every_slot_the_shaders_can_reach() {
+        let Some(small) = HostHeap::new(true, 16) else { return };
+        // SAFETY: live heap query.
+        assert_eq!(unsafe { small.heap.GetDesc().NumDescriptors }, 2048, "a 16-sampler heap backs 2,048 slots");
+        assert_eq!(small.count, 16);
+        let Some(full) = HostHeap::new(true, 2048) else { return };
+        // SAFETY: live heap query.
+        assert_eq!(unsafe { full.heap.GetDesc().NumDescriptors }, 2048);
+        assert_eq!(full.count, 2048);
+    }
 
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
         let (range, cut) = raw_range(size, offset, len);

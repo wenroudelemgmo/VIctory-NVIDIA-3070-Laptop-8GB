@@ -836,13 +836,34 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
     Ok(shadow)
 }
 
+/// [`does_of`]'s lists. Their memory goes back to the thread when they are
+/// dropped and is used again by the next submission, avoiding repeated large
+/// virtual allocations on the submitting thread.
+struct Lists {
+    does: Vec<Does>,
+    steps: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    static KEPT_LISTS: std::cell::Cell<(Vec<Does>, Vec<(usize, usize)>)> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+}
+
+impl Drop for Lists {
+    fn drop(&mut self) {
+        let (mut does, mut steps) = (std::mem::take(&mut self.does), std::mem::take(&mut self.steps));
+        does.clear();
+        steps.clear();
+        KEPT_LISTS.set((does, steps));
+    }
+}
+
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
-    let mut does = Vec::new();
-    // Which step each is. One list's lock at a time: a submission may
-    // name a list twice.
-    let mut steps = Vec::new();
+fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> Lists {
+    let (mut does, mut steps) = KEPT_LISTS.take();
+    does.clear();
+    steps.clear();
     // Fills that take a copy's bytes are not stopped by flights.
     let forwards = place::forwards(written, runs);
     for (n, list) in runs.iter().enumerate() {
@@ -887,7 +908,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
         }
     }
-    (does, steps)
+    Lists { does, steps }
 }
 
 /// With flights in the air: before which of `runs` the submission is cut so
@@ -905,7 +926,8 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().blocking().clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    let lists = does_of(&written, runs);
+    let (does, steps) = (&lists.does, &lists.steps);
     let mut behind = None;
     if plan_with(&does, stage(), true, placed_fills(), &mut behind, &mut Vec::new()) != Err(BEHIND_PLACED) {
         return None;
@@ -1787,9 +1809,10 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], forwards: Vec<Forward>, later: bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (mut does, steps) = does_of(written, runs);
+        let mut lists = does_of(written, runs);
+        let (does, steps) = (&mut lists.does, &lists.steps);
         let serve = placed_fills();
-        let by_source = !serve && placed_reads() && read_behind_placed(&mut does, written) > 0;
+        let by_source = !serve && placed_reads() && read_behind_placed(does, written) > 0;
         if by_source && placed_read_on_cpu(&does, written) {
             return Err(PLACED_READER);
         }
@@ -1813,7 +1836,7 @@ impl Host {
         {
             late::COUNTS[2].fetch_add(1, Ordering::Relaxed);
             if late::forget() > 0 {
-                for d in &does {
+                for d in does.iter() {
                     if let Does::Fill { src, len, .. } = *d
                         && late::written(src, src + len)
                     {
@@ -3027,7 +3050,8 @@ void main() {
         // Plan check: stage 1 takes the two UAV-overlapping fills (0 and 2)
         // with 0 refusals and leaves the middle CPU-filled slot (1) on CPU.
         let written = [(uav_base, uav_base + uav_title.len())];
-        let (does, steps) = does_of(&written, &[&list]);
+        let lists = does_of(&written, &[&list]);
+        let (does, steps) = (&lists.does, &lists.steps);
         assert_eq!(does.len(), 3);
         assert_eq!(plan(&does, 1, true, &mut None), Ok(vec![(0, 0), (2, 0)]));
         // A buffer fill (`slot: false`) behind a `Placed` copy must report `BEHIND_PLACED`

@@ -3484,6 +3484,16 @@ impl<'a> Lower<'a> {
         self.memory_view(slot, start, lo)
     }
 
+    /// As [`Lower::memory`], for a wave-uniform scalar address (`s_load_dword*`):
+    /// the raw view handle is marked uniform so the host GPU avoids a
+    /// non-uniform descriptor waterfall loop.
+    fn memory_uniform(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+        let page = self.memory_page(lo, hi);
+        let (slot, start, there) = self.memory_entry(page, guard, store, true);
+        self.page_there = Some(there);
+        self.memory_view_uniform(slot, start, lo)
+    }
+
     /// The number of the 64 KiB page of the address `lo`, `hi`: its entry in
     /// the directory.
     fn memory_page(&mut self, lo: V, hi: V) -> V {
@@ -3531,15 +3541,20 @@ impl<'a> Lower<'a> {
     /// Notes a missing `page` in [`SLOT_FAULTS`] for lanes where `missing` holds.
     fn fault_note(&mut self, missing: V, page: V) {
         use super::shader::{MEMORY_FAULTS, SLOT_FAULTS};
+        const _: () = assert!(MEMORY_FAULTS.is_power_of_two() && MEMORY_FAULTS >= 2);
         let i32t = self.s.t.i32;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let places = k(self, MEMORY_FAULTS - 1);
+        let mask_bits = k(self, MEMORY_FAULTS - 1);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let noting = self.begin_guarded(Some(missing));
         let c = self.cur;
-        let place = self.s.m.bin(c, Bin::URem, page, places);
+        // Bitmask instead of integer URem (`MEMORY_FAULTS` is a power of two);
+        // slot 0 is the sink, so slot 0 maps to slot 1.
+        let masked = self.s.m.bin(c, Bin::And, page, mask_bits);
+        let zero = k(self, 0);
         let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
+        let is_zero = self.s.m.cmp(c, pred::EQ, masked, zero);
+        let place = self.s.m.select(c, is_zero, one, masked);
         let k2 = k(self, 2);
         let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let (iu, align, void, mask) = (
@@ -3648,6 +3663,17 @@ impl<'a> Lower<'a> {
         // refit climbs from children to parents): globally coherent.
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
+        let k64k = self.s.m.i32(0xFFFF);
+        let within = self.s.m.bin(c, Bin::And, lo, k64k);
+        let byte = self.s.m.bin(c, Bin::Add, start, within);
+        (h, byte)
+    }
+
+    /// As [`Lower::memory_view`], for a wave-uniform scalar heap slot (`nonuniform = false`).
+    fn memory_view_uniform(&mut self, slot: V, start: V, lo: V) -> (V, V) {
+        let c = self.cur;
+        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        let h = self.s.heap_handle(c, slot, false, false, (11 | 0x1000 | coherent, 0));
         let k64k = self.s.m.i32(0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -4179,7 +4205,7 @@ impl<'a> Lower<'a> {
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
             // The console drops the two low bits of the final address.
             let lo = self.align4(lo);
-            let (h, byte) = self.memory(lo, hi, None, false);
+            let (h, byte) = self.memory_uniform(lo, hi, None, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(

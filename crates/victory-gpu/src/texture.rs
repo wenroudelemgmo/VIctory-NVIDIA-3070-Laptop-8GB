@@ -1638,9 +1638,18 @@ impl PreludeUpload {
     /// `list` (the prelude), the host texture in the copy destination state.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
         let texture = &self.copy.texture;
+        let held = self
+            .staging
+            .on_demand
+            .then(|| self.staging.detiled.load(std::sync::atomic::Ordering::Relaxed));
+        let backed = self.on_demand.as_ref().and_then(|od| od.tiled()).map(crate::tiles::Tiled::backed_mask);
         // The staging buffer lives as long as `self.staging`, which the
         // list's steps hold until it is reset.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
+            let mip = self.staging.part(i).0;
+            if !should_copy_subresource(held, backed, mip) {
+                continue;
+            }
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -1664,6 +1673,23 @@ impl PreludeUpload {
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
     }
+}
+
+fn should_copy_subresource(held: Option<u32>, backed: Option<u32>, mip: u32) -> bool {
+    if mip >= 32 {
+        return true;
+    }
+    if let Some(held) = held
+        && held & (1 << mip) == 0
+    {
+        return false;
+    }
+    if let Some(backed) = backed
+        && backed & (1 << mip) == 0
+    {
+        return false;
+    }
+    true
 }
 
 fn record_upload(
@@ -4360,6 +4386,15 @@ mod spare_linear_tests {
             assert_eq!(lfp, fingerprint(large.as_ptr() as u64, large.len() as u64));
             large[idx] = 0;
         }
+    }
+
+    #[test]
+    fn should_copy_subresource_skips_unheld_or_unbacked_mips() {
+        assert!(should_copy_subresource(None, None, 0));
+        assert!(should_copy_subresource(Some(0b0101), Some(0b0111), 2));
+        assert!(!should_copy_subresource(Some(0b0101), Some(0b0001), 2));
+        assert!(!should_copy_subresource(Some(0b0001), Some(0b0101), 2));
+        assert!(should_copy_subresource(Some(0), Some(0), 32));
     }
 }
 

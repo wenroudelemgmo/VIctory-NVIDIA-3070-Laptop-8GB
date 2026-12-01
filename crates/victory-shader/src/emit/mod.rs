@@ -728,6 +728,12 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// Opt-in / diagnostics (`VICTORY_WAVE_FORCE_LOCAL`): [`translate`] with each
+/// 32-lane host wave of a console wave64 program run as its own local wave.
+pub fn translate_local_waves(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_local_waves_any(|| translate(container))
+}
+
 mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
 mod water_light_writers;

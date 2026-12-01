@@ -274,6 +274,8 @@ pub(crate) struct Tiled {
     /// is held or was written by the card and has tiles (`u32::MAX`: none
     /// yet).
     shown: AtomicU32,
+    /// Bitmask of mip levels (`< 32`) currently backed by mapped tiles.
+    backed: AtomicU32,
     /// The levels held at the last upload (a bit a level).
     held: AtomicU32,
     /// The levels the card itself wrote, in lists submitted so far.
@@ -344,6 +346,7 @@ impl Tiled {
             levels,
             full,
             shown: AtomicU32::new(u32::MAX),
+            backed: AtomicU32::new(0),
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
             claimed: AtomicU32::new(0),
@@ -539,38 +542,54 @@ impl Tiled {
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
             wanted.push((first_packed, self.packed, None));
         }
+        // Allocate runs for all requested levels first, then batch UpdateTileMappings once per heap.
+        type HeapBatchEntry = (u32, u32, Option<usize>, Vec<(u32, u32)>);
+        let mut by_heap: Vec<(usize, ID3D12Heap, Vec<HeapBatchEntry>)> = Vec::new();
         for (subresource, tiles, level) in wanted {
             let Some((heap, index, runs)) = take(device, tiles) else {
                 continue;
             };
-            let at = D3D12_TILED_RESOURCE_COORDINATE {
-                X: 0,
-                Y: 0,
-                Z: 0,
-                Subresource: subresource,
-            };
-            let size = D3D12_TILE_REGION_SIZE {
-                NumTiles: tiles,
-                ..Default::default()
-            };
-            // One region, the subresource's tiles in order, on as many
-            // ranges of the heap as the runs taken.
-            let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
-            let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
-            let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
+            if let Some((_, _, entries)) = by_heap.iter_mut().find(|(id, _, _)| *id == index) {
+                entries.push((subresource, tiles, level, runs));
+            } else {
+                by_heap.push((index, heap, vec![(subresource, tiles, level, runs)]));
+            }
+        }
+        for (index, heap, entries) in by_heap {
+            let mut coords = Vec::with_capacity(entries.len());
+            let mut sizes = Vec::with_capacity(entries.len());
+            let total_runs: usize = entries.iter().map(|(_, _, _, runs)| runs.len()).sum();
+            let mut starts = Vec::with_capacity(total_runs);
+            let mut counts = Vec::with_capacity(total_runs);
+            for (subresource, tiles, _, runs) in &entries {
+                coords.push(D3D12_TILED_RESOURCE_COORDINATE {
+                    X: 0,
+                    Y: 0,
+                    Z: 0,
+                    Subresource: *subresource,
+                });
+                sizes.push(D3D12_TILE_REGION_SIZE {
+                    NumTiles: *tiles,
+                    ..Default::default()
+                });
+                for &(start, count) in runs {
+                    starts.push(start);
+                    counts.push(count);
+                }
+            }
+            let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; total_runs];
             let began = std::time::Instant::now();
-            // SAFETY: a live reserved texture and a live heap of ours; one
-            // region of `tiles` tiles from the subresource's first tile;
-            // `runs.len()` ranges whose counts add up to `tiles`, in three
-            // arrays of that length that live through the call.
+            // SAFETY: a live reserved texture and a live heap of ours; each
+            // region in `coords` / `sizes` maps `tiles` tiles across its own
+            // slice of `starts` / `counts` in order, all arrays living through the call.
             unsafe {
                 queue.UpdateTileMappings(
                     texture,
-                    1,
-                    Some(&raw const at),
-                    Some(&raw const size),
+                    coords.len() as u32,
+                    Some(coords.as_ptr()),
+                    Some(sizes.as_ptr()),
                     &heap,
-                    runs.len() as u32,
+                    flags.len() as u32,
                     Some(flags.as_ptr()),
                     Some(starts.as_ptr()),
                     Some(counts.as_ptr()),
@@ -580,15 +599,17 @@ impl Tiled {
             STATS[6].fetch_add(1, Ordering::Relaxed);
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             crate::host::tiles_mapped_on(queue);
-            match level {
-                Some(level) => given.levels[level] = true,
-                None => given.packed = true,
+            for (_, tiles, level, runs) in entries {
+                match level {
+                    Some(level) => given.levels[level] = true,
+                    None => given.packed = true,
+                }
+                for &(start, count) in &runs {
+                    given.runs.push((index, start, count));
+                }
+                STATS[2].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
+                STATS[5].fetch_add(1, Ordering::Relaxed);
             }
-            for &(start, count) in &runs {
-                given.runs.push((index, start, count));
-            }
-            STATS[2].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
-            STATS[5].fetch_add(1, Ordering::Relaxed);
         }
         let with_tiles = |level: u32| {
             if level < first_packed {
@@ -597,6 +618,13 @@ impl Tiled {
                 given.packed
             }
         };
+        let mut backed = 0u32;
+        for level in 0..self.levels.min(32) {
+            if with_tiles(level) {
+                backed |= 1 << level;
+            }
+        }
+        self.backed.store(backed, Ordering::Relaxed);
         let shown = (0..self.levels).find(|&level| has(level) && with_tiles(level)).unwrap_or(u32::MAX);
         self.shown.swap(shown, Ordering::Relaxed) != shown
     }
@@ -607,6 +635,11 @@ impl Tiled {
     pub(crate) fn first_shown(&self) -> Option<u32> {
         let shown = self.shown.load(Ordering::Relaxed);
         (shown != u32::MAX).then_some(shown)
+    }
+
+    /// Bitmask of mip levels (`< 32`) currently backed by mapped tiles.
+    pub(crate) fn backed_mask(&self) -> u32 {
+        self.backed.load(Ordering::Relaxed)
     }
 
     /// Whether level `level` has tiles.
@@ -1576,6 +1609,7 @@ void look() {
                 runs: Vec::new(),
             }),
             shown: AtomicU32::new(u32::MAX),
+            backed: AtomicU32::new(0),
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
             claimed: AtomicU32::new(0),

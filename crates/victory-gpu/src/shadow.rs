@@ -1884,15 +1884,63 @@ impl Flights {
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
-    let mut differs = 0u8;
-    for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
-        let wrote = if *n != *h { 0xffu8 } else { 0 };
-        let merged = (*t & !wrote) | (*n & wrote);
-        differs |= merged ^ *t;
-        *t = merged;
-        *h = (*h & !wrote) | (*n & wrote);
+    let n = now.len().min(held.len()).min(title.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2 and all three slices cover `n` bytes.
+        return unsafe { merge_piece_avx2(now, held, title, n) };
     }
-    differs != 0
+    merge_piece_scalar(&now[..n], &mut held[..n], &mut title[..n])
+}
+
+fn merge_piece_scalar(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    let mut differs = false;
+    for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
+        if *n != *h {
+            *h = *n;
+            if *t != *n {
+                *t = *n;
+                differs = true;
+            }
+        }
+    }
+    differs
+}
+
+/// [`merge_piece`] with 32-byte AVX2 comparisons: skips 32-byte blocks where
+/// `now == held` without writing either `held` or `title`.
+///
+/// # Safety
+/// AVX2, and `now`, `held`, `title` each hold at least `len` non-overlapping bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8], len: usize) -> bool {
+    use std::arch::x86_64::*;
+    let mut differs = false;
+    let mut i = 0;
+    let np = now.as_ptr();
+    let hp = held.as_mut_ptr();
+    let tp = title.as_mut_ptr();
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`, all pointers valid for `len` bytes.
+        unsafe {
+            let vn = _mm256_loadu_si256(np.add(i).cast());
+            let vh = _mm256_loadu_si256(hp.add(i).cast());
+            let eq = _mm256_cmpeq_epi8(vn, vh);
+            if _mm256_movemask_epi8(eq) != -1i32 {
+                _mm256_storeu_si256(hp.add(i).cast(), vn);
+                let vt = _mm256_loadu_si256(tp.add(i).cast());
+                let merged = _mm256_blendv_epi8(vn, vt, eq);
+                let xor = _mm256_xor_si256(merged, vt);
+                if _mm256_testz_si256(xor, xor) == 0 {
+                    _mm256_storeu_si256(tp.add(i).cast(), merged);
+                    differs = true;
+                }
+            }
+        }
+        i += 32;
+    }
+    differs | merge_piece_scalar(&now[i..len], &mut held[i..len], &mut title[i..len])
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
@@ -3737,11 +3785,90 @@ mod wide_tests {
 /// those are to be written, so a title write that lands between the read
 /// and the write elsewhere in the stretch stays (upstream VIctory #2009).
 /// `mask` is scratch.
+/// Appends contiguous differing byte runs encoded by bitmask `diff` starting
+/// at `base`, coalescing with an immediately preceding run in `runs`.
+#[inline]
+fn push_diff_mask(runs: &mut Vec<(usize, usize)>, base: usize, mut diff: u64) {
+    while diff != 0 {
+        let first = diff.trailing_zeros() as usize;
+        let count = (diff >> first).trailing_ones() as usize;
+        let at = base + first;
+        match runs.last_mut() {
+            Some((a, len)) if *a + *len == at => *len += count,
+            _ => runs.push((at, count)),
+        }
+        if first + count >= 64 {
+            break;
+        }
+        diff &= u64::MAX << (first + count);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn back_piece_avx2(host: &mut [u8], old: &[u8], title: &mut [u8], runs: &mut Vec<(usize, usize)>) {
+    use std::arch::x86_64::*;
+    let n = title.len();
+    let hp = host.as_mut_ptr();
+    let op = old.as_ptr();
+    let tp = title.as_mut_ptr();
+    let mut i = 0;
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n`, all three buffers cover `n` bytes.
+        unsafe {
+            let vh = _mm256_loadu_si256(hp.add(i).cast());
+            let vo = _mm256_loadu_si256(op.add(i).cast());
+            let vt = _mm256_loadu_si256(tp.add(i).cast());
+            let gpu = _mm256_andnot_si256(_mm256_cmpeq_epi8(vh, vo), _mm256_cmpeq_epi8(vt, vo));
+            let merged = _mm256_blendv_epi8(vt, vh, gpu);
+            let xor_h = _mm256_xor_si256(merged, vh);
+            if _mm256_testz_si256(xor_h, xor_h) == 0 {
+                _mm256_storeu_si256(hp.add(i).cast(), merged);
+            }
+            let diff_t = (!_mm256_movemask_epi8(_mm256_cmpeq_epi8(merged, vt))) as u32;
+            if diff_t != 0 {
+                _mm256_storeu_si256(tp.add(i).cast(), merged);
+                push_diff_mask(runs, i, u64::from(diff_t));
+            }
+        }
+        i += 32;
+    }
+    if i < n {
+        back_piece_scalar(&mut host[i..n], &old[i..n], &mut title[i..n], runs, i);
+    }
+}
+
+fn back_piece_scalar(host: &mut [u8], old: &[u8], title: &mut [u8], runs: &mut Vec<(usize, usize)>, base: usize) {
+    let mut push = |start: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == start => *n += len,
+        _ => runs.push((start, len)),
+    };
+    let mut run_start = None;
+    for (i, ((t, h), o)) in title.iter_mut().zip(host.iter_mut()).zip(old).enumerate() {
+        let gpu = (*h != *o) && (*t == *o);
+        let merged = if gpu { *h } else { *t };
+        let changed = merged != *t;
+        *t = merged;
+        *h = merged;
+        match (changed, run_start) {
+            (true, None) => run_start = Some(base + i),
+            (false, Some(start)) => {
+                push(start, base + i - start);
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = run_start {
+        push(start, base + title.len() - start);
+    }
+}
+
 fn back_piece(
     host: &mut [u8],
     old: &[u8],
     title: &mut Vec<u8>,
-    mask: &mut Vec<u8>,
+    _mask: &mut Vec<u8>,
     runs: &mut Vec<(usize, usize)>,
     read: impl FnOnce(usize, &mut [u8]) -> bool,
 ) -> Option<(usize, usize)> {
@@ -3758,45 +3885,19 @@ fn back_piece(
     if !read(first, title) {
         return None;
     }
-    // Title memory with the GPU's bytes put in; the copy takes the title's
-    // bytes in turn.
-    // Without a branch, so the loop runs many bytes at a time: the GPU's
-    // byte where the copy's byte is not what it was before the submission
-    // and the title left its byte as it was, else the title's. (With the
-    // two searches above this was 44 ms a frame for 970 pieces.)
     // Where the shader and the title both changed a byte while the GPU ran,
     // the title's stays: the shader computed its byte from the copy's older
     // data (one cleared a bit of a record the title had already replaced,
     // and copying it back broke the title's object: an access violation
     // through 0xffffffff00000000; PalmVIDev e0b70476, VIctory f39c6c2).
-    mask.clear();
-    mask.resize(n, 0);
-    let mut differs = 0u8;
-    for (((t, h), o), m) in title.iter_mut().zip(host.iter_mut()).zip(old).zip(mask.iter_mut()) {
-        let gpu = if (*h != *o) & (*t == *o) { 0xffu8 } else { 0 };
-        let merged = (*t & !gpu) | (*h & gpu);
-        *m = merged ^ *t;
-        differs |= *m;
-        *t = merged;
-        *h = merged;
+    #[cfg(target_arch = "x86_64")]
+    if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2 and slices are valid for `n` bytes.
+        unsafe { back_piece_avx2(host, old, title, runs) };
+        return (!runs.is_empty()).then_some((first, n));
     }
-    if differs == 0 {
-        return None;
-    }
-    let mut i = 0;
-    while i < n {
-        while i < n && mask[i] == 0 {
-            i += 1;
-        }
-        let start = i;
-        while i < n && mask[i] != 0 {
-            i += 1;
-        }
-        if i > start {
-            runs.push((start, i - start));
-        }
-    }
-    Some((first, n))
+    back_piece_scalar(host, old, title, runs, 0);
+    (!runs.is_empty()).then_some((first, n))
 }
 
 /// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
@@ -3832,6 +3933,15 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2 and both slices cover `n` bytes.
+        return unsafe { changed_runs_avx2(now, was, n) };
+    }
+    changed_runs_scalar(now, was, n)
+}
+
+fn changed_runs_scalar(now: &[u8], was: &[u8], n: usize) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
@@ -3858,6 +3968,54 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// [`changed_runs`] using 64-byte AVX2 comparisons and bitmask run extraction.
+///
+/// # Safety
+/// AVX2, and `now` and `was` each cover at least `n` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8], n: usize) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    let np = now.as_ptr();
+    let wp = was.as_ptr();
+    while i + 64 <= n {
+        // SAFETY: `i + 64 <= n`.
+        let (eq0, eq1) = unsafe {
+            let a0 = _mm256_loadu_si256(np.add(i).cast());
+            let b0 = _mm256_loadu_si256(wp.add(i).cast());
+            let a1 = _mm256_loadu_si256(np.add(i + 32).cast());
+            let b1 = _mm256_loadu_si256(wp.add(i + 32).cast());
+            let c0 = _mm256_cmpeq_epi8(a0, b0);
+            let c1 = _mm256_cmpeq_epi8(a1, b1);
+            (_mm256_movemask_epi8(c0), _mm256_movemask_epi8(c1))
+        };
+        if (eq0 & eq1) != -1i32 {
+            let differ = u64::from((!eq0) as u32) | (u64::from((!eq1) as u32) << 32);
+            push_diff_mask(&mut runs, i, differ);
+        }
+        i += 64;
+    }
+    while i < n {
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        match runs.last_mut() {
+            Some((a, len)) if *a + *len == first => *len += i - first,
+            _ => runs.push((first, i - first)),
+        }
+    }
+    runs
+}
+
 /// The kernel's page.
 const KERNEL_PAGE: usize = 4096;
 
@@ -3875,6 +4033,15 @@ const KERNEL_PAGE: usize = 4096;
 /// same goes up whole, as before, and so does every other.
 fn land_echo() -> bool {
     crate::toggled!("VICTORY_LAND_ECHO")
+}
+
+/// Whether every page a copy in the card's memory held before and that is
+/// written since is looked at 4 KiB at a time as [`land_echo`] looks at the
+/// pages a landing wrote, and only the 4 KiB that changed go up (on by
+/// default; `VICTORY_TAKE_BLOCKS=0`: the page goes up whole; `VICTORY_AB` can
+/// name it).
+fn take_blocks() -> bool {
+    crate::toggled!("VICTORY_TAKE_BLOCKS")
 }
 
 /// Whether a copy remembers more of the ranges it took whole than the last
@@ -5229,6 +5396,68 @@ mod merge_tests {
         assert!(changed_runs(&[], &[]).is_empty());
     }
 
+    #[test]
+    fn avx2_merge_back_and_runs_match_scalar_across_lengths_and_patterns() {
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for len in [0, 1, 7, 31, 32, 33, 63, 64, 65, 95, 128, 255, 513, 4097] {
+            let old: Vec<u8> = (0..len).map(|i| (i * 11 + 3) as u8).collect();
+            let mut now = old.clone();
+            let mut title0 = old.clone();
+            for _ in 0..(len / 6).max(1) {
+                if len == 0 {
+                    break;
+                }
+                let idx = next() as usize % len;
+                now[idx] ^= (next() & 0xff) as u8;
+                if next() & 3 == 0 {
+                    title0[idx] ^= 0x3c;
+                }
+            }
+            let (mut held_s, mut title_s) = (old.clone(), title0.clone());
+            let (mut held_v, mut title_v) = (old.clone(), title0.clone());
+            assert_eq!(
+                super::merge_piece_scalar(&now, &mut held_s, &mut title_s),
+                super::merge_piece(&now, &mut held_v, &mut title_v),
+                "merge bool mismatch at len={len}"
+            );
+            assert_eq!(held_s, held_v, "merge held mismatch at len={len}");
+            assert_eq!(title_s, title_v, "merge title mismatch at len={len}");
+            assert_eq!(
+                super::changed_runs_scalar(&now, &old, len),
+                changed_runs(&now, &old),
+                "changed_runs mismatch at len={len}"
+            );
+
+            let (mut host_s, mut title_bs) = (now.clone(), title0.clone());
+            let mut runs_s = Vec::new();
+            super::back_piece_scalar(&mut host_s, &old, &mut title_bs, &mut runs_s, 0);
+
+            let (mut host_v, mut title_bv) = (now.clone(), title0.clone());
+            let (mut mask, mut runs_v) = (Vec::new(), Vec::new());
+            if let Some(first) = super::first_difference(&host_v, &old) {
+                let last = super::last_difference(&host_v, &old).unwrap_or(first);
+                let slice_n = last + 1 - first;
+                title_bv.truncate(first + slice_n);
+                let mut scratch = Vec::new();
+                let res = back_piece(&mut host_v, &old, &mut scratch, &mut mask, &mut runs_v, |off, into| {
+                    into.copy_from_slice(&title0[off..off + into.len()]);
+                    true
+                });
+                let expected_changed = !runs_s.is_empty();
+                assert_eq!(res.is_some(), expected_changed, "back_piece res mismatch len={len}");
+                if expected_changed {
+                    let abs_v: Vec<(usize, usize)> = runs_v.iter().map(|&(a, l)| (first + a, l)).collect();
+                    assert_eq!(abs_v, runs_s, "back_piece runs mismatch len={len}");
+                    assert_eq!(&scratch[..], &title_bs[first..=last], "back_piece scratch mismatch len={len}");
+                }
+            }
+        }
+    }
+
     fn own_copies(at: usize, runs: &[(usize, usize)]) -> i64 {
         runs.iter().filter(|&&(r, m)| !crate::host::goes_as_words(at + r, m)).count() as i64
     }
@@ -5537,7 +5766,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -5545,13 +5774,39 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
+        assert_eq!(copy.take_dirty(), []);
+        drop(room);
+    }
+
+    /// With every page looked at ([`super::take_blocks`]), only the 4 KiB the
+    /// title changed go up, landing or not.
+    #[test]
+    fn only_the_blocks_the_title_changed_go_up() {
+        const PAGES: usize = 6;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        // SAFETY (both): in `room`.
+        unsafe {
+            ((title + KERNEL_PAGE + 100) as *mut u8).write_volatile(9);
+            ((title + 4 * KERNEL_PAGE + 4095) as *mut u8).write_volatile(9);
+        }
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
+        assert_eq!(super::joined(dirty), [part(1, 2), part(4, 5)]);
+        assert_eq!((side[KERNEL_PAGE + 100], side[4 * KERNEL_PAGE + 4095]), (9, 9));
+        // Nothing changed since: nothing goes up.
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -7772,8 +8027,9 @@ impl Shadow {
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
-    /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    /// are, and nothing of them is sent ([`land_echo`]). With `all`, every
+    /// page of it is looked at so ([`take_blocks`]).
+    fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -7787,11 +8043,12 @@ impl Shadow {
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
+                if landed && next - at == KERNEL_PAGE {
                     bits[page / 64] &= !(1 << (page % 64));
                 }
+                let noted = landed || all;
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
@@ -7854,8 +8111,11 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+            if known && self.card.is_some() && !crate::host::upcheck::on() {
+                let blocks = take_blocks();
+                if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
+                    return self.take_landed(from, to, blocks);
+                }
             }
             return self.copy(from, to);
         };
@@ -8290,22 +8550,30 @@ impl Shadow {
         title.clear();
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
-        let was = title.clone();
-        let mut changed = false;
-        for (a, b) in outside(at, at + n, skip) {
-            let (a, b) = (a - at, b - at);
-            // Title memory that is not mapped: the CPU's side keeps what
-            // the card wrote, as before; `title` is scratch then.
-            changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
+        thread_local! {
+            static MERGE_WAS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        if !mapped || !changed {
-            return 0;
-        }
-        let put = put_changed(start + at, &was, title);
-        if put > 0 {
-            self.check_gpu_ro_merge(start + at, n, "card_merge_relay");
-        }
-        put
+        MERGE_WAS.with_borrow_mut(|was| {
+            if mapped {
+                was.clear();
+                was.extend_from_slice(title);
+            }
+            let mut changed = false;
+            for (a, b) in outside(at, at + n, skip) {
+                let (a, b) = (a - at, b - at);
+                // Title memory that is not mapped: the CPU's side keeps what
+                // the card wrote, as before; `title` is scratch then.
+                changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
+            }
+            if !mapped || !changed {
+                return 0;
+            }
+            let put = put_changed(start + at, was, title);
+            if put > 0 {
+                self.check_gpu_ro_merge(start + at, n, "card_merge_relay");
+            }
+            put
+        })
     }
 }
 

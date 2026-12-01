@@ -5,15 +5,22 @@
 //! Modes (`VICTORY_VRS`):
 //! - `0` / `off` (default): disabled (no host VRS calls).
 //! - `1` / `soft` / `foveated` / `tier2`: keeps `1x1` shading rate inside the central
-//!   ~65% screen region (focus & character), transitions to `1x2`/`2x1` in the
-//!   outer ring and `2x2` in the extreme corners via a hardware Tier 2 screen-space
-//!   shading-rate image (`R8_UINT`, 16x16 tiles on Ampere), applied only on opaque
-//!   depth-writing color render passes (`>= 640x360`, never depth-only shadows,
-//!   deferred read-only-depth passes, post-processing, or UI).
+//!   ~65% screen region (`r <= 0.68`), transitions to `1x2`/`2x1` in the outer ring
+//!   (`0.68..=0.92`) and `2x2` in the extreme corners (`> 0.92`).
+//! - `balanced` / `med` / `medium`: tighter foveated radii (`r <= 0.56` at `1x1`,
+//!   `0.56..=0.82` at `1x2`/`2x1`, `> 0.82` at `2x2`) for extra pixel savings while
+//!   preserving full center sharpness.
 //! - `1x2` / `2x1` / `2x2`: uniform Tier 1 coarse shading rate on eligible passes.
+//!
+//! Eligible passes (`>= 640x360`):
+//! - Opaque depth-writing color passes (`color_targets > 0 && depth_write`), and
+//! - Multi-target G-buffer geometry passes running after a Z-prepass
+//!   (`color_targets >= 2 && depth_equal`).
+//! Shadow/depth-only passes, single-target read-only-depth passes (deferred lighting,
+//! decals, fog, post-processing), and UI are always kept at `1x1`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -29,6 +36,7 @@ pub(crate) enum Mode {
     Rate1x2 = 3,
     Rate2x1 = 4,
     Rate2x2 = 5,
+    Balanced = 6,
 }
 
 impl Mode {
@@ -36,6 +44,7 @@ impl Mode {
         match spec.trim().to_ascii_lowercase().as_str() {
             "" | "0" | "off" => Self::Off,
             "1" | "soft" | "foveated" | "tier2" => Self::Soft,
+            "balanced" | "med" | "medium" => Self::Balanced,
             "1x2" => Self::Rate1x2,
             "2x1" => Self::Rate2x1,
             "2x2" => Self::Rate2x2,
@@ -49,7 +58,16 @@ impl Mode {
             3 => Self::Rate1x2,
             4 => Self::Rate2x1,
             5 => Self::Rate2x2,
+            6 => Self::Balanced,
             _ => Self::Off,
+        }
+    }
+
+    fn foveated_radii(self) -> Option<(f32, f32)> {
+        match self {
+            Self::Soft => Some((0.68, 0.92)),
+            Self::Balanced => Some((0.56, 0.82)),
+            _ => None,
         }
     }
 }
@@ -112,13 +130,8 @@ pub(crate) fn caps(host: &crate::host::Host) -> Caps {
 
 /// Builds a foveated screen-space `R8_UINT` shading rate map (`tiles_x * tiles_y`
 /// bytes) using `D3D12_SHADING_RATE_*` encodings (`0x0 = 1x1`, `0x1 = 1x2`,
-/// `0x4 = 2x1`, `0x5 = 2x2`).
-///
-/// Keeps `1x1` across the central ~65% of the frame (normalized radius `<= 0.68`)
-/// so the character, crosshair, and main focus area remain full-resolution,
-/// steps gently to directional `1x2`/`2x1` in the outer ring (`0.68..=0.92`),
-/// and uses `2x2` only in the extreme periphery (`> 0.92`).
-pub(crate) fn build_foveated_map(tiles_x: u32, tiles_y: u32) -> Vec<u8> {
+/// `0x4 = 2x1`, `0x5 = 2x2`) for `mode`'s inner/outer normalized radii.
+pub(crate) fn build_foveated_map_for(mode: Mode, tiles_x: u32, tiles_y: u32) -> Vec<u8> {
     const R1X1: u8 = 0x0;
     const R1X2: u8 = 0x1;
     const R2X1: u8 = 0x4;
@@ -128,6 +141,9 @@ pub(crate) fn build_foveated_map(tiles_x: u32, tiles_y: u32) -> Vec<u8> {
     if tiles_x == 0 || tiles_y == 0 {
         return out;
     }
+    let (inner, outer) = mode.foveated_radii().unwrap_or((0.68, 0.92));
+    let inner2 = inner * inner;
+    let outer2 = outer * outer;
     let cx = tiles_x as f32 * 0.5;
     let cy = tiles_y as f32 * 0.5;
     for y in 0..tiles_y {
@@ -135,9 +151,9 @@ pub(crate) fn build_foveated_map(tiles_x: u32, tiles_y: u32) -> Vec<u8> {
         for x in 0..tiles_x {
             let nx = ((x as f32 + 0.5) - cx) / cx.max(1.0);
             let r2 = nx * nx + ny * ny;
-            let rate = if r2 <= 0.68 * 0.68 {
+            let rate = if r2 <= inner2 {
                 R1X1
-            } else if r2 <= 0.92 * 0.92 {
+            } else if r2 <= outer2 {
                 // Horizontal coarsening on left/right edges, vertical on top/bottom.
                 if nx.abs() >= ny.abs() { R2X1 } else { R1X2 }
             } else {
@@ -149,6 +165,11 @@ pub(crate) fn build_foveated_map(tiles_x: u32, tiles_y: u32) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
+pub(crate) fn build_foveated_map(tiles_x: u32, tiles_y: u32) -> Vec<u8> {
+    build_foveated_map_for(Mode::Soft, tiles_x, tiles_y)
+}
+
 struct ImageEntry {
     resource: ID3D12Resource,
 }
@@ -156,19 +177,20 @@ struct ImageEntry {
 // SAFETY: `ID3D12Resource` is free-threaded and kept read-only in `SHADING_RATE_SOURCE`.
 unsafe impl Send for ImageEntry {}
 
-static IMAGES: Mutex<Option<HashMap<(u32, u32), ImageEntry>>> = Mutex::new(None);
+static IMAGES: Mutex<Option<HashMap<(u8, u32, u32), ImageEntry>>> = Mutex::new(None);
 
-fn foveated_image(host: &crate::host::Host, tiles_x: u32, tiles_y: u32) -> Option<ID3D12Resource> {
+fn foveated_image(host: &crate::host::Host, mode: Mode, tiles_x: u32, tiles_y: u32) -> Option<ID3D12Resource> {
     let mut guard = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
-    if let Some(entry) = map.get(&(tiles_x, tiles_y)) {
+    let key = (mode as u8, tiles_x, tiles_y);
+    if let Some(entry) = map.get(&key) {
         return Some(entry.resource.clone());
     }
-    let resource = create_foveated_image(host, tiles_x, tiles_y)
-        .inspect_err(|e| tracing::warn!(tiles_x, tiles_y, error = %e, "VRS Tier 2 image creation failed"))
+    let resource = create_foveated_image(host, mode, tiles_x, tiles_y)
+        .inspect_err(|e| tracing::warn!(?mode, tiles_x, tiles_y, error = %e, "VRS Tier 2 image creation failed"))
         .ok()?;
     map.insert(
-        (tiles_x, tiles_y),
+        key,
         ImageEntry {
             resource: resource.clone(),
         },
@@ -178,10 +200,11 @@ fn foveated_image(host: &crate::host::Host, tiles_x: u32, tiles_y: u32) -> Optio
 
 fn create_foveated_image(
     host: &crate::host::Host,
+    mode: Mode,
     tiles_x: u32,
     tiles_y: u32,
 ) -> windows::core::Result<ID3D12Resource> {
-    let data = build_foveated_map(tiles_x, tiles_y);
+    let data = build_foveated_map_for(mode, tiles_x, tiles_y);
     let row_pitch = (tiles_x as usize).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize);
     let upload_bytes = (row_pitch * tiles_y as usize) as u64;
 
@@ -301,6 +324,7 @@ fn create_foveated_image(
         host.execute_sync_internal(&list);
         drop(upload);
         tracing::info!(
+            ?mode,
             tiles_x,
             tiles_y,
             "VRS Tier 2 foveated shading-rate image ready"
@@ -309,18 +333,22 @@ fn create_foveated_image(
     }
 }
 
+fn is_eligible(color_targets: usize, depth_write: bool, depth_equal: bool, vp_w: u32, vp_h: u32) -> bool {
+    vp_w >= 640 && vp_h >= 360 && ((color_targets > 0 && depth_write) || (color_targets >= 2 && depth_equal))
+}
+
+static LOGGED_DEPTH_WRITE: AtomicBool = AtomicBool::new(false);
+static LOGGED_DEPTH_EQUAL: AtomicBool = AtomicBool::new(false);
+
 /// Applies the configured host VRS state to `list` for a graphics draw with
 /// color target count `color_targets`, active depth-writing PSO+DSV state
-/// `depth_write`, and active viewport `(vp_w, vp_h)`.
-///
-/// Only applies coarse shading on opaque 3D depth-writing color passes
-/// (`color_targets > 0 && depth_write && vp_w >= 640 && vp_h >= 360`);
-/// shadow/depth-only passes, read-only-depth deferred/decal/fog passes,
-/// post-DLSS tonemap/composite passes, and UI are always kept at `1x1`.
+/// `depth_write`, active depth-equal PSO+DSV state `depth_equal` (G-buffer
+/// geometry passes after a Z-prepass), and active viewport `(vp_w, vp_h)`.
 pub(crate) fn apply_for_draw(
     list: &crate::host::HostList,
     color_targets: usize,
     depth_write: bool,
+    depth_equal: bool,
     vp_w: u32,
     vp_h: u32,
     last_key: &mut u64,
@@ -336,22 +364,29 @@ pub(crate) fn apply_for_draw(
     if c.tier == 0 {
         return;
     }
-    let eligible = color_targets > 0 && depth_write && vp_w >= 640 && vp_h >= 360;
+    let eligible = is_eligible(color_targets, depth_write, depth_equal, vp_w, vp_h);
     let (rate, image_dims) = if !eligible {
         (D3D12_SHADING_RATE_1X1, None)
     } else {
         match m {
-            Mode::Soft if c.tier >= 2 && c.tile_size > 0 => (
+            Mode::Soft | Mode::Balanced if c.tier >= 2 && c.tile_size > 0 => (
                 D3D12_SHADING_RATE_1X1,
                 Some((vp_w.div_ceil(c.tile_size), vp_h.div_ceil(c.tile_size))),
             ),
-            Mode::Soft => (D3D12_SHADING_RATE_1X1, None),
+            Mode::Soft | Mode::Balanced => (D3D12_SHADING_RATE_1X1, None),
             Mode::Rate1x2 => (D3D12_SHADING_RATE_1X2, None),
             Mode::Rate2x1 => (D3D12_SHADING_RATE_2X1, None),
             Mode::Rate2x2 => (D3D12_SHADING_RATE_2X2, None),
             Mode::Off => return,
         }
     };
+    if eligible {
+        if depth_write && !LOGGED_DEPTH_WRITE.swap(true, Ordering::Relaxed) {
+            tracing::info!(?m, color_targets, vp_w, vp_h, "VRS engaged on opaque depth-write pass");
+        } else if !depth_write && depth_equal && !LOGGED_DEPTH_EQUAL.swap(true, Ordering::Relaxed) {
+            tracing::info!(?m, color_targets, vp_w, vp_h, "VRS engaged on post-Z-prepass G-buffer (depth_equal) pass");
+        }
+    }
     let key = (u64::from(m as u8) << 56)
         | (u64::from(rate.0 as u32) << 48)
         | match image_dims {
@@ -365,7 +400,7 @@ pub(crate) fn apply_for_draw(
         return;
     };
     if let Some((tx, ty)) = image_dims
-        && let Some(img) = foveated_image(host, tx, ty)
+        && let Some(img) = foveated_image(host, m, tx, ty)
     {
         let combiners = [
             D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
@@ -423,8 +458,31 @@ mod tests {
         assert_eq!(Mode::parse("0"), Mode::Off);
         assert_eq!(Mode::parse("soft"), Mode::Soft);
         assert_eq!(Mode::parse("tier2"), Mode::Soft);
+        assert_eq!(Mode::parse("balanced"), Mode::Balanced);
+        assert_eq!(Mode::parse("med"), Mode::Balanced);
+        assert_eq!(Mode::parse("medium"), Mode::Balanced);
         assert_eq!(Mode::parse("1x2"), Mode::Rate1x2);
         assert_eq!(Mode::parse("2x1"), Mode::Rate2x1);
         assert_eq!(Mode::parse("2x2"), Mode::Rate2x2);
+    }
+
+    #[test]
+    fn balanced_mode_coarsens_more_tiles_than_soft_while_keeping_center_full_res() {
+        let (tx, ty) = (120, 68);
+        let soft = build_foveated_map_for(Mode::Soft, tx, ty);
+        let bal = build_foveated_map_for(Mode::Balanced, tx, ty);
+        assert_eq!(bal[((ty / 2) * tx + (tx / 2)) as usize], 0x0);
+        let coarse = |m: &[u8]| m.iter().filter(|&&r| r != 0x0).count();
+        assert!(coarse(&bal) > coarse(&soft));
+    }
+
+    #[test]
+    fn eligibility_covers_depth_write_and_gbuffer_depth_equal_only() {
+        assert!(is_eligible(1, true, false, 1920, 1080));
+        assert!(is_eligible(4, false, true, 1920, 1080));
+        assert!(!is_eligible(1, false, true, 1920, 1080), "single-target depth-equal stays 1x1");
+        assert!(!is_eligible(0, true, false, 1920, 1080), "depth-only shadow stays 1x1");
+        assert!(!is_eligible(4, false, false, 1920, 1080), "read-only non-equal stays 1x1");
+        assert!(!is_eligible(4, true, false, 320, 180), "small targets stay 1x1");
     }
 }

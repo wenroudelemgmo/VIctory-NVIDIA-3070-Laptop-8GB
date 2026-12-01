@@ -45,6 +45,7 @@ pub(crate) struct Pending {
     /// [`Queue::slow`] while [`compute_kept`] is on.
     was_early_compute: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    completion: Completion,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -163,6 +164,7 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
 struct DeadRtPolicy {
     skip_dead: bool,
     skip_skin_hair: bool,
+    skip_bvh_only: bool,
     skip_gather_copy: bool,
     skip_rt_trace: bool,
 }
@@ -172,17 +174,20 @@ impl DeadRtPolicy {
         builder_env: Option<&std::ffi::OsStr>,
         skip_dead_env: Option<&std::ffi::OsStr>,
         skip_skin_hair_env: Option<&std::ffi::OsStr>,
+        skip_bvh_only_env: Option<&std::ffi::OsStr>,
         skip_gather_copy_env: Option<&std::ffi::OsStr>,
         skip_rt_trace_env: Option<&std::ffi::OsStr>,
     ) -> Self {
         let builder_on = builder_env.is_some_and(|v| v == "1");
         let skip_dead = !builder_on && skip_dead_env.is_some_and(|v| v == "1");
         let skip_skin_hair = !builder_on && skip_skin_hair_env.is_some_and(|v| v == "1");
+        let skip_bvh_only = !builder_on && skip_bvh_only_env.is_some_and(|v| v == "1");
         let skip_gather_copy = !builder_on && skip_gather_copy_env.is_some_and(|v| v == "1");
         let skip_rt_trace = !builder_on && skip_rt_trace_env.is_some_and(|v| v == "1");
         Self {
             skip_dead,
             skip_skin_hair,
+            skip_bvh_only,
             skip_gather_copy,
             skip_rt_trace,
         }
@@ -197,13 +202,20 @@ impl DeadRtPolicy {
                 hw.as_deref().or(std::env::var_os("VICTORY_BVH_BUILDER").as_deref()),
                 std::env::var_os("VICTORY_RT_SKIP_DEAD").as_deref(),
                 std::env::var_os("VICTORY_RT_SKIP_SKIN_HAIR").as_deref(),
+                std::env::var_os("VICTORY_RT_SKIP_BVH_ONLY").as_deref(),
                 std::env::var_os("VICTORY_RT_SKIP_GATHER_COPY").as_deref(),
                 std::env::var_os("VICTORY_SKIP_RT_TRACE").as_deref(),
             );
-            if policy.skip_dead || policy.skip_skin_hair || policy.skip_gather_copy || policy.skip_rt_trace {
+            if policy.skip_dead
+                || policy.skip_skin_hair
+                || policy.skip_bvh_only
+                || policy.skip_gather_copy
+                || policy.skip_rt_trace
+            {
                 tracing::info!(
                     skip_dead = policy.skip_dead,
                     skip_skin_hair = policy.skip_skin_hair,
+                    skip_bvh_only = policy.skip_bvh_only,
                     skip_gather_copy = policy.skip_gather_copy,
                     skip_rt_trace = policy.skip_rt_trace,
                     "opt-in ray-tracing compute pass skipping enabled while BVH builder is off"
@@ -215,7 +227,12 @@ impl DeadRtPolicy {
 }
 
 fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'static str> {
-    if !policy.skip_dead && !policy.skip_skin_hair && !policy.skip_gather_copy && !policy.skip_rt_trace {
+    if !policy.skip_dead
+        && !policy.skip_skin_hair
+        && !policy.skip_bvh_only
+        && !policy.skip_gather_copy
+        && !policy.skip_rt_trace
+    {
         return None;
     }
     for shader in shaders {
@@ -229,10 +246,10 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
             Some(DeadRtKind::Hair) if policy.skip_dead || policy.skip_skin_hair => {
                 return Some("ray-tracing hair geometry pass without BVH, left out");
             }
-            Some(DeadRtKind::ProbeTraceBvh) if policy.skip_dead => {
+            Some(DeadRtKind::ProbeTraceBvh) if policy.skip_dead || policy.skip_bvh_only => {
                 return Some("screen-probe BVH trace pass without BVH, left out");
             }
-            Some(DeadRtKind::RaytraceVBuffer) if policy.skip_dead => {
+            Some(DeadRtKind::RaytraceVBuffer) if policy.skip_dead || policy.skip_bvh_only => {
                 return Some("ray-tracing vbuffer pass without BVH, left out");
             }
             Some(DeadRtKind::PrimaryGatherCopy) if policy.skip_gather_copy => {
@@ -401,6 +418,7 @@ impl Pending {
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
             made: OnceLock::new(),
+            completion: Completion::default(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             maker: AtomicU64::new(0),
@@ -431,12 +449,14 @@ impl Pending {
     }
 
     fn make_with(&self, build: impl FnOnce(&mut bool) -> Option<HostPipeline>) {
+        let mut notify = false;
         {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
             if self.made.get().is_none() && self.retry_blocked() {
                 // A queued worker or synchronous caller may arrive after another
                 // has deferred this same object. Release the queue entry as well.
                 let _ = self.queue_state.compare_exchange(MAKING, NOT_QUEUED, Ordering::Relaxed, Ordering::Relaxed);
+                notify = true;
             } else if self.made.get().is_none() {
                 let mut driver_oom = false;
                 crate::memguard::take_deferred();
@@ -459,11 +479,12 @@ impl Pending {
                 if !settle(&self.made, built, deferred) && self.made.get().is_none() {
                     self.defer(driver_oom);
                 }
+                notify = true;
             }
         }
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        if notify {
+            self.completion.notify();
+        }
     }
 }
 
@@ -574,8 +595,24 @@ pub(crate) fn hashes(p: &Pending) -> String {
     hashes.join("+")
 }
 
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Only wakes waiters for the pipeline that published a result or deferral.
+/// The result itself (a PSO or a refusal) still lives in `made`.
+#[derive(Default)]
+struct Completion {
+    lock: Mutex<()>,
+    done: Condvar,
+    #[cfg(test)]
+    notifications: AtomicU64,
+}
+
+impl Completion {
+    fn notify(&self) {
+        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        self.notifications.fetch_add(1, Ordering::Relaxed);
+        self.done.notify_all();
+    }
+}
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -1084,8 +1121,7 @@ fn screen_wait_once() -> bool {
 
 /// Waits for a build or a memory deferral. Returns whether the budget ran out.
 fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = p.completion.lock.lock().unwrap_or_else(|e| e.into_inner());
     // A driver-retry worker can release its claim because another key took the
     // shared slot. The cooldown can expire before the waiter runs again;
     // only a future demand can queue another attempt.
@@ -1098,7 +1134,7 @@ fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
             return true;
         }
         let _span = crate::timeline::span("wait for demanded pipeline");
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        held = p.completion.done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     false
 }
@@ -2036,13 +2072,37 @@ mod tests {
                 result.send(timed_out).unwrap();
             });
             started.recv().unwrap();
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|error| error.into_inner());
-            p.retry_at.store(u64::MAX, Ordering::Relaxed);
-            done.notify_all();
-            drop(_held);
+            {
+                let _held = p.completion.lock.lock().unwrap_or_else(|error| error.into_inner());
+                p.retry_at.store(u64::MAX, Ordering::Relaxed);
+                p.completion.done.notify_all();
+            }
             assert!(!finished.recv_timeout(Duration::from_secs(2)).expect("waiter left on deferral"));
             assert!(p.made.get().is_none());
+        });
+    }
+
+    #[test]
+    fn completing_another_pipeline_does_not_notify_this_waiter() {
+        let wanted = Pending::new(Vec::new(), None);
+        let other = Pending::new(Vec::new(), None);
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (finished, results) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let wanted = &wanted;
+            s.spawn(move || {
+                entered.send(()).unwrap();
+                let timed_out = wait_for_pipeline(wanted, Instant::now(), Duration::from_secs(5));
+                finished.send(!timed_out && wanted.made.get().is_some()).unwrap();
+            });
+            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            other.make();
+            other.make();
+            assert_eq!(other.completion.notifications.load(Ordering::Relaxed), 1);
+            assert_eq!(wanted.completion.notifications.load(Ordering::Relaxed), 0);
+            wanted.make();
+            assert!(results.recv_timeout(Duration::from_secs(2)).unwrap());
+            assert_eq!(wanted.completion.notifications.load(Ordering::Relaxed), 1);
         });
     }
 
@@ -2718,73 +2778,91 @@ mod tests {
         let s = OsStr::new;
 
         assert_eq!(
-            DeadRtPolicy::from_env(None, None, None, None, None),
+            DeadRtPolicy::from_env(None, None, None, None, None, None),
             DeadRtPolicy {
                 skip_dead: false,
                 skip_skin_hair: false,
+                skip_bvh_only: false,
                 skip_gather_copy: false,
                 skip_rt_trace: false,
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(Some(s("0")), Some(s("0")), Some(s("0")), Some(s("0")), Some(s("0"))),
+            DeadRtPolicy::from_env(Some(s("0")), Some(s("0")), Some(s("0")), Some(s("0")), Some(s("0")), Some(s("0"))),
             DeadRtPolicy {
                 skip_dead: false,
                 skip_skin_hair: false,
+                skip_bvh_only: false,
                 skip_gather_copy: false,
                 skip_rt_trace: false,
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(None, Some(s("1")), None, None, None),
+            DeadRtPolicy::from_env(None, Some(s("1")), None, None, None, None),
             DeadRtPolicy {
                 skip_dead: true,
                 skip_skin_hair: false,
+                skip_bvh_only: false,
                 skip_gather_copy: false,
                 skip_rt_trace: false,
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(None, None, Some(s("1")), None, None),
+            DeadRtPolicy::from_env(None, None, Some(s("1")), None, None, None),
             DeadRtPolicy {
                 skip_dead: false,
                 skip_skin_hair: true,
+                skip_bvh_only: false,
                 skip_gather_copy: false,
                 skip_rt_trace: false,
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(None, None, None, Some(s("1")), None),
+            DeadRtPolicy::from_env(None, None, None, Some(s("1")), None, None),
             DeadRtPolicy {
                 skip_dead: false,
                 skip_skin_hair: false,
+                skip_bvh_only: true,
+                skip_gather_copy: false,
+                skip_rt_trace: false,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(None, None, None, None, Some(s("1")), None),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_skin_hair: false,
+                skip_bvh_only: false,
                 skip_gather_copy: true,
                 skip_rt_trace: false,
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(None, None, None, None, Some(s("1"))),
+            DeadRtPolicy::from_env(None, None, None, None, None, Some(s("1"))),
             DeadRtPolicy {
                 skip_dead: false,
                 skip_skin_hair: false,
+                skip_bvh_only: false,
                 skip_gather_copy: false,
                 skip_rt_trace: true,
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(Some(s("0")), Some(s("1")), Some(s("1")), Some(s("1")), Some(s("1"))),
+            DeadRtPolicy::from_env(Some(s("0")), Some(s("1")), Some(s("1")), Some(s("1")), Some(s("1")), Some(s("1"))),
             DeadRtPolicy {
                 skip_dead: true,
                 skip_skin_hair: true,
+                skip_bvh_only: true,
                 skip_gather_copy: true,
                 skip_rt_trace: true,
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(Some(s("1")), Some(s("1")), Some(s("1")), Some(s("1")), Some(s("1"))),
+            DeadRtPolicy::from_env(Some(s("1")), Some(s("1")), Some(s("1")), Some(s("1")), Some(s("1")), Some(s("1"))),
             DeadRtPolicy {
                 skip_dead: false,
                 skip_skin_hair: false,
+                skip_bvh_only: false,
                 skip_gather_copy: false,
                 skip_rt_trace: false,
             }
@@ -2808,33 +2886,63 @@ mod tests {
         let skip_dead_only = DeadRtPolicy {
             skip_dead: true,
             skip_skin_hair: false,
+            skip_bvh_only: false,
             skip_gather_copy: false,
             skip_rt_trace: false,
         };
         let skin_hair_only = DeadRtPolicy {
             skip_dead: false,
             skip_skin_hair: true,
+            skip_bvh_only: false,
+            skip_gather_copy: false,
+            skip_rt_trace: false,
+        };
+        let bvh_only = DeadRtPolicy {
+            skip_dead: false,
+            skip_skin_hair: false,
+            skip_bvh_only: true,
             skip_gather_copy: false,
             skip_rt_trace: false,
         };
         let gather_only = DeadRtPolicy {
             skip_dead: false,
             skip_skin_hair: false,
+            skip_bvh_only: false,
             skip_gather_copy: true,
             skip_rt_trace: false,
         };
         let trace_only = DeadRtPolicy {
             skip_dead: false,
             skip_skin_hair: false,
+            skip_bvh_only: false,
             skip_gather_copy: false,
             skip_rt_trace: true,
         };
         let default_off = DeadRtPolicy {
             skip_dead: false,
             skip_skin_hair: false,
+            skip_bvh_only: false,
             skip_gather_copy: false,
             skip_rt_trace: false,
         };
+        let rt_skin_under_bvh_only = Pending::new_with(
+            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            None,
+            bvh_only,
+        );
+        assert!(rt_skin_under_bvh_only.left_out.is_none());
+        let rt_probe_under_bvh_only = Pending::new_with(
+            vec![shader("compute", b"CS_ScreenProbes_TraceRays_BVH")],
+            None,
+            bvh_only,
+        );
+        assert!(rt_probe_under_bvh_only.left_out.is_some());
+        let rt_vbuf_under_bvh_only = Pending::new_with(
+            vec![shader("compute", b"CS_RaytraceVBuffer_1")],
+            None,
+            bvh_only,
+        );
+        assert!(rt_vbuf_under_bvh_only.left_out.is_some());
 
         let rt_skin = Pending::new_with(
             vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],

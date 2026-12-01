@@ -119,6 +119,32 @@ const KEYED: [&str; 52] = [
     "VICTORY_FAULT_NOTE_ONCE",
 ];
 
+/// Opt-in comma-separated 16-hex shader hashes forced to local 32-lane waves
+/// (`VICTORY_WAVE_FORCE_LOCAL`). Keyed only when non-empty so default caches
+/// remain untouched.
+fn force_local_waves_list() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let mut list: Vec<String> = std::env::var("VICTORY_WAVE_FORCE_LOCAL")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        list.sort_unstable();
+        list.dedup();
+        if !list.is_empty() {
+            tracing::info!(shaders = ?list, "VICTORY_WAVE_FORCE_LOCAL: selected shaders translated in local-wave mode");
+        }
+        list
+    })
+}
+
+fn force_local_waves(hash16: &str) -> bool {
+    let list = force_local_waves_list();
+    !list.is_empty() && list.binary_search_by(|h| h.as_str().cmp(hash16)).is_ok()
+}
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -205,6 +231,17 @@ fn build() -> [u8; 32] {
             if !victory_shader::emit::hw_rt_lift() {
                 bytes.extend_from_slice(b"VICTORY_HW_RT_LIFT=0\0");
             }
+        }
+        // Opt-in local-wave overrides (`VICTORY_WAVE_FORCE_LOCAL`): keyed only
+        // when non-empty so default caches keep their key.
+        let forced_local = force_local_waves_list();
+        if !forced_local.is_empty() {
+            bytes.extend_from_slice(b"VICTORY_WAVE_FORCE_LOCAL=");
+            for h in forced_local {
+                bytes.extend_from_slice(h.as_bytes());
+                bytes.push(b',');
+            }
+            bytes.push(0);
         }
         bytes
     });
@@ -376,12 +413,14 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     let translate = |c: &[u8]| {
         let _turn = worker_turn();
         let hash = blake3::hash(c).to_hex();
+        let hash16 = &hash[..16];
         let run = || match &link {
+            None if force_local_waves(hash16) => emit::translate_local_waves(c),
             None => emit::translate(c),
             Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
-        emit::with_program(&hash[..16], || {
+        emit::with_program(hash16, || {
             let out = if masked { emit::with_pixel_mask(run) } else { run() };
             // (The programs still held to their header's LDS size, to find the face ones
             // missing from the exempt list.)

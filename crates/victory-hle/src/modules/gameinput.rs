@@ -3638,6 +3638,7 @@ mod host {
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
         pad_activity: PadActivity,
+        keyboard: keyboard::Keyboard,
     }
 
     impl Host {
@@ -3963,16 +3964,13 @@ mod host {
             }
             let mut down = scripted();
             let scripted_keys = down.len();
-            if focused() {
-                // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                down.extend(held);
-            }
+            let held: Vec<u8> = self
+                .keyboard
+                .held(focused())
+                .into_iter()
+                .filter(|vk| !down.contains(vk))
+                .collect();
+            down.extend(held);
             down.into_iter()
                 .enumerate()
                 .map(|(i, vk)| KeyState {
@@ -4031,6 +4029,200 @@ mod host {
             k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
             _ => return None,
         })
+    }
+
+    /// The keyboard's keys held, from raw input (`VICTORY_RAW_KEYS=0` asks
+    /// every key at every poll, as before).
+    mod keyboard {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        use windows_sys::Win32::UI::Input::{
+            GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK,
+            RIM_TYPEKEYBOARD, RegisterRawInputDevices,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW, RI_KEY_BREAK, RI_KEY_E0,
+            WM_INPUT,
+        };
+
+        const FULL_EVERY: u32 = 32;
+
+        pub(super) fn counted(vk: u8) -> bool {
+            (0x08..=0xFE).contains(&vk) && !(0x10..=0x12).contains(&vk)
+        }
+
+        fn down(vk: u8) -> bool {
+            // SAFETY: a plain query.
+            unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+        }
+
+        fn all_down() -> Vec<u8> {
+            (0..=0xFF_u8).filter(|&vk| counted(vk) && down(vk)).collect()
+        }
+
+        pub(super) fn sided(vkey: u16, make: u16, flags: u32) -> Option<u8> {
+            let e0 = flags & RI_KEY_E0 != 0;
+            let vk = match vkey {
+                0x10 if make == 0x36 => 0xA1,
+                0x10 => 0xA0,
+                0x11 if e0 => 0xA3,
+                0x11 => 0xA2,
+                0x12 if e0 => 0xA5,
+                0x12 => 0xA4,
+                other => u8::try_from(other).ok()?,
+            };
+            counted(vk).then_some(vk)
+        }
+
+        struct Raw {
+            window: usize,
+            thread: std::thread::ThreadId,
+        }
+
+        impl Raw {
+            fn new() -> Option<Raw> {
+                let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+                // SAFETY: a system class; a message-only window with no procedure of ours.
+                let window: HWND = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class.as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                    )
+                };
+                if window.is_null() {
+                    return None;
+                }
+                let device = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: window };
+                // SAFETY: one device description.
+                if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+                    return None;
+                }
+                Some(Raw { window: window as usize, thread: std::thread::current().id() })
+            }
+
+            fn drain(&self, held: &mut [bool; 256]) {
+                // SAFETY: zeroed is a valid MSG.
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                // SAFETY: our window, on its thread.
+                while unsafe { PeekMessageW(&mut msg, self.window as HWND, WM_INPUT, WM_INPUT, PM_REMOVE) } != 0 {
+                    let mut input = RAWINPUT::default();
+                    let mut size = size_of::<RAWINPUT>() as u32;
+                    // SAFETY: the report the message names, into room for one.
+                    let got = unsafe {
+                        GetRawInputData(
+                            msg.lParam as HRAWINPUT,
+                            RID_INPUT,
+                            (&raw mut input).cast(),
+                            &mut size,
+                            size_of::<RAWINPUTHEADER>() as u32,
+                        )
+                    };
+                    if got != u32::MAX && input.header.dwType == RIM_TYPEKEYBOARD {
+                        // SAFETY: a keyboard report.
+                        let k = unsafe { input.data.keyboard };
+                        let flags = u32::from(k.Flags);
+                        if let Some(vk) = sided(k.VKey, k.MakeCode, flags) {
+                            held[usize::from(vk)] = flags & RI_KEY_BREAK == 0;
+                        }
+                    }
+                    // SAFETY: the message just taken.
+                    unsafe { DispatchMessageW(&msg) };
+                }
+            }
+        }
+
+        pub(in super::super) struct Keyboard {
+            raw: Option<Raw>,
+            tried: bool,
+            held: [bool; 256],
+            was_focused: bool,
+            polls: u32,
+            missed: u32,
+        }
+
+        impl Default for Keyboard {
+            fn default() -> Keyboard {
+                Keyboard { raw: None, tried: false, held: [false; 256], was_focused: false, polls: 0, missed: 0 }
+            }
+        }
+
+        fn raw_on() -> bool {
+            std::env::var_os("VICTORY_RAW_KEYS").is_none_or(|v| v != "0")
+        }
+
+        impl Keyboard {
+            pub(in super::super) fn held(&mut self, focused: bool) -> Vec<u8> {
+                let here = std::thread::current().id();
+                if raw_on() && (!self.tried || self.raw.as_ref().is_some_and(|r| r.thread != here)) {
+                    self.tried = true;
+                    self.raw = Raw::new();
+                    self.was_focused = false;
+                    if self.raw.is_none() {
+                        tracing::info!("keyboard: no raw input, every key asked at every poll");
+                    }
+                }
+                let Some(raw) = &self.raw else {
+                    return if focused { all_down() } else { Vec::new() };
+                };
+                raw.drain(&mut self.held);
+                if !focused {
+                    self.was_focused = false;
+                    return Vec::new();
+                }
+                self.polls = self.polls.wrapping_add(1);
+                if !self.was_focused || self.polls.is_multiple_of(FULL_EVERY) {
+                    let all = all_down();
+                    if self.was_focused && all.iter().any(|&vk| !self.held[usize::from(vk)]) {
+                        self.missed += 1;
+                        if self.missed >= 3 {
+                            tracing::warn!("keyboard: raw input missed keys; every key asked at every poll from now on");
+                            self.raw = None;
+                        }
+                    } else {
+                        self.missed = 0;
+                    }
+                    self.held = [false; 256];
+                    for &vk in &all {
+                        self.held[usize::from(vk)] = true;
+                    }
+                    self.was_focused = true;
+                    return all;
+                }
+                (0..=0xFF_u8)
+                    .filter(|&vk| {
+                        let i = usize::from(vk);
+                        if self.held[i] && !down(vk) {
+                            self.held[i] = false;
+                        }
+                        self.held[i] && counted(vk)
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    #[test]
+    fn raw_keys_name_shift_control_and_alt_by_side() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::RI_KEY_E0;
+        assert_eq!(keyboard::sided(0x10, 0x2A, 0), Some(0xA0));
+        assert_eq!(keyboard::sided(0x10, 0x36, 0), Some(0xA1));
+        assert_eq!(keyboard::sided(0x11, 0x1D, 0), Some(0xA2));
+        assert_eq!(keyboard::sided(0x11, 0x1D, RI_KEY_E0), Some(0xA3));
+        assert_eq!(keyboard::sided(0x12, 0x38, 0), Some(0xA4));
+        assert_eq!(keyboard::sided(0x12, 0x38, RI_KEY_E0), Some(0xA5));
+        assert_eq!(keyboard::sided(0x41, 0x1E, 0), Some(0x41));
+        assert_eq!(keyboard::sided(0xFF, 0, 0), None);
+        assert_eq!(keyboard::sided(0x01, 0, 0), None);
     }
 
     /// `VICTORY_KEYS_FROM=world`: scripted keys count from the world's first
