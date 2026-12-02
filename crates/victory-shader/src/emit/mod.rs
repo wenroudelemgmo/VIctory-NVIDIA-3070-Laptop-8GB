@@ -1112,6 +1112,21 @@ fn emit_strict(
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
+            if !exact && lower::wide_fallback_skipped() && lower::exact64() {
+                // `VICTORY_EXACT64`: folded with its LDS accesses ordered across
+                // the warp so NVIDIA independent thread scheduling cannot race on
+                // reflection/SSR temporal-resolve LDS tiles.
+                let r = lower::with_exact_lds(|| folded(c, native, why));
+                if why {
+                    match &r {
+                        Ok(_) => eprintln!("WAVE64-RETRY folded exactly (VICTORY_EXACT64): wave Some(32)"),
+                        Err(e) => eprintln!("WAVE64-RETRY folded exactly (VICTORY_EXACT64): {e}"),
+                    }
+                }
+                if let Ok(shader) = r {
+                    return Ok(shader);
+                }
+            }
             if !exact {
                 // Before the forms that cost group barriers (deep skips, wave-wide branches)
                 // and the approximate ones, the program folded: foliage flickered from an

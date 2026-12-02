@@ -185,10 +185,10 @@ pub(crate) fn spares_now() -> usize {
     SPARES.load(Ordering::Relaxed)
 }
 
-/// Milliseconds until a piece given back is used again. (It was three
-/// frames, a tenth of a second while the title shows a loading screen at 30
-/// a second, with up to 18 submissions in the air.)
-const REST: u64 = 2500;
+/// Milliseconds until a piece given back is recycled (short enough that
+/// recently released blocks reuse quickly across submissions without bloating
+/// texture pool block count).
+const REST: u64 = 500;
 
 fn now() -> u64 {
     crate::host::now_ms()

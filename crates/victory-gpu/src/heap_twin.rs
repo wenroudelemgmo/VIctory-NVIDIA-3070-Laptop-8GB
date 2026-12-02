@@ -29,12 +29,26 @@ pub(crate) fn set_layout(layout: Layout) {
     let _ = LAYOUT.set(layout);
 }
 
-/// The heap to make private: when asked for and the build's heap is known.
+/// The heap to make private: when asked for, the host supports GPU upload
+/// heaps (`D3D12_HEAP_TYPE_GPU_UPLOAD` / Resizable BAR), and the build's heap
+/// is known. Without GPU upload heaps, making the 185 MiB graphics heap
+/// write-watched private memory only doubles `GetWriteWatch` overhead because
+/// `make` cannot allocate a twin.
 pub(crate) fn wanted() -> Option<Layout> {
     if !asked() {
         return None;
     }
-    LAYOUT.get().copied()
+    let layout = LAYOUT.get().copied()?;
+    if crate::host::host().is_none_or(|h| !h.mapped_card_memory()) {
+        static SKIPPED: AtomicBool = AtomicBool::new(false);
+        if !SKIPPED.swap(true, Relaxed) {
+            tracing::info!(
+                "no GPU upload heap support (no Resizable BAR): leaving the title's graphics heap out of VICTORY_HEAP_TWIN"
+            );
+        }
+        return None;
+    }
+    Some(layout)
 }
 
 struct Twin {

@@ -747,7 +747,7 @@ pub(super) use analysis::last_resort_wanted;
 pub(in crate::emit) use analysis::once_per_thread;
 use analysis::{CLAMPED, CLAMPED_MESH, lds_mesh_free};
 pub(super) use analysis::{
-    LdsOrder, all_lane_blocks, branches_around, lds_init_hoists, lds_order, loop_branches,
+    LdsOrder, all_lane_blocks, branches_around, exact64, lds_init_hoists, lds_order, loop_branches,
     needs_every_lane, set_needs, take_needs, wave_local, wide_fallback_skipped,
 };
 #[cfg(test)]
@@ -773,6 +773,8 @@ thread_local! {
     /// See [`with_local_waves`].
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_exact_lds`].
+    static EXACT_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_pair_meetings`].
@@ -787,6 +789,16 @@ pub(super) fn with_half_meets<R>(f: impl FnOnce() -> R) -> R {
     let was = HALF_MEETS.replace(true);
     let r = f();
     HALF_MEETS.set(was);
+    r
+}
+
+/// Lowers a folded program (`with_folded`) with its LDS accesses in order
+/// across the host wave's lanes (`VICTORY_EXACT64`): a group barrier before
+/// each LDS access in a block every lane runs, an LDS fence before the others.
+pub(super) fn with_exact_lds<R>(f: impl FnOnce() -> R) -> R {
+    let was = EXACT_LDS.replace(true);
+    let r = f();
+    EXACT_LDS.set(was);
     r
 }
 
@@ -1060,6 +1072,43 @@ pub(super) fn host_rdna() -> u32 {
     } else {
         0
     }
+}
+
+/// How `v_mul_legacy_f32` and related instructions lower (`VICTORY_LEGACY_MUL`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LegacyForm {
+    Exact,
+    Bounded,
+    Data,
+    Ieee,
+}
+
+fn legacy_form_for(raw: Option<&str>) -> LegacyForm {
+    match raw.map(str::trim) {
+        Some("data") => LegacyForm::Data,
+        Some("bounded") => LegacyForm::Bounded,
+        Some("ieee") => LegacyForm::Ieee,
+        _ => LegacyForm::Exact,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`legacy_form`], for its thread only.
+    pub(super) static TEST_LEGACY: std::cell::Cell<Option<LegacyForm>> = const { std::cell::Cell::new(None) };
+}
+
+/// How `v_mul_legacy_f32` and related instructions lower (`VICTORY_LEGACY_MUL`):
+/// unset/`0`/`exact` keeps existing exact zero guards; `data` omits zero guards
+/// when factors are finite data; `bounded` uses range bounds; `ieee` emits plain
+/// IEEE multiply.
+fn legacy_form() -> LegacyForm {
+    #[cfg(test)]
+    if let Some(form) = TEST_LEGACY.get() {
+        return form;
+    }
+    static FORM: std::sync::OnceLock<LegacyForm> = std::sync::OnceLock::new();
+    *FORM.get_or_init(|| legacy_form_for(std::env::var("VICTORY_LEGACY_MUL").ok().as_deref()))
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -1627,6 +1676,17 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+        }
+        // `with_exact_lds`: a folded program's LDS accesses in order across its lanes
+        if FOLDED.get()
+            && EXACT_LDS.get()
+            && s.lds_dwords > 0
+            && !split_lds
+            && let Some(all) = all_lane_blocks(x.st)
+        {
+            split_lds = true;
+            let n = all.len();
+            lds_meet = Some((all, vec![(false, false); n]));
         }
         // Room for one dword pair per console wave per meet, behind the program's LDS.
         // A site that does not fit is refused rather than declared past the host's 32 KiB.
@@ -2272,14 +2332,14 @@ impl<'a> Lower<'a> {
         let sfx = if float { "f32" } else { "i32" };
         let r = match (op, prefix) {
             (Op::AddU | Op::AddF, Some(inclusive)) => {
-                let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
+                let (k0, unsigned) = (self.s.m.i8(0), self.s.m.i8(u8::from(!float)));
                 let r = self.s.op(
                     c,
                     &format!("wavePrefixOp.{sfx}"),
                     Attr::NoUnwind,
                     ty,
                     121,
-                    &[arg, k0, k1],
+                    &[arg, k0, unsigned],
                 );
                 if inclusive {
                     self.s.m.bin(c, Bin::Add, r, arg)
@@ -4690,14 +4750,36 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        let form = legacy_form();
+        if form == LegacyForm::Ieee {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+        if form == LegacyForm::Data {
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
+            let (fa, fb) = (self.s.m.finite_data(a), self.s.m.finite_data(b));
+            if a == b || (fa && fb) || not_zero(self, a) || not_zero(self, b) {
+                return m;
+            }
+            let zero = self.s.m.f32(0);
+            let z = match (fa, fb) {
+                (true, _) => self.s.m.cmp(c, pred::OEQ, a, zero),
+                (_, true) => self.s.m.cmp(c, pred::OEQ, b, zero),
+                _ => {
+                    let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+                    let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+                    self.s.m.bin(c, Bin::Or, az, bz)
+                }
+            };
+            return self.s.m.select(c, z, zero, m);
+        }
         let bits = host_rdna();
-        if bits & super::rdna::LEGACY != 0 {
+        if form == LegacyForm::Bounded || bits & super::rdna::LEGACY != 0 {
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
-            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
             if a == b {
                 // Never -0.
                 return self.s.m.bin(c, Bin::Mul, a, b);
@@ -4705,7 +4787,7 @@ impl<'a> Lower<'a> {
             // With the hardware's zero kept, +0 exactly where a factor is 0:
             // asked of the factors, not of the product (a product of two
             // numbers that are not 0 may round to -0, and stays -0).
-            let exact = bits & super::rdna::ZERO_SIGN != 0;
+            let exact = form != LegacyForm::Bounded && bits & super::rdna::ZERO_SIGN != 0;
             if !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
                 return self.s.m.bin(c, Bin::Mul, a, b);
             }
@@ -7016,6 +7098,14 @@ impl<'a> Lower<'a> {
             if self.lds_looped.contains(&(b, i)) {
                 self.split_lds_phase = SplitLdsPhase::Unknown;
                 // (in a loop the host waves take each on its own: a fence, no wait)
+                let (fence, void) = (self.s.m.i32(8), self.s.t.void);
+                self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+            } else if FOLDED.get()
+                && EXACT_LDS.get()
+                && self.lds_meet.as_ref().is_some_and(|(all, _)| !all[b])
+            {
+                self.split_lds_phase = SplitLdsPhase::Unknown;
+                // (`with_exact_lds`: where not every lane runs, a fence; no wait)
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
             } else if self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]) {
