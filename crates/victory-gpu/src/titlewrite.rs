@@ -251,6 +251,9 @@ fn learn(rip: usize, same: bool, can_look: bool) {
     let Some(file) = std::env::var_os("VICTORY_WRITE_SITES") else {
         return;
     };
+    if file.to_string_lossy().trim().eq_ignore_ascii_case("auto") {
+        return;
+    }
     // (Not here, under a fault of the title's.)
     std::thread::spawn(move || {
         let Some((image, offset)) = place(rip) else {

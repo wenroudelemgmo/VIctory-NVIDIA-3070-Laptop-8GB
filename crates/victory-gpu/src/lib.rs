@@ -154,6 +154,30 @@ mod port;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
+mod heap_twin;
+#[cfg(windows)]
+mod askcost;
+
+#[cfg(windows)]
+pub fn heap_twin_layout(total: usize, prefix: usize, kind: u32) {
+    heap_twin::set_layout(heap_twin::Layout { total, prefix, kind });
+}
+
+#[cfg(windows)]
+pub fn heap_twin_wanted() -> Option<(u32, usize)> {
+    heap_twin::wanted().map(|l| (l.kind, l.total))
+}
+
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
+}
+
+#[cfg(windows)]
+pub fn cbv_align_level() -> u32 {
+    heap_twin::cbv_align_level()
+}
+#[cfg(windows)]
 mod land;
 pub mod list;
 pub mod object;

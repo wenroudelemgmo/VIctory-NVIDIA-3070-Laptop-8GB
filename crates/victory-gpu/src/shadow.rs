@@ -5599,6 +5599,7 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        crate::host::lazy::forget(self.id);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`); counted as directly backed.
             crate::inplace::gone(self.window, self.len);
@@ -6430,6 +6431,9 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.place.is_some() && crate::heap_twin::contains(self.start, self.len) {
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::asked(self.face_side(), address, len);
@@ -9616,10 +9620,10 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    if let Some(entry) = buffers().remove(resource, start)
-        && let Some(shadow) = entry.shadow
-    {
+    let shadow = buffers().remove(resource, start).and_then(|entry| entry.shadow);
+    if let Some(shadow) = shadow {
         shadow.mark_retired();
+        crate::host::retire(shadow);
     }
 }
 

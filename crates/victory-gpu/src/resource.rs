@@ -772,6 +772,193 @@ pub(crate) fn casting_support() -> (bool, bool) {
     })
 }
 
+/// `VICTORY_ALIAS_SHARE=1`: HDR alias pairs (R9G9B9E5_SHAREDEXP over R32_UINT/SINT/FLOAT
+/// UAV textures) share one castable host texture (`CreateCommittedResource3`), avoiding
+/// ~260 buffer-through alias copies per frame.
+#[cfg(windows)]
+pub(crate) fn alias_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_SHARE").is_some_and(|v| v == "1")) && casting_support().1
+}
+
+const CASTABLE_32: [u32; 4] = [42, 43, 41, 67];
+const R32_TYPELESS: u32 = 39;
+const R9G9B9E5: u32 = 67;
+
+fn castable_kind(format: u32, flags: u32, samples: u32) -> bool {
+    const UNORDERED: u32 = 4;
+    flags & UNORDERED != 0 && samples <= 1 && (CASTABLE_32.contains(&format) || format == R32_TYPELESS)
+}
+
+fn castable_others(format: u32) -> Vec<u32> {
+    CASTABLE_32.iter().copied().filter(|&f| f != format).collect()
+}
+
+pub(crate) fn castable_to(own: u32, view: u32, unordered: bool) -> bool {
+    (CASTABLE_32.contains(&own) || own == R32_TYPELESS)
+        && CASTABLE_32.contains(&view)
+        && !(unordered && view == R9G9B9E5)
+}
+
+fn may_share(view: &ResourceDesc, source: &ResourceDesc) -> bool {
+    const UNORDERED: u32 = 4;
+    let shape = |d: &ResourceDesc| (d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels);
+    view.flags & UNORDERED == 0
+        && CASTABLE_32.contains(&pc_format(view.format))
+        && source.flags & UNORDERED != 0
+        && view.sample_count <= 1
+        && source.sample_count <= 1
+        && view.dimension != BUFFER
+        && shape(view) == shape(source)
+}
+
+#[cfg(windows)]
+fn castable_formats(d: &ResourceDesc) -> Option<Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>> {
+    (castable_kind(d.format, d.flags, d.sample_count) && alias_share()).then(|| {
+        castable_others(d.format)
+            .into_iter()
+            .map(|f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32))
+            .collect()
+    })
+}
+
+#[cfg(windows)]
+const CASTABLE_MARK: windows::core::GUID = windows::core::GUID::from_u128(0x5f3c_2a71_9d4e_4b08_a6c1_0e7b_93d2_4f15);
+
+#[cfg(windows)]
+unsafe fn committed_castable(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    heap: &windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES,
+    flags: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAGS,
+    d: &ResourceDesc,
+    clear: Option<&[u32; 5]>,
+    castable: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+    out: &mut Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+) -> windows::core::Result<()> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let device10: ID3D12Device10 = windows::core::Interface::cast(device)?;
+    // SAFETY: `size_of::<ResourceDesc>() == 56`, identical to `D3D12_RESOURCE_DESC`.
+    let plain = unsafe { &*std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>() };
+    let d1 = D3D12_RESOURCE_DESC1 {
+        Dimension: plain.Dimension,
+        Alignment: plain.Alignment,
+        Width: plain.Width,
+        Height: plain.Height,
+        DepthOrArraySize: plain.DepthOrArraySize,
+        MipLevels: plain.MipLevels,
+        Format: plain.Format,
+        SampleDesc: plain.SampleDesc,
+        Layout: plain.Layout,
+        Flags: plain.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    // SAFETY: caller's layouts; out pointer is ours.
+    unsafe {
+        device10.CreateCommittedResource3::<Option<&ID3D12ProtectedResourceSession>, ID3D12Resource>(
+            heap,
+            flags,
+            &d1,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            clear.map(|v| std::ptr::from_ref(v).cast()),
+            None,
+            Some(castable),
+            out,
+        )?;
+        if let Some(t) = out.as_ref() {
+            let one = 1u8;
+            t.SetPrivateData(&CASTABLE_MARK, 1, Some((&raw const one).cast()))?;
+        }
+    }
+    ALIAS_SHARE_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn is_castable(t: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    if !alias_share() {
+        return false;
+    }
+    let mut one = 0u8;
+    let mut size = 1u32;
+    // SAFETY: live resource; one byte output buffer.
+    unsafe { t.GetPrivateData(&CASTABLE_MARK, &mut size, Some((&raw mut one).cast())) }.is_ok() && one == 1
+}
+
+#[cfg(windows)]
+pub(crate) fn shared_whole_view(
+    this: This,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if !alias_share() || this.is_null() {
+        return None;
+    }
+    let format = pc_format(resource(this).desc.format);
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    if format == d.Format.0 as u32 || !castable_to(d.Format.0 as u32, format, false) || !is_castable(texture) {
+        return None;
+    }
+    let levels = u32::from(d.MipLevels);
+    let layers = u32::from(d.DepthOrArraySize);
+    let (dimension, view) = match d.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => (
+            D3D12_SRV_DIMENSION_TEXTURE3D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: levels, ..Default::default() } },
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D if layers > 1 => (
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: levels, ArraySize: layers, ..Default::default() },
+            },
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => (
+            D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: levels, ..Default::default() } },
+        ),
+        _ => return None,
+    };
+    Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32),
+        ViewDimension: dimension,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: view,
+    })
+}
+
+#[cfg(windows)]
+pub(crate) static ALIAS_SHARE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+fn shared_source(this: This) -> Option<Made> {
+    if !alias_share() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.flags & 4 != 0 || !CASTABLE_32.contains(&pc_format(r.desc.format)) {
+        return None;
+    }
+    let source = alias_of(this)?;
+    if !may_share(&r.desc, &resource(source.get()).desc) {
+        return None;
+    }
+    let made = hosted(source.get(), true)?;
+    (made.0.base == 0
+        && made.1.is_none()
+        && made.0.tiled.is_none()
+        && made.0.aliased_rt.is_none()
+        && is_castable(&made.0.texture))
+    .then_some(made)
+}
+
+#[cfg(windows)]
+pub(crate) fn desc_text(this: This) -> String {
+    if this.is_null() {
+        return String::new();
+    }
+    format!("{:?}", resource(this).desc)
+}
+
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.
@@ -2287,6 +2474,26 @@ fn hosted_with(
         if state == CREATION_PRESSURED && crate::residency::upload_refused() {
             return Err(TextureDeferred);
         }
+        if let Some(shared) = shared_source(this) {
+            let n = ALIAS_SHARE_COUNTS[1].fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(
+                    times = n,
+                    view = ?this,
+                    format = pc_format(r.desc.format),
+                    width = r.desc.width,
+                    height = r.desc.height,
+                    levels = r.desc.mip_levels,
+                    layers = r.desc.depth_or_array_size,
+                    castable_made = ALIAS_SHARE_COUNTS[0].load(Relaxed),
+                    "a placed texture shares the host copy of the texture it lies over (VICTORY_ALIAS_SHARE)"
+                );
+            }
+            *made = Some(shared);
+            crate::descriptor::texture_made(this as usize);
+            r.host.used.store(crate::host::moment(), Relaxed);
+            return Ok(made.clone());
+        }
         let clear = r
             .host
             .clear
@@ -2370,7 +2577,11 @@ fn hosted_with(
             r.host.creation.store(0, Relaxed);
         }
         r.host.twin_tried.store(false, Relaxed);
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        let state = if is_castable(&texture) {
+            0
+        } else {
+            crate::host::legal_state(&texture, crate::host::texture_state(r.host.state))
+        };
         let mut host = match (tiled, aliased_rt) {
             (Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled),
             (None, Some((fp, overflow))) => HostTexture::new_aliased_rt(texture, state, fp, overflow),
@@ -2899,7 +3110,7 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(20_000)
+            .unwrap_or(6_000)
     });
     // Every host texture's bytes less those of the copies the title fills,
     // plus the physical heap bytes held by aliased transient targets.
@@ -5500,20 +5711,44 @@ fn try_host_texture(
         } else {
             0
         };
-        // SAFETY: the description has the host layout (checked size, same
-        // fields); the out pointer is ours.
-        unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                crate::host::fresh(level),
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(
-                    crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
-                ),
-                // The same layout: format, then color or depth and stencil.
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                &mut texture,
-            )
+        let castable = castable_formats(&d).map(|castable| {
+            // SAFETY: as below; `clear_value` has the layout of `D3D12_CLEAR_VALUE`.
+            unsafe {
+                committed_castable(
+                    &host.device,
+                    &heap,
+                    crate::host::fresh(level),
+                    &d,
+                    clear_value.as_ref(),
+                    &castable,
+                    &mut texture,
+                )
+            }
+        });
+        match castable {
+            Some(Ok(())) => Ok(()),
+            Some(Err(e)) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => Err(e),
+            refused => {
+                if let Some(Err(e)) = refused {
+                    tracing::warn!(error = %e, desc = ?d, "no castable host texture: made as before (VICTORY_ALIAS_SHARE)");
+                    texture = None;
+                }
+                // SAFETY: the description has the host layout (checked size, same
+                // fields); the out pointer is ours.
+                unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        crate::host::fresh(level),
+                        (&raw const d).cast(),
+                        D3D12_RESOURCE_STATES(
+                            crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
+                        ),
+                        // The same layout: format, then color or depth and stencil.
+                        clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                        &mut texture,
+                    )
+                }
+            }
         }
     };
     if let Err(e) = made {

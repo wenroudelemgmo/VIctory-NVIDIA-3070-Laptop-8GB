@@ -4603,7 +4603,10 @@ impl State {
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
-        let catchup_active = catchup && on_time >= 1024 && room && !pressured;
+        let catchup_active = catchup
+            && on_time >= 1024
+            && !pressured
+            && (room || (fill_free_pieces() && crate::pool::texture_room() >= (16 << 20)));
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -4899,7 +4902,7 @@ impl State {
                     if fits {
                         only_free = Some(crate::pool::only_free_pieces());
                         let n = HEAP_TEXTURES_IN_FREE_PIECES.fetch_add(1, Ordering::Relaxed) + 1;
-                        if n == 1 || n.is_multiple_of(500) {
+                        if n == 1 || n.is_multiple_of(10_000) {
                             tracing::info!(
                                 so_far = n,
                                 piece_gone = HEAP_TEXTURES_IN_FREE_PIECES_MISSED.load(Ordering::Relaxed),
@@ -5510,9 +5513,11 @@ impl State {
         // mirrors the bright sky (run fix2, spectacles 75 s into the opening). `=0`: off.
         let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
         if role == Role::Miss
-            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
+            && !(layer == crate::ambient::MISS_OPAQUE
+                || (alpha_too && layer == crate::ambient::MISS_ALPHA)
+                || crate::ambient::follows_layer(layer))
         {
-            crate::ambient::note_miss(MissNote::Water);
+            crate::ambient::note_miss(MissNote::Left(layer));
             return false;
         }
         let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()
@@ -6362,7 +6367,10 @@ impl State {
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
+            let cbvs_fresh = group.has_cbv
+                && !(crate::heap_twin::cbv_direct()
+                    && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if cbvs_direct(group, table)));
+            let needs_snapshot = cbvs_fresh
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -8259,7 +8267,25 @@ impl RecordHash {
     }
 }
 
+fn constant_direct(view: &View) -> bool {
+    let &View::Constant(address, size) = view else {
+        return false;
+    };
+    let bytes = u64::from(size).next_multiple_of(256).max(256);
+    address.is_multiple_of(256) && crate::heap_twin::constants_at(address, bytes).is_some_and(|(_, gpu)| gpu.is_multiple_of(256))
+}
+
+fn cbvs_direct(group: &TableGroup, table: u64) -> bool {
+    group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).all(|u| {
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        crate::descriptor::view(handle).is_some_and(|view| constant_direct(&view))
+    })
+}
+
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    if kind == ResourceType::Cbv && crate::heap_twin::cbv_direct() && constant_direct(view) {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     let mut mark = crate::copystat::stage_mark();
     const UNORDERED_ACCESS: u32 = 0x8;

@@ -540,6 +540,27 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
+    if crate::resource::alias_share()
+        && let (Some(a), Some(b)) = (crate::resource::host_copy(placed), crate::resource::host_copy(source))
+    {
+        if Arc::ptr_eq(&a, &b) {
+            return true;
+        }
+        static APART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = APART.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            tracing::info!(
+                times = n,
+                view = ?placed,
+                texture = ?source,
+                view_desc = %crate::resource::desc_text(placed),
+                texture_desc = %crate::resource::desc_text(source),
+                view_castable = crate::resource::is_castable(&a.texture),
+                texture_castable = crate::resource::is_castable(&b.texture),
+                "an alias copy where the view does not share the texture's host copy (VICTORY_ALIAS_SHARE)"
+            );
+        }
+    }
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
     let (Some(to), Some(from)) = (

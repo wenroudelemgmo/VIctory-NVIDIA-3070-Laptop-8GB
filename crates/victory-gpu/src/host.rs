@@ -2382,6 +2382,8 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
+    /// When the title last submitted the list, as `crate::heap_twin` counts (0 without).
+    pub(crate) twin_seq: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
     /// ([`crate::indirect::merge`]), and its execution if it is held back.
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
@@ -5749,6 +5751,7 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    twin_needed: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -7585,7 +7588,7 @@ mod fill_wait;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
-mod lazy;
+pub(crate) mod lazy;
 #[cfg(test)]
 mod membench;
 pub(crate) mod gaps;
@@ -8126,6 +8129,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                twin_seq: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
@@ -10080,6 +10084,7 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        crate::heap_twin::sync(h.twin_needed);
         // The slots its steps on the card fill, after the records.
         if let Some(slots) = h.slots.take() {
             stage.next("sending: the slots steps on the card fill");
@@ -10735,6 +10740,7 @@ impl Host {
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
+            let twin_needed = crate::heap_twin::needed(runs);
             let handoff = Handoff {
                 number: this_submission,
                 fence: *submitted,
@@ -10745,6 +10751,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
+                twin_needed,
             };
             let sent = Sent {
                 number: this_submission,
@@ -10768,6 +10775,7 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        crate::heap_twin::sync(crate::heap_twin::needed(runs));
         split.part(15);
         let prepared = std::time::Instant::now();
         next("submit: sending");
@@ -13385,6 +13393,7 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        crate::heap_twin::ours(0, usize::MAX);
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -14735,6 +14744,9 @@ impl Batch {
         }
         crate::port::copied(dst, src, len);
         copy_mapped(dst as *mut u8, src as *const u8, len, true);
+        if crate::heap_twin::contains(dst as u64, len as u64) {
+            crate::heap_twin::wrote_through(dst, len);
+        }
         crate::watch::wrote(dst, len);
         if send::own() {
             crate::shadow::send_copied(dst, len);

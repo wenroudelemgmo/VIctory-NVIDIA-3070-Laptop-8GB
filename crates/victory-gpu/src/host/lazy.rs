@@ -226,6 +226,14 @@ pub(super) fn select(shadow: &Shadow, span: &CardSpan) -> Vec<(u32, u32)> {
     })
 }
 
+/// Removes tracked lazy-compare state for a destroyed `Shadow` so `STATES` stays bounded.
+pub(crate) fn forget(shadow_id: u64) {
+    let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = states.as_mut() {
+        map.remove(&shadow_id);
+    }
+}
+
 /// After the declared spans: the copy's forced pieces still pending, and the
 /// next pending pieces of the sweep, as spans to compare now.
 pub(super) fn sweep(shadow: &Shadow) -> Vec<CardSpan> {

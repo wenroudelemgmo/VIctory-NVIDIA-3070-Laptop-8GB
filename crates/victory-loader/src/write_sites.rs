@@ -280,16 +280,30 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
     done
 }
 
-/// [`apply`] with the file `VICTORY_WRITE_SITES` names.
+/// [`apply`] with the file `VICTORY_WRITE_SITES` names, or `builtin` offsets
+/// when `VICTORY_WRITE_SITES=auto`.
 ///
 /// # Safety
 /// As [`apply`].
-pub unsafe fn apply_asked(name: &str, base: usize, size: usize) {
+pub unsafe fn apply_asked(name: &str, base: usize, size: usize, builtin: &[u32]) {
     let Some(file) = std::env::var_os("VICTORY_WRITE_SITES") else {
         return;
     };
-    let Ok(list) = std::fs::read_to_string(Path::new(&file)) else {
-        return;
+    let list = if file.to_string_lossy().trim().eq_ignore_ascii_case("auto") {
+        if builtin.is_empty() {
+            return;
+        }
+        use std::fmt::Write;
+        let mut s = String::new();
+        for &rva in builtin {
+            let _ = writeln!(s, "{name} {rva:x}");
+        }
+        s
+    } else {
+        let Ok(list) = std::fs::read_to_string(Path::new(&file)) else {
+            return;
+        };
+        list
     };
     // SAFETY: by the caller.
     let places = unsafe { apply(name, base, size, &list) };

@@ -36,6 +36,8 @@ pub mod speech;
 #[cfg(windows)]
 pub mod theme;
 pub mod storage;
+#[cfg(windows)]
+pub(crate) mod title_free;
 pub mod xasync;
 #[cfg(windows)]
 pub mod xboxbvh;

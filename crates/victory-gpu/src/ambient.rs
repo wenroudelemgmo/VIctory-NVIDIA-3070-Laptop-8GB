@@ -517,19 +517,27 @@ void mean(uint gi : SV_GroupIndex) {
         updated = min(updated, 2.0);
 #endif
         cells[CELLS] = float4(updated, 1.0);
-        if (floor_share > 0.0) {
+        if (floor_share > 0.0 && kept != 0 && width > 0 && height > 0) {
             float2 size = float2(width, height);
             float zsum = 0.0;
             uint zn = 0, there = 0;
             for (uint y = 0; y < 9; y++) for (uint x = 0; x < 16; x++) {
-                float z = seen(int2((float2(x, y) + 0.5) * size / float2(16, 9)), size).z;
+                int2 q = clamp(int2((float2(x, y) + 0.5) * size / float2(16, 9)), int2(0, 0), int2(size) - 1);
+                float d = depths[uint(q.y) * width + uint(q.x)];
+                float z = min(near / max(d, 1e-7), 1000.0);
                 if (z > 0.0) { zsum += min(z, 50.0); zn++; }
                 if (z < 50.0) there++;
             }
             float dist = zn > 0 ? zsum / zn : 50.0;
             float4 fl = cells[FLOOR];
+            // Cap the floor reference to indoor-plausible luminance (<= 1.0 luma) and
+            // gently relax while close so a hard cut from bright outdoor sun into an
+            // indoor close-up cannot wash out the room.
+            float3 capped_now = updated;
+            float now_luma = dot(capped_now, LUMA);
+            if (now_luma > 1.0) capped_now *= (1.0 / now_luma);
             bool unknown = there < 36 && fl.a >= 0.0 && any(fl.rgb != 0.0);
-            float3 f = unknown ? fl.rgb : fl.a < 0.0 || dist >= 3.0 || all(fl.rgb == 0.0) ? updated : max(fl.rgb, updated);
+            float3 f = unknown ? fl.rgb : fl.a < 0.0 || dist >= 3.0 || all(fl.rgb == 0.0) ? capped_now : max(lerp(fl.rgb, capped_now, 0.02), capped_now);
             float close = unknown ? fl.a : saturate((3.0 - dist) / 2.0);
             cells[FLOOR] = float4(f, close);
             InterlockedAdd(stats[0], 1);
@@ -1201,11 +1209,36 @@ static SAID_MISS: Said = Said {
     layers: AtomicU64::new(0),
 };
 
+/// Miss dispatches of layers not followed since the last line (`(layer, count)`).
+static LEFT_LAYERS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+const LEFT_LAYERS_MOST: usize = 16;
+static LEFT_OTHERS: AtomicU64 = AtomicU64::new(0);
+
+/// Extra layers followed besides opaque/alpha (`VICTORY_AMBIENT_SPECULAR_LAYERS=<csv>`).
+pub(crate) fn follows_layer(layer: u32) -> bool {
+    static LAYERS: OnceLock<Vec<u32>> = OnceLock::new();
+    LAYERS
+        .get_or_init(|| {
+            std::env::var("VICTORY_AMBIENT_SPECULAR_LAYERS")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|s| {
+                    let s = s.trim();
+                    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                        None => s.parse().ok(),
+                    }
+                })
+                .collect()
+        })
+        .contains(&layer)
+}
+
 /// What came of a dispatch of the miss program, counted for the line.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum MissNote {
     Ran(u32),
-    Water,
+    Left(u32),
     NotReady,
     /// Followed without a depth ([`without_depth`]).
     Bound,
@@ -1228,8 +1261,20 @@ pub(crate) fn note_miss(note: MissNote) {
                 s.frames.fetch_add(1, Relaxed);
             }
         }
-        MissNote::Water => {
+        MissNote::Left(layer) => {
             s.water.fetch_add(1, Relaxed);
+            let mut left = LEFT_LAYERS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = left.iter_mut().find(|(l, _)| *l == layer) {
+                entry.1 += 1;
+            } else if left.len() >= LEFT_LAYERS_MOST {
+                LEFT_OTHERS.fetch_add(1, Relaxed);
+            } else {
+                tracing::info!(
+                    layer = format_args!("{layer:#x}"),
+                    "a miss dispatch of a layer the reflections' stand-in does not follow (VICTORY_AMBIENT_SPECULAR_LAYERS follows it)"
+                );
+                left.push((layer, 1));
+            }
         }
         MissNote::NotReady => {
             s.not_ready.fetch_add(1, Relaxed);
@@ -1255,18 +1300,31 @@ pub(crate) fn note_miss(note: MissNote) {
         .filter(|(bit, _)| layers & bit != 0)
         .map(|(_, name)| *name)
         .collect();
+    let by_layer: Vec<String> = {
+        let mut left = LEFT_LAYERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut said: Vec<String> = left.iter().filter(|(_, n)| *n > 0).map(|(l, n)| format!("{n} of layer {l:#x}")).collect();
+        let others = LEFT_OTHERS.swap(0, Relaxed);
+        if others > 0 {
+            said.push(format!("{others} of other values"));
+        }
+        for entry in left.iter_mut() {
+            entry.1 = 0;
+        }
+        said
+    };
     let Specular { share, sky } = specular().unwrap_or(Specular { share: 0.0, sky: 0.0 });
     tracing::info!(
         "a stand-in for reflections (VICTORY_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
          {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
-         the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of water or the alpha layer \
-         and {} before a frame's light was kept left as the title had them; {} without a depth among their tables \
+         the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of layers it does not \
+         follow ({}) and {} before a frame's light was kept left as the title had them; {} without a depth among their tables \
          given the light around instead, whatever its direction (VICTORY_AMBIENT_SPECULAR_BOUND=1: now {})",
         now.duration_since(since).as_secs_f32(),
         s.frames.swap(0, Relaxed),
         s.ran.swap(0, Relaxed),
         if named.is_empty() { "none".to_owned() } else { named.join(", ") },
         s.water.swap(0, Relaxed),
+        if by_layer.is_empty() { "-".to_owned() } else { by_layer.join(", ") },
         s.not_ready.swap(0, Relaxed),
         s.bound.swap(0, Relaxed),
         if bound_asked() { "on" } else { "off" },
@@ -1378,10 +1436,28 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats.0);
     let frame = crate::frame::current();
     let size_word = (u64::from(views.depth_size[0]) << 32) | u64::from(views.depth_size[1]);
-    let kept = role == Role::Miss
-        && kept_depth()
-        && DEPTH_KEPT.load(Ordering::Relaxed) == size_word
-        && frame.wrapping_sub(DEPTH_KEPT_IN.load(Ordering::Relaxed)) <= 2;
+    let kept_packed = DEPTH_KEPT.load(Ordering::Relaxed);
+    let kept_recent = kept_packed != 0 && frame.wrapping_sub(DEPTH_KEPT_IN.load(Ordering::Relaxed)) <= 4;
+    let kept = match role {
+        Role::Miss => {
+            kept_depth()
+                && kept_packed == size_word
+                && frame.wrapping_sub(DEPTH_KEPT_IN.load(Ordering::Relaxed)) <= 2
+        }
+        // In `Role::Radiance`, `t0` is bound to radiance (not depth); `mean` samples
+        // the real scene depth kept in `depths` (`u3`) at `DEPTH_KEPT`'s dimensions.
+        Role::Radiance => kept_recent,
+        _ => false,
+    };
+    let (depth_w, depth_h) = if role == Role::Radiance {
+        if kept_recent {
+            ((kept_packed >> 32) as u32, kept_packed as u32)
+        } else {
+            (0, 0)
+        }
+    } else {
+        (views.depth_size[0], views.depth_size[1])
+    };
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
     let mut words = [0u32; WORDS];
@@ -1394,8 +1470,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     } else {
         Floor { share: 0.0, least: 0.0 }
     };
-    words[6] = views.depth_size[0];
-    words[7] = views.depth_size[1];
+    words[6] = depth_w;
+    words[7] = depth_h;
     words[8] = 0.04f32.to_bits();
     words[MOST] = most.to_bits();
     words[10] = air().to_bits();

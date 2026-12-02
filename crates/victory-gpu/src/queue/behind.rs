@@ -282,6 +282,39 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// Like [`Lane::wait_presents`], or with `ahead` ([`release_ahead`]) until the oldest
+    /// present beyond `most` is being done or has at most `ahead` submissions in front of it.
+    pub(super) fn wait_presents_ahead(&self, most: usize, ahead: Option<usize>) {
+        let Some(ahead) = ahead else {
+            return self.wait_presents(most);
+        };
+        let mut state = self.lock();
+        while state.presents > most && !Self::released(&state, most, ahead) {
+            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if state.presents > most {
+            RELEASED_AHEAD.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn released(state: &State<W>, most: usize, ahead: usize) -> bool {
+        if state.presents > most + 1 {
+            return false;
+        }
+        let lined = state.items.iter().filter(|e| e.what.shows()).count();
+        if lined < state.presents {
+            return true;
+        }
+        let mut runs = 0;
+        for e in &state.items {
+            if e.what.shows() {
+                return runs <= ahead;
+            }
+            runs += usize::from(e.what.runs());
+        }
+        true
+    }
+
     /// Waits until at most `most` submissions are in the line, or what is
     /// left of it stands at something.
     pub(super) fn wait_runs(&self, most: usize) {
@@ -566,6 +599,13 @@ impl Work for Job {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
+        if crate::heap_twin::active() {
+            for (r, &l) in recordings.iter().zip(&lists) {
+                if let Some(host) = crate::list::host_list_held(l) {
+                    host.twin_seq.store(r.twin_seq.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
         let jobs = jobs_of(queue as This, &lists);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
@@ -831,6 +871,19 @@ fn frames_most() -> usize {
     *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
 }
 
+static RELEASED_AHEAD: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_PRESENT_RELEASE=<n>`: lets the title's present proceed once the present ahead
+/// is in progress or has at most `n` submissions ahead of it in the line.
+fn release_ahead() -> Option<usize> {
+    static AHEAD: OnceLock<Option<usize>> = OnceLock::new();
+    *AHEAD.get_or_init(|| {
+        let n = number("VICTORY_PRESENT_RELEASE")?;
+        tracing::info!(ahead = n, "present waits release once the frame ahead has at most {n} submissions left (VICTORY_PRESENT_RELEASE)");
+        Some(n)
+    })
+}
+
 fn number(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.trim().parse().ok()
 }
@@ -1029,7 +1082,7 @@ pub(super) fn present(
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
-    LANE.wait_presents(frames_most());
+    LANE.wait_presents_ahead(frames_most(), release_ahead());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 
@@ -1041,7 +1094,7 @@ pub(super) fn line(frames: f64) {
         "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
          when one was added (at most {:.0}); that thread worked {:.1} ms, and {:.2} ms more taking translated lists out of the \
          line (under its lock); threads of the title waited {:.1} ms for room in the \
-         line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
+         line, {:.1} ms at presents ({:.2} let go early, VICTORY_PRESENT_RELEASE={}), {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
          submissions were prepared together with the one before them (VICTORY_JOIN_PARTS)",
         s[RUNS] / frames,
         s[PRESENTS] / frames,
@@ -1051,6 +1104,8 @@ pub(super) fn line(frames: f64) {
         ms(UNFOLDING),
         ms(ROOM),
         ms(AT_PRESENT),
+        RELEASED_AHEAD.swap(0, Relaxed) as f64 / frames,
+        release_ahead().map_or_else(|| "unset".to_string(), |n| n.to_string()),
         ms(DRAINING),
         s[DRAINS] / frames,
         s[FORCED] / frames,
