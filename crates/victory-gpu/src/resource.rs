@@ -1447,6 +1447,8 @@ pub(crate) struct HostTexture {
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
+    /// Host submission number of the first GPU copy into this host copy (`0` until sent).
+    sent: std::sync::atomic::AtomicU64,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -2349,6 +2351,11 @@ fn hosted_with(
         };
         let (texture, aliased_rt) = match created {
             Ok(Some(texture)) => texture,
+            Ok(None) if crate::pool::only_free() => {
+                // Free-pieces-only mode: the piece was raced away or did not
+                // fit; never mark `CREATION_REFUSED` so the slot retries cleanly.
+                return Ok(None);
+            }
             Err(error) if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
                 crate::residency::allocation_error(&error);
                 r.host.creation.store(CREATION_PRESSURED, Relaxed);
@@ -2605,19 +2612,26 @@ fn keep_free_bytes() -> u64 {
 }
 
 /// The bytes of host texture copies the dynamic reserve leaves room for:
-/// the card's budget less \`VICTORY_TEXTURE_KEEP_FREE_MB\` and the bytes the
-/// title holds on the card that are not host copies (render targets,
-/// buffers, scratch). \`None\` with the reserve off or no card query.
-#[cfg(windows)]
-fn dynamic_texture_cap(memory: Option<[u64; 4]>) -> Option<u64> {
-    let keep = keep_free_bytes();
+/// the card's budget less `VICTORY_TEXTURE_KEEP_FREE_MB` and the bytes the
+/// title holds on the card that are not texture pool memory (render targets,
+/// buffers, scratch). Subtracting `free_blocks` alongside live `total` avoids
+/// counting empty holes inside allocated texture blocks as non-texture VRAM,
+/// which previously deadlocked `room_for_first_upload` 1:1 against eviction.
+#[cfg(any(windows, test))]
+fn dynamic_texture_cap_for(memory: Option<[u64; 4]>, total: u64, free_blocks: u64, keep: u64) -> Option<u64> {
     if keep == 0 {
         return None;
     }
     let [budget, used, ..] = memory?;
-    let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
-    let others = used.saturating_sub(total);
+    let others = used.saturating_sub(total.saturating_add(free_blocks));
     Some(budget.saturating_sub(keep).saturating_sub(others))
+}
+
+#[cfg(windows)]
+fn dynamic_texture_cap(memory: Option<[u64; 4]>) -> Option<u64> {
+    let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
+    let free_blocks = crate::pool::texture_room();
+    dynamic_texture_cap_for(memory, total, free_blocks, keep_free_bytes())
 }
 
 fn first_upload_allowance_mb() -> u64 {
@@ -3706,6 +3720,11 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    // Compact sparse texture blocks before releasing `all` so mostly-empty
+    // blocks drain and return to Windows under VRAM or host-commit pressure.
+    if let Some(sparse) = compact_plan(memory) {
+        compact_sparse(&all, &sparse);
+    }
     // The table of textures is let go first: `reclaim_dead_render_targets`
     // takes `TARGETS_AT` before `textures()` and queries descriptor heaps
     // outside `textures()`, and `slot_evict` takes `textures()` itself (a lock
@@ -4028,25 +4047,180 @@ fn record_frame_ring(frame: u64, now_ms: u64, idle_ms: u64) -> Option<u64> {
     frame_at(&ring, now_ms.saturating_sub(idle_ms))
 }
 
-/// Every 5 s, reclaims idle render-target / UAV host copies whose title memory
-/// has been unmapped (30 s / 60 frames idle) or superseded by a newer target at
-/// the same title address (10 s / 60 frames idle), including copies pinned only
-/// by stale title descriptor slots. Called with `TEXTURES` released so
-/// `TARGETS_AT` and `SHADER_HEAPS` never nest under `TEXTURES`.
+// --- Compaction of sparse texture blocks under VRAM or host commit pressure ---
+//
+// Ported from TrustNo1-Coder/Darner (`compact_plan` / `compact_sparse`, GPL-3.0).
+// A texture pool block returns to Windows only when wholly empty; letting go of
+// idle textures inside mostly-empty blocks empties those blocks and reclaims
+// fragmented VRAM holes and commit charge.
+
+#[cfg(windows)]
+const COMPACT_SPARSE_PER_MILLE: u64 = 350;
+#[cfg(windows)]
+const COMPACT_SPARSE_PER_MILLE_CARD: u64 = 500;
+#[cfg(windows)]
+const COMPACT_IDLE_MS: u64 = 3_000;
+#[cfg(windows)]
+const COMPACT_MOST: u64 = 384 << 20;
+#[cfg(windows)]
+const COMPACT_MOST_US: u128 = 3_000;
+#[cfg(windows)]
+const COMPACT_HOLES: u64 = 256 << 20;
+#[cfg(windows)]
+const COMPACT_EVERY_MS: u64 = 5_000;
+
+#[cfg(windows)]
+static COMPACTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(windows)]
+fn compact_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPACT_SPARSE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+fn compact_commit_floor() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_COMPACT_COMMIT_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(4096)
+            << 20
+    })
+}
+
+#[cfg(windows)]
+fn compact_plan(memory: Option<[u64; 4]>) -> Option<std::collections::HashSet<(usize, usize)>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !compact_on() || !crate::pool::on() {
+        return None;
+    }
+    if crate::pool::texture_room() < COMPACT_HOLES {
+        return None;
+    }
+    let floor = compact_commit_floor();
+    let short_of_commit =
+        floor != 0 && crate::residency::memory_status().is_some_and(|status| status.ullAvailPageFile < floor);
+    let card_over = memory.is_some_and(|[budget, used, ..]| used >= budget.saturating_sub(256 << 20));
+    if !short_of_commit && !card_over {
+        return None;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if now < LAST.load(Relaxed) + COMPACT_EVERY_MS {
+        return None;
+    }
+    LAST.store(now, Relaxed);
+    let per_mille = if card_over { COMPACT_SPARSE_PER_MILLE_CARD } else { COMPACT_SPARSE_PER_MILLE };
+    let sparse = crate::pool::sparse_texture_blocks(per_mille);
+    (!sparse.is_empty()).then_some(sparse)
+}
+
+#[cfg(windows)]
+fn compact_sparse(all: &std::collections::BTreeSet<usize>, sparse: &std::collections::HashSet<(usize, usize)>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    let began = std::time::Instant::now();
+    let (mut went, mut bytes, mut looked) = (0u64, 0u64, 0usize);
+    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let from = FROM.load(Relaxed);
+    let mut stopped_at = None;
+    for &at in all.range(from..).chain(all.range(..from)) {
+        if bytes >= COMPACT_MOST || (looked & 255) == 255 && began.elapsed().as_micros() >= COMPACT_MOST_US {
+            stopped_at = Some(at);
+            break;
+        }
+        looked += 1;
+        // SAFETY: table lock `all` is held by caller.
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, COMPACT_IDLE_MS, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        let Ok(mut made) = r.host.made.try_lock() else { continue };
+        let take = made.as_ref().is_some_and(|(host, _)| {
+            crate::host::long_ago(r.host.used.load(Relaxed), COMPACT_IDLE_MS, IDLE_FRAMES)
+                && std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) == 1
+                && crate::pool::block_of(&host.texture).is_some_and(|b| sparse.contains(&b))
+        });
+        if !take {
+            continue;
+        }
+        crate::texture::unstage(at as This);
+        r.host.wanted.store(u32::MAX, Relaxed);
+        r.host.used.store(0, Relaxed);
+        let gone = made.take();
+        drop(made);
+        if let Some((host, _)) = gone {
+            r.host.gone.store(true, Relaxed);
+            KINDS[2].fetch_add(1, Relaxed);
+            KINDS[3].fetch_add(host.bytes, Relaxed);
+            went += 1;
+            bytes += host.bytes;
+            crate::host::retire(host);
+        }
+    }
+    FROM.store(stopped_at.unwrap_or(0), Relaxed);
+    if went == 0 {
+        return;
+    }
+    let looks = COMPACTED[0].fetch_add(1, Relaxed) + 1;
+    COMPACTED[1].fetch_add(went, Relaxed);
+    COMPACTED[2].fetch_add(bytes, Relaxed);
+    if looks.is_power_of_two() || looks.is_multiple_of(30) {
+        tracing::info!(
+            "texture compaction (VICTORY_COMPACT_SPARSE): {went} idle textures ({} MB) let go from {} sparse blocks; since the start {} looks, {} textures, {} MB",
+            bytes >> 20,
+            sparse.len(),
+            looks,
+            COMPACTED[1].load(Relaxed),
+            COMPACTED[2].load(Relaxed) >> 20,
+        );
+    }
+}
+
+/// `VICTORY_DEAD_RT_FAST=1`: host copies of targets whose title memory is
+/// wholly unmapped are reclaimed after 2 s and 60 frames unused (checked every
+/// second) instead of 30 s every 5 s. Ported from TrustNo1-Coder/Darner.
+#[cfg(windows)]
+fn dead_rt_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DEAD_RT_FAST").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("targets in unmapped title memory go after 2 s and 60 frames unused (VICTORY_DEAD_RT_FAST=1)");
+        }
+        on
+    })
+}
+
+#[cfg(any(windows, test))]
+fn dead_rt_timing(fast: bool) -> (u64, u64, u64) {
+    if fast { (1_000, 2_000, RT_IDLE_FRAMES) } else { (5_000, UNMAPPED_IDLE_MS, RT_IDLE_FRAMES) }
+}
+
+/// Every 5 s (or 1 s with `VICTORY_DEAD_RT_FAST=1`), reclaims idle render-target
+/// / UAV host copies whose title memory has been unmapped or superseded by a
+/// newer target at the same title address, including copies pinned only by stale
+/// title descriptor slots. Called with `TEXTURES` released so `TARGETS_AT` and
+/// `SHADER_HEAPS` never nest under `TEXTURES`.
 #[cfg(windows)]
 fn reclaim_dead_render_targets() {
     use std::sync::atomic::Ordering::Relaxed;
     static NEXT_DEAD_RT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = crate::host::now_ms();
     let next_rt = NEXT_DEAD_RT_SWEEP.load(Relaxed);
+    let (every_ms, unmapped_ms, frames) = dead_rt_timing(dead_rt_fast());
     if now_ms < next_rt
         || NEXT_DEAD_RT_SWEEP
-            .compare_exchange(next_rt, now_ms.saturating_add(5_000), Relaxed, Relaxed)
+            .compare_exchange(next_rt, now_ms.saturating_add(every_ms), Relaxed, Relaxed)
             .is_err()
     {
         return;
     }
-    reclaim_dead_render_targets_with(now_ms, SUPERSEDED_IDLE_MS, UNMAPPED_IDLE_MS, RT_IDLE_FRAMES);
+    reclaim_dead_render_targets_with(now_ms, SUPERSEDED_IDLE_MS, unmapped_ms, frames);
 }
 
 #[cfg(windows)]
@@ -4078,10 +4252,10 @@ fn reclaim_dead_render_targets_with(
             if data == 0 {
                 continue;
             }
-            let idle_superseded = crate::host::long_ago(used, superseded_idle_ms, idle_frames);
-            if !idle_superseded {
+            if !crate::host::long_ago(used, superseded_idle_ms.min(unmapped_idle_ms), idle_frames) {
                 continue;
             }
+            let idle_superseded = crate::host::long_ago(used, superseded_idle_ms, idle_frames);
             let is_superseded = superseded(&newest, at, data);
             let idle_unmapped = crate::host::long_ago(used, unmapped_idle_ms, idle_frames);
             let is_unmapped = idle_unmapped && !crate::texture::committed(r.data().cast_const(), 1);
@@ -4946,10 +5120,43 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
     }
 }
 
+#[cfg(any(windows, test))]
+fn note_sent_at(sent: &std::sync::atomic::AtomicU64, submission: u64) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let _ = sent.compare_exchange(0, submission.max(1), Release, Relaxed);
+}
+
+#[cfg(any(windows, test))]
+fn upload_landed(sent: &std::sync::atomic::AtomicU64, ahead_done: bool, finished: u64) -> bool {
+    ahead_done || {
+        let s = sent.load(std::sync::atomic::Ordering::Acquire);
+        s != 0 && s <= finished
+    }
+}
+
 #[cfg(windows)]
 impl HostTexture {
     pub(crate) fn flags(&self) -> u32 {
         self.flags
+    }
+
+    /// Records the host submission number of the first GPU copy into this host copy.
+    pub(crate) fn note_sent(&self) {
+        note_sent_at(&self.sent, crate::host::submissions().0);
+    }
+
+    /// Host submission number of the first recorded GPU upload, or `0` if none yet.
+    pub(crate) fn sent_submission(&self) -> u64 {
+        self.sent.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether the first GPU upload into this host texture has finished executing.
+    pub(crate) fn landed(&self) -> bool {
+        upload_landed(
+            &self.sent,
+            crate::texture::ahead::is_done(&self.ahead),
+            crate::host::submissions().1,
+        )
     }
 
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
@@ -4970,6 +5177,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            sent: std::sync::atomic::AtomicU64::new(0),
             flags,
             aliased_rt: None,
             _overflow_tiles: None,
@@ -4999,6 +5207,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            sent: std::sync::atomic::AtomicU64::new(0),
             flags,
             aliased_rt: Some(footprint),
             _overflow_tiles: Some(overflow),
@@ -5026,6 +5235,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            sent: std::sync::atomic::AtomicU64::new(0),
             flags,
             aliased_rt: None,
             _overflow_tiles: None,
@@ -5237,6 +5447,11 @@ fn try_host_texture(
         });
         return Ok(Some((t, None)));
     }
+    // The texture pass's free-pieces path on a full card: never create a
+    // committed resource in place of a free piece the pool did not have.
+    if crate::pool::only_free() {
+        return Ok(None);
+    }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
     if !reserved
@@ -5413,8 +5628,21 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
         return None;
     }
+    if !plausible_object(this as usize) {
+        // TrustNo1-Coder/Darner 8d4ca16 (#120): a tagged non-object value in
+        // `copy_buffer_region` crashed after ~93 minutes when dereferenced.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(resource = ?this, "copy names no resource; left out"));
+        return None;
+    }
     let r = resource(this);
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
+}
+
+/// Whether `at` can be a runtime object pointer at all: canonical user-mode
+/// address (below the 47-bit boundary) and pointer-aligned.
+fn plausible_object(at: usize) -> bool {
+    at >> 47 == 0 && at.is_multiple_of(align_of::<usize>())
 }
 
 // Keep the nonblocking remap guard through detachment, but not through staging cleanup.
@@ -9426,5 +9654,50 @@ float4 lit() : SV_Target { return 1.0; }
             assert_eq!((footprint.Footprint.Width, footprint.Footprint.Height), (16, 16));
         }
         assert!(host_target(texture.0, 4).is_none(), "beyond both planes");
+    }
+
+    #[test]
+    fn dynamic_texture_cap_credits_free_texture_blocks() {
+        const MB: u64 = 1 << 20;
+        // Native 1080p pressure snapshot: used=6900 MiB, budget=7183 MiB, live=2200 MiB,
+        // free_in_blocks=900 MiB, keep=512 MiB.
+        // Without crediting free_in_blocks, others=4700 and cap=1971 < 2200 (deadlock!).
+        // With free_in_blocks credited, others=3800 and cap=2871 > 2200 (671 MiB headroom).
+        let cap = dynamic_texture_cap_for(Some([7183 * MB, 6900 * MB, 0, 0]), 2200 * MB, 900 * MB, 512 * MB);
+        assert_eq!(cap, Some(2871 * MB));
+        // Keep=0 disables the dynamic cap.
+        assert_eq!(dynamic_texture_cap_for(Some([7183 * MB, 6900 * MB, 0, 0]), 2200 * MB, 900 * MB, 0), None);
+    }
+
+    #[test]
+    fn tagged_values_are_no_objects() {
+        assert!(!plausible_object(0xc000_0002_58a9_8ace));
+        assert!(!plausible_object(0x0000_0258_aae7_2b04));
+        assert!(plausible_object(0x0000_0258_aae7_2b00));
+    }
+
+    #[test]
+    fn dead_rt_timing_fast_vs_default() {
+        assert_eq!(dead_rt_timing(false), (5_000, UNMAPPED_IDLE_MS, RT_IDLE_FRAMES));
+        assert_eq!(dead_rt_timing(true), (1_000, 2_000, RT_IDLE_FRAMES));
+    }
+
+    #[test]
+    fn texture_safe_show_tracks_first_sent_submission_and_completion() {
+        use std::sync::atomic::AtomicU64;
+        let sent = AtomicU64::new(0);
+        assert!(!upload_landed(&sent, false, 100));
+        assert!(upload_landed(&sent, true, 0));
+
+        note_sent_at(&sent, 0);
+        assert_eq!(sent.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        let sent2 = AtomicU64::new(0);
+        note_sent_at(&sent2, 42);
+        note_sent_at(&sent2, 99);
+        assert_eq!(sent2.load(std::sync::atomic::Ordering::Acquire), 42);
+        assert!(!upload_landed(&sent2, false, 41));
+        assert!(upload_landed(&sent2, false, 42));
+        assert!(upload_landed(&sent2, false, 50));
     }
 }

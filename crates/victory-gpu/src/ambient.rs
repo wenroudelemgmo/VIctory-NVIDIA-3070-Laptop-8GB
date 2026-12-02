@@ -271,6 +271,99 @@ fn specular() -> Option<Specular> {
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
 }
 
+/// Whether the reflections' stand-in prefers the depth plane of the frame's
+/// live depth-stencil target over `MISS_DEPTH` (`VICTORY_AMBIENT_MISS_DEPTH=usual`
+/// restores the old order; on by default). On Series S interiors, `MISS_DEPTH`
+/// can point to an unwritten all-zero texture, causing matte floors, tabletops
+/// and glass to reflect the bright sky (ported from readmet3xt-lab/foxhound).
+pub(crate) fn miss_frame_depth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_AMBIENT_MISS_DEPTH").is_ok_and(|v| v.trim() == "usual"))
+}
+
+/// Whether the reflections' stand-in reads the depth kept by `Role::Resolve`
+/// beside the depth available when `CS_RayMiss` runs
+/// (`VICTORY_AMBIENT_SPECULAR_KEPT_DEPTH=0` disables; on by default).
+fn kept_depth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_SPECULAR_KEPT_DEPTH").is_none_or(|v| v != "0"))
+}
+
+/// Probe-garbage colour filter (`VICTORY_AMBIENT_FILTER`: 0 none, 1 magenta
+/// and deep blue [default], 2 neon green too). Ported from foxhound / xmem.
+fn garbage() -> u32 {
+    static SET: OnceLock<u32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_FILTER").unwrap_or_default();
+        let kinds = set.trim().parse().ok().filter(|v: &u32| *v <= 2).unwrap_or(1);
+        if kinds != 1 {
+            tracing::info!(
+                kinds,
+                "probe colours taken as garbage: 0 none, 1 magenta and deep blue, 2 neon green too (VICTORY_AMBIENT_FILTER)"
+            );
+        }
+        kinds
+    })
+}
+
+/// Close-up room light floor (`VICTORY_AMBIENT_FLOOR=<share>[,<least>]`, e.g.
+/// `0.6` or `0.6,0.2`; off by default). Prevents close views of indoor walls
+/// and characters from darkening to grainy blue when a wall fills the screen
+/// (ported from readmet3xt-lab/foxhound).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Floor {
+    share: f32,
+    least: f32,
+}
+
+fn parse_floor(v: Option<&str>) -> Floor {
+    let number = |s: Option<&str>| s.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0);
+    let mut parts = v.unwrap_or("").split(',');
+    let share = number(parts.next()).map_or(0.0, |v| v.min(1.0));
+    let least = if share > 0.0 { number(parts.next()).map_or(0.0, |v| v.min(4.0)) } else { 0.0 };
+    Floor { share, least }
+}
+
+fn floor_set() -> Floor {
+    static SET: OnceLock<Floor> = OnceLock::new();
+    *SET.get_or_init(|| parse_floor(std::env::var("VICTORY_AMBIENT_FLOOR").ok().as_deref()))
+}
+
+const STATS_BYTES: u64 = 24;
+
+fn floor_line(stats: usize) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if last.is_some_and(|t| now.duration_since(t).as_secs() < 5) {
+        return;
+    }
+    *last = Some(now);
+    let p = stats as *mut u32;
+    // SAFETY: mapped host-readable `stats` buffer of at least `STATS_BYTES`.
+    let [frames, rose, level, dist, held] = std::array::from_fn(|k| unsafe { p.add(k).read_volatile() });
+    // SAFETY: as above.
+    unsafe {
+        p.write_volatile(0);
+        p.add(1).write_volatile(0);
+        p.add(4).write_volatile(0);
+    }
+    if frames > 0 {
+        let Floor { share, least } = floor_set();
+        tracing::info!(
+            frames,
+            rose,
+            held,
+            level = f32::from_bits(level),
+            distance_m = f32::from_bits(dist),
+            "ambient floor (VICTORY_AMBIENT_FLOOR={share},{least}), last 5 s: in {rose} of {frames} frames it lit a close view; \
+             in {held} the view had too little depth to tell (floor held); its level {:.3}, view {:.1} m deep",
+            f32::from_bits(level),
+            f32::from_bits(dist)
+        );
+    }
+}
+
 /// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
 /// title's own lighting put there, not of the stand-in's too.
 ///
@@ -331,7 +424,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -343,20 +436,31 @@ cbuffer Set : register(b0) {
     float follow; float most; float air; float once;
     uint chroma_scrub;
     float least;
+    uint kept;
+    uint garbage;
+    float floor_least;
+    float floor_share;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
 // light at each of the 25 places of a cell the keep reads (x; y: written).
 #define SHARES (2 * CELLS + 1)
+#define FLOOR (SHARES + 25 * CELLS)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
+// Scene depth kept by `Role::Resolve` (`keep_depth`) for `Role::Miss` (`kept`).
+RWStructuredBuffer<float> depths : register(u3);
+// Floor stats for host readback (`VICTORY_AMBIENT_FLOOR`).
+RWStructuredBuffer<uint> stats : register(u4);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
-    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    int2 q = clamp(p, int2(0, 0), int2(size) - 1);
+    float d = depth.Load(int3(q, 0));
+    if (kept) d = max(d, depths[uint(q.y) * width + uint(q.x)]);
     float z = min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
@@ -413,6 +517,27 @@ void mean(uint gi : SV_GroupIndex) {
         updated = min(updated, 2.0);
 #endif
         cells[CELLS] = float4(updated, 1.0);
+        if (floor_share > 0.0) {
+            float2 size = float2(width, height);
+            float zsum = 0.0;
+            uint zn = 0, there = 0;
+            for (uint y = 0; y < 9; y++) for (uint x = 0; x < 16; x++) {
+                float z = seen(int2((float2(x, y) + 0.5) * size / float2(16, 9)), size).z;
+                if (z > 0.0) { zsum += min(z, 50.0); zn++; }
+                if (z < 50.0) there++;
+            }
+            float dist = zn > 0 ? zsum / zn : 50.0;
+            float4 fl = cells[FLOOR];
+            bool unknown = there < 36 && fl.a >= 0.0 && any(fl.rgb != 0.0);
+            float3 f = unknown ? fl.rgb : fl.a < 0.0 || dist >= 3.0 || all(fl.rgb == 0.0) ? updated : max(fl.rgb, updated);
+            float close = unknown ? fl.a : saturate((3.0 - dist) / 2.0);
+            cells[FLOOR] = float4(f, close);
+            InterlockedAdd(stats[0], 1);
+            if (unknown) InterlockedAdd(stats[4], 1);
+            if (close > 0.0 && dot(f, LUMA) * floor_share > dot(updated, LUMA)) InterlockedAdd(stats[1], 1);
+            stats[2] = asuint(dot(f, LUMA));
+            stats[3] = asuint(dist);
+        }
     }
 }
 #endif
@@ -553,6 +678,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    if (floor_share > 0.0) found = max(found, cells[FLOOR].rgb * floor_share * saturate(cells[FLOOR].a) * level);
     found = finite_nonneg3(found);
     float3 was = finite_nonneg3(reflected[at.xy]);
     float has = dot(was, LUMA);
@@ -603,6 +729,12 @@ uint pack(float3 c) {
     if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void keep_depth(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    depths[at.y * width + at.x] = depth.Load(int3(at.xy, 0));
 }
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
@@ -667,6 +799,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    if (floor_share > 0.0) found = max(found, cells[FLOOR].rgb * floor_share * saturate(cells[FLOOR].a) * level * open);
+    if (floor_share > 0.0 && floor_least > 0.0)
+        found = max(found, float3(1.0, 0.98, 0.94) * floor_least * saturate(cells[FLOOR].a) * open);
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
@@ -674,11 +809,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
     // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
     // sheet of paper in the prison cell; not an AMD-only fault.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (garbage >= 1 && was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     // And the bluer kind of it (blue over 2.5x green and over red): left as
     // a faint violet by the line above. The sky's light keeps green above
     // 0.4x blue, sunsets keep blue low, so neither is touched.
-    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (garbage >= 1 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (garbage >= 2 && was.g > 1.8 * max(was.r, was.b) && was.g > 0.05) was = 0.0;
     if (chroma_scrub != 0) {
         // Opt-in chromatic probe-garbage scrub (`VICTORY_AMBIENT_CHROMA_SCRUB=1`):
         // acid-green (> 2.5x max(r, b)) and electric-cyan (r < 0.35 * min(g, b))
@@ -722,14 +858,16 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
 /// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 14;
+const WORDS: usize = 18;
 const MOST: usize = 9;
 const LEAST: usize = 13;
 
-/// Bytes of the cells' buffer and of the points'.
+/// Bytes of the cells' buffer, points' buffer, and kept-depth buffer.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
+/// Kept depth buffer: one float per texel up to 2560x1440.
+const DEPTH_BYTES: u64 = 2560 * 1440 * 4;
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -738,12 +876,16 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
+    keep_depth: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    depths: ID3D12Resource,
+    /// Floor stats buffer and optional host-readable pointer (`VICTORY_AMBIENT_FLOOR`).
+    stats: (ID3D12Resource, Option<usize>),
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -782,6 +924,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
+    let keep_depth = pipeline("RAISE", s!("keep_depth"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
@@ -795,11 +938,14 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         place,
         gather,
         raise,
+        keep_depth,
         air,
         reflect,
         bound,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
+        depths: made(DEPTH_BYTES)?,
+        stats: (made(STATS_BYTES)?, None),
     })
 }
 
@@ -807,9 +953,15 @@ static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 
 fn build() -> Option<Pass> {
     let host = host()?;
-    make(&host.device, |bytes| host.uav_buffer(bytes))
+    let mut pass = make(&host.device, |bytes| host.uav_buffer(bytes))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
-        .ok()
+        .ok()?;
+    if let Some((buffer, data)) = host.shared_buffer(STATS_BYTES) {
+        // SAFETY: freshly mapped buffer of at least `STATS_BYTES`.
+        unsafe { std::ptr::write_bytes(data, 0, STATS_BYTES as usize) };
+        pass.stats = (buffer, Some(data as usize));
+    }
+    Some(pass)
 }
 
 /// Whether the passes are made by a thread of ours and left out until they
@@ -984,10 +1136,16 @@ static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// Whether the points have been gathered once (by either stand-in): what
 /// [`without_depth`] may read of them.
 static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Frame number and packed depth dimensions for which `place`+`gather` already ran,
-/// so `Role::Miss` and `Role::Resolve` in the same frame share one `points` pass.
+/// Frame number, packed depth dimensions, and depth descriptor handle for which
+/// `place`+`gather` already ran, so two passes reading the EXACT same depth view
+/// in one frame share one `points` pass without cross-contaminating distinct
+/// depth buffers (e.g. an unwritten `MISS_DEPTH` vs the live scene depth).
 static GATHERED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static GATHERED_DEPTH_SIZE: AtomicU64 = AtomicU64::new(0);
+static GATHERED_DEPTH_PTR: AtomicU64 = AtomicU64::new(0);
+/// Packed size and frame number of the scene depth kept by `keep_depth`.
+static DEPTH_KEPT: AtomicU64 = AtomicU64::new(0);
+static DEPTH_KEPT_IN: AtomicU64 = AtomicU64::new(0);
 
 /// `VICTORY_AMBIENT_SPECULAR_BOUND=1` (off by default): a dispatch of the miss
 /// program whose tables hold the rays' image and no depth of the picture is
@@ -1149,8 +1307,10 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     });
     list.keep(&pass.cells);
     list.keep(&pass.points);
+    list.keep(&pass.depths);
+    list.keep(&pass.stats.0);
     let gathered = if GATHERED.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
-    let mut words = [0u32; 12];
+    let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
         *to = v.to_bits();
     }
@@ -1162,11 +1322,13 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.image);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(5, pass.depths.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(6, pass.stats.0.GetGPUVirtualAddress());
         l.SetPipelineState(bound);
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
         uav_barrier(l);
@@ -1212,6 +1374,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
+    list.keep(&pass.depths);
+    list.keep(&pass.stats.0);
+    let frame = crate::frame::current();
+    let size_word = (u64::from(views.depth_size[0]) << 32) | u64::from(views.depth_size[1]);
+    let kept = role == Role::Miss
+        && kept_depth()
+        && DEPTH_KEPT.load(Ordering::Relaxed) == size_word
+        && frame.wrapping_sub(DEPTH_KEPT_IN.load(Ordering::Relaxed)) <= 2;
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
     let mut words = [0u32; WORDS];
@@ -1219,6 +1389,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         *to = v.to_bits();
     }
     let (least, most) = bounds();
+    let Floor { share: floor_share, least: floor_least } = if pass.stats.1.is_some() {
+        floor_set()
+    } else {
+        Floor { share: 0.0, least: 0.0 }
+    };
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
@@ -1227,6 +1402,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
+    words[14] = u32::from(kept);
+    words[15] = garbage();
+    words[16] = floor_least.to_bits();
+    words[17] = floor_share.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1239,6 +1418,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(5, pass.depths.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(6, pass.stats.0.GetGPUVirtualAddress());
         let run_scoped = |pso: &ID3D12PipelineState, x, y, z, res: &ID3D12Resource| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -1249,16 +1430,19 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
-        let need_gather = |frame: u64, depth_size: [u32; 2]| -> bool {
+        let depth_key = views.depth.ptr ^ (u64::from(kept) << 63);
+        let need_gather = |frame: u64, depth_size: [u32; 2], depth_key: u64| -> bool {
             let packed = (u64::from(depth_size[0]) << 32) | u64::from(depth_size[1]);
             if GATHERED.load(Ordering::Relaxed)
                 && GATHERED_FRAME.load(Ordering::Relaxed) == frame
                 && GATHERED_DEPTH_SIZE.load(Ordering::Relaxed) == packed
+                && GATHERED_DEPTH_PTR.load(Ordering::Relaxed) == depth_key
             {
                 return false;
             }
             GATHERED_FRAME.store(frame, Ordering::Relaxed);
             GATHERED_DEPTH_SIZE.store(packed, Ordering::Relaxed);
+            GATHERED_DEPTH_PTR.store(depth_key, Ordering::Relaxed);
             true
         };
         match role {
@@ -1266,18 +1450,34 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run_scoped(&pass.keep, 8, 9, 1, &pass.cells);
                 run_scoped(&pass.mean, 1, 1, 1, &pass.cells);
                 KEPT.store(true, Ordering::Relaxed);
+                if floor_share > 0.0
+                    && let Some(data) = pass.stats.1
+                {
+                    floor_line(data);
+                }
             }
             Role::Air => run_global(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
-                if constant == 0.0 && need_gather(crate::frame::current(), views.depth_size) {
+                if constant == 0.0 && need_gather(frame, views.depth_size, depth_key) {
                     run_scoped(&pass.place, 8, 9, 1, &pass.cells);
                     run_scoped(&pass.gather, 10, 12, 1, &pass.points);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run_global(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if u64::from(views.depth_size[0]) * u64::from(views.depth_size[1]) * 4 <= DEPTH_BYTES {
+                    run_scoped(
+                        &pass.keep_depth,
+                        views.depth_size[0].div_ceil(8),
+                        views.depth_size[1].div_ceil(8),
+                        1,
+                        &pass.depths,
+                    );
+                    DEPTH_KEPT.store(size_word, Ordering::Relaxed);
+                    DEPTH_KEPT_IN.store(frame, Ordering::Relaxed);
+                }
             }
             Role::Miss => {
-                if need_gather(crate::frame::current(), views.depth_size) {
+                if need_gather(frame, views.depth_size, depth_key) {
                     run_scoped(&pass.place, 8, 9, 1, &pass.cells);
                     run_scoped(&pass.gather, 10, 12, 1, &pass.points);
                     GATHERED.store(true, Ordering::Relaxed);
@@ -1303,6 +1503,7 @@ mod tests {
             ("PLACE", s!("place")),
             ("GATHER", s!("gather")),
             ("RAISE", s!("raise")),
+            ("RAISE", s!("keep_depth")),
             ("AIR", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
             ("BOUND", s!("bound_light")),
@@ -1467,6 +1668,20 @@ mod tests {
         assert_eq!(parse_specular("0.6, 0.25"), Some(Specular { share: 0.6, sky: 0.25 }));
         assert_eq!(parse_specular("0.6,7"), Some(Specular { share: 0.6, sky: 1.0 }));
         assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0 }));
+    }
+
+    #[test]
+    fn the_floor_switch_is_a_share_or_off() {
+        let f = |share, least| Floor { share, least };
+        assert_eq!(parse_floor(None), f(0.0, 0.0));
+        assert_eq!(parse_floor(Some("0.6")), f(0.6, 0.0));
+        assert_eq!(parse_floor(Some(" 0 ")), f(0.0, 0.0));
+        assert_eq!(parse_floor(Some("off")), f(0.0, 0.0));
+        assert_eq!(parse_floor(Some("2")), f(1.0, 0.0));
+        assert_eq!(parse_floor(Some("0.6,0.3")), f(0.6, 0.3));
+        assert_eq!(parse_floor(Some("0.6, 9")), f(0.6, 4.0));
+        assert_eq!(parse_floor(Some("0,0.3")), f(0.0, 0.0));
+        assert_eq!(parse_floor(Some("0.6,x")), f(0.6, 0.0));
     }
 
     #[test]
@@ -1893,6 +2108,16 @@ mod tests {
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     ),
+                    transition(
+                        &pass.depths,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ),
+                    transition(
+                        &pass.stats.0,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ),
                 ]);
                 harness.submit_and_wait();
 
@@ -1912,7 +2137,7 @@ mod tests {
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     )]);
 
-                    // RS: RootConstants(14, b0), SRV(t0)=depth, UAV(u0)=light, UAV(u1)=cells, UAV(u2)=points.
+                    // RS: RootConstants(18, b0), SRV(t0)=depth, UAV(u0)=light, UAV(u1)=cells, UAV(u2)=points, UAV(u3)=depths, UAV(u4)=stats.
                     let mut words = [0u32; WORDS];
                     words[0] = 1.0f32.to_bits(); // level
                     words[1] = 0.0f32.to_bits(); // constant
@@ -1928,6 +2153,8 @@ mod tests {
                     words[11] = 0.0f32.to_bits(); // once
                     words[12] = u32::from(scrub_on); // chroma_scrub
                     words[LEAST] = 1.0f32.to_bits(); // least (without rays)
+                    words[14] = 0; // kept
+                    words[15] = 1; // garbage filter (magenta + blue)
 
                     list.SetDescriptorHeaps(&[Some(heap.clone())]);
                     list.SetComputeRootSignature(&pass.root);
@@ -1937,6 +2164,8 @@ mod tests {
                     list.SetComputeRootDescriptorTable(2, gpu1);
                     list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
                     list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(5, pass.depths.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(6, pass.stats.0.GetGPUVirtualAddress());
                     list.Dispatch(2, 1, 1);
 
                     crate::barstat::rb(list, &[transition(

@@ -1426,7 +1426,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             return;
         };
         record_upload(list, resource, texture, &staging, &source, 0);
-        staging.uploaded.store(true, Relaxed);
+        let uploaded_flag = staging.clone();
+        let sent_copy = copy.clone();
+        list.defer_host(move || {
+            uploaded_flag.uploaded.store(true, Relaxed);
+            uploaded_flag.dirty.store(false, Relaxed);
+            sent_copy.note_sent();
+        });
         return;
     }
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
@@ -1476,9 +1482,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // again if it detiles (the next list then uploads once more).
     {
         let staging = staging.clone();
+        let sent_copy = copy.clone();
         list.defer_host(move || {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
+            sent_copy.note_sent();
         });
     }
     // A host copy that took the place of one with fewer levels: the slots
@@ -1618,6 +1626,7 @@ impl PreludeUpload {
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
+        self.copy.note_sent();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
         // A host copy that took the place of one with fewer levels: the slots
@@ -3217,14 +3226,15 @@ fn a_committed_middle_page_is_not_wholly_unmapped() {
     assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
 }
 
-/// How many bytes of `[at, at + len)` are committed memory: all of a
-/// texture that is there, some of one streaming in (its smaller mips lie
-/// at the start of its memory, and their pages are mapped first), none of
-/// one not there. With neither the first nor the last page committed the
-/// answer is none without a look at the pages between (two queries for the
-/// slots whose texture is away, which are asked again and again).
+/// How many bytes of `[at, at + len)` are committed, readable memory: all of a
+/// texture that is there, some of one streaming in, none of one not there. A
+/// streaming texture's first resident level can lie in the middle of its memory,
+/// with neither its first nor its last page mapped yet: when the first page is
+/// not committed, the host's regions are walked so interior readable pages are
+/// counted while guarded or `PAGE_NOACCESS` pages are excluded.
+/// Ported from ProjectLeonida/mandy `0f19a0819` (after TaynanGT/Vice-Tay `af7a9ed`).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     if len == 0 {
         return 0;
     }
@@ -3239,10 +3249,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     {
         return there;
     }
-    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
-        return 0;
-    }
-    if !by_query() {
+    if !by_query() && committed(at, 1) {
         static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1")) {
             // By page, without the walk: whole pages, cut to the range.
@@ -3269,7 +3276,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         if n == 0 || next <= p {
             break;
         }
-        if info.State == MEM_COMMIT {
+        if info.State == MEM_COMMIT && info.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0 {
             there += (next - p) as u64;
         }
         p = next;
@@ -4405,6 +4412,28 @@ mod spare_linear_tests {
         assert!(!should_copy_subresource(Some(0b0101), Some(0b0001), 2));
         assert!(!should_copy_subresource(Some(0b0001), Some(0b0101), 2));
         assert!(should_copy_subresource(Some(0), Some(0), 32));
+    }
+
+    #[test]
+    fn mapped_bytes_counts_readable_pages_between_unmapped_ends() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: every address is inside this test's own reservation.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            let middle = base.add(2 * PAGE).cast();
+            assert_eq!(VirtualAlloc(middle, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE), middle);
+            let blocked = base.add(5 * PAGE).cast();
+            assert_eq!(VirtualAlloc(blocked, PAGE, MEM_COMMIT, PAGE_NOACCESS), blocked);
+            let resident = super::mapped_bytes(base.add(19), 7 * PAGE);
+            let empty = super::mapped_bytes(base, 2 * PAGE);
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+            assert_eq!(resident, (2 * PAGE) as u64, "the two readable pages in the middle");
+            assert_eq!(empty, 0, "nothing mapped");
+        }
     }
 }
 

@@ -4883,17 +4883,38 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            // Held from the free-pieces decision until the host texture is made:
+            // it is cut from an already-in-use block's free piece or not made at all.
+            let mut only_free = None;
             if !room && is_texture {
                 let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 let has_its_texture = reupload_when_full() && made;
                 if !has_its_texture {
+                    // If the texture fits inside a free hole of an existing in-use
+                    // texture block (`pool::fits_free`), place it there immediately
+                    // under `only_free_pieces`: it consumes zero additional VRAM.
+                    // (`VICTORY_FILL_FREE_PIECES=0` disables.)
+                    let fits = fill_free_pieces()
+                        && rest(6, || crate::pool::fits_free(placed_len.next_multiple_of(64 << 10)));
+                    if fits {
+                        only_free = Some(crate::pool::only_free_pieces());
+                        let n = HEAP_TEXTURES_IN_FREE_PIECES.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n == 1 || n.is_multiple_of(500) {
+                            tracing::info!(
+                                so_far = n,
+                                piece_gone = HEAP_TEXTURES_IN_FREE_PIECES_MISSED.load(Ordering::Relaxed),
+                                slot = index,
+                                "a texture is made in a free piece of the blocks although the card has no room for new ones"
+                            );
+                        }
+                    }
                     // A slot with no host texture at all is the black face:
                     // `reupload_when_full` cannot help it. Admit a bounded
                     // number of first uploads just over the line, up to the
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
                     let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
-                    if visible && rest(6, || crate::resource::room_for_first_upload(memory, reserve)) {
+                    if !fits && visible && rest(6, || crate::resource::room_for_first_upload(memory, reserve)) {
                         let has_commit = rest(6, || crate::residency::admit_texture_pass(required));
                         match first_upload_reserve(reserve, memory, has_commit) {
                             WindowAdmission::Admitted => first_upload = true,
@@ -4908,12 +4929,19 @@ impl State {
                     // levels instead of waiting (`resource::make_small`), so
                     // its slot shows it, blurred, not the neutral texture or
                     // the texture it showed before; it grows when there is
-                    // room (`resource::grow_small`).
-                    let small = !first_upload
+                    // room (`resource::grow_small`). Even above the 97% line,
+                    // allow small mips into existing free pool holes (0 new VRAM).
+                    let small_fits_free = !fits
+                        && !first_upload
+                        && !crate::resource::small_room(memory)
+                        && fill_free_pieces()
+                        && rest(6, || crate::pool::fits_free(64 << 10));
+                    let small = !fits
+                        && !first_upload
                         && if small_made >= SMALL_PER_PASS {
                             crate::resource::SMALL_WHY[7].fetch_add(1, Ordering::Relaxed);
                             false
-                        } else if !crate::resource::small_room(memory) {
+                        } else if !small_fits_free && !crate::resource::small_room(memory) {
                             crate::resource::SMALL_WHY[8].fetch_add(1, Ordering::Relaxed);
                             false
                         } else {
@@ -4942,7 +4970,10 @@ impl State {
                         };
                     if small {
                         small_made += 1;
-                    } else if !first_upload {
+                        if small_fits_free {
+                            only_free = Some(crate::pool::only_free_pieces());
+                        }
+                    } else if !first_upload && !fits {
                         refused += 1;
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
@@ -5029,6 +5060,13 @@ impl State {
                 served = false;
                 break;
             }
+            if only_free.is_some() && view.is_none() {
+                only_free.take();
+                HEAP_TEXTURES_IN_FREE_PIECES_MISSED.fetch_add(1, Ordering::Relaxed);
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + most));
+                continue;
+            }
             let resource = match placed.as_ref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
@@ -5046,6 +5084,14 @@ impl State {
                 served = false;
                 break;
             };
+            // The free piece was gone (raced away or larger after alignment):
+            // hold back retryably as on a full card, never marking Done/refused.
+            if only_free.take().is_some() && texture.is_none() {
+                HEAP_TEXTURES_IN_FREE_PIECES_MISSED.fetch_add(1, Ordering::Relaxed);
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + most));
+                continue;
+            }
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -5080,11 +5126,21 @@ impl State {
                 } else {
                     if shows_other && let Some(handle) = heap.handle(index) {
                         shown(2, || {
-                            let _ = host.mirror(index, handle, true);
+                            if crate::descriptor::host::texture_unlanded(resource, false).is_some()
+                                && let Some(key) = upload_key
+                            {
+                                host.texture_slot_flip(list, index, handle, key);
+                            } else {
+                                let _ = host.mirror(index, handle, true);
+                            }
                         });
                     }
                     // Its bytes are in, or on the way there in a list before.
-                    if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
+                    if late
+                        && (texture.is_some_and(crate::pool::fresh)
+                            || crate::descriptor::host::texture_unlanded(resource, false).is_some())
+                        && !crate::texture::ahead::there(resource)
+                    {
                         if let (Some(handle), Some(key)) = (heap.handle(index), upload_key) {
                             shown(1, || host.texture_slot_show_after(list, index, handle, key));
                         }
@@ -5590,12 +5646,68 @@ impl State {
                 entry(ResourceType::Srv, at)
             }
         };
+        // The picture's depth from the frame's table: the depth plane of its
+        // depth-stencil target, or (unless `target_only`) any 32-bit depth of
+        // the picture's size. On Series S interiors, `MISS_DEPTH` can hold an
+        // unwritten all-zero depth-stencil texture of the right size, causing
+        // reflections to treat the whole room as sky; preferring the frame's
+        // live depth-stencil target first fixes matte-floor sky reflections.
+        let frame_depth = |target_only: bool| {
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+            };
+            let (w, h) = image.as_ref().map(|(d, _)| (d.Width, d.Height))?;
+            let Some(Root::Table(table)) = self.roots_ref(true).first() else { return None };
+            let start = match self.ambient_tables.iter().find(|m| m.0 == 0) {
+                Some(m) => m.1,
+                None => self.user_value(true, 0, RootType::Table, 0),
+            };
+            let mut plain = None;
+            for offset in (0..1600u32).step_by(8) {
+                let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { continue };
+                if stencil_view(Some(view.clone())) {
+                    continue;
+                }
+                let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                let View::Shader(resource, _) = view else { continue };
+                let Some(host) = crate::resource::host_resource(resource as This) else { continue };
+                // SAFETY: a live resource.
+                let d = unsafe { host.GetDesc() };
+                let fits = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && d.Width.abs_diff(w * 2) <= 1
+                    && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1;
+                if !fits {
+                    continue;
+                }
+                let found = (d, heap.gpu_handle((start + offset * 4) / 32));
+                found_views.borrow_mut().push((found.1.ptr, resource));
+                match d.Format {
+                    DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+                        static WIDE: AtomicU64 = AtomicU64::new(0);
+                        if WIDE.fetch_add(1, Ordering::Relaxed) == 0 {
+                            tracing::info!(offset, "reflections stand-in: the picture's depth taken from the frame's table, a place the miss program does not read (counted once)");
+                        }
+                        return Some(found);
+                    }
+                    DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT if plain.is_none() => plain = Some(found),
+                    _ => {}
+                }
+            }
+            if target_only {
+                return None;
+            }
+            plain
+        };
         let depth = match role {
             Role::Resolve => usual_depth(DEPTH).or_else(|| {
                 let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
                 scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
             }),
-            Role::Miss => usual_depth(MISS_DEPTH)
+            Role::Miss => Some(())
+                .filter(|()| crate::ambient::miss_frame_depth())
+                .and_then(|()| frame_depth(true))
+                .or_else(|| usual_depth(MISS_DEPTH))
                 .filter(|(d, _)| {
                     image.as_ref().is_some_and(|(i, _)| {
                         d.Width.abs_diff(i.Width * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(i.Height) * 2) <= 1
@@ -5624,57 +5736,7 @@ impl State {
                         })
                 })
             })
-            .or_else(|| {
-                // In the opening's cutscenes the miss program's own places hold no depth of
-                // the picture (its usual place a 1x1 texture; run loops1: no stand-in for 80 s,
-                // reflections of the bright sky in dark rooms and on eyes). The picture's
-                // depth is still in the frame's table, at a place this program does not read
-                // (capture haze2: place 752 of table 0, the depth plane of the depth-stencil
-                // target; place 448 its stencil plane). So: every place of that table, the
-                // depth-stencil target's depth plane first, then any 32-bit depth of that size.
-                use windows::Win32::Graphics::Dxgi::Common::{
-                    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
-                    DXGI_FORMAT_R32G8X24_TYPELESS,
-                };
-                let (w, h) = image.as_ref().map(|(d, _)| (d.Width, d.Height))?;
-                let Some(Root::Table(table)) = self.roots_ref(true).first() else { return None };
-                let start = match self.ambient_tables.iter().find(|m| m.0 == 0) {
-                    Some(m) => m.1,
-                    None => self.user_value(true, 0, RootType::Table, 0),
-                };
-                let mut plain = None;
-                for offset in (0..1600u32).step_by(8) {
-                    let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { continue };
-                    if stencil_view(Some(view.clone())) {
-                        continue;
-                    }
-                    let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-                    let View::Shader(resource, _) = view else { continue };
-                    let Some(host) = crate::resource::host_resource(resource as This) else { continue };
-                    // SAFETY: a live resource.
-                    let d = unsafe { host.GetDesc() };
-                    let fits = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                        && d.Width.abs_diff(w * 2) <= 1
-                        && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1;
-                    if !fits {
-                        continue;
-                    }
-                    let found = (d, heap.gpu_handle((start + offset * 4) / 32));
-                    found_views.borrow_mut().push((found.1.ptr, resource));
-                    match d.Format {
-                        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
-                            static WIDE: AtomicU64 = AtomicU64::new(0);
-                            if WIDE.fetch_add(1, Ordering::Relaxed) == 0 {
-                                tracing::info!(offset, "reflections stand-in: the picture's depth taken from the frame's table, a place the miss program does not read (counted once)");
-                            }
-                            return Some(found);
-                        }
-                        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT if plain.is_none() => plain = Some(found),
-                        _ => {}
-                    }
-                }
-                plain
-            }),
+            .or_else(|| frame_depth(false)),
             Role::Radiance | Role::Air => image,
         };
         // The rays' image alone, for a miss program whose tables hold no depth
@@ -10334,4 +10396,17 @@ void cs(uint3 tid : SV_DispatchThreadID) {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
     }
+}
+
+/// Textures picked by index made in free pieces of existing blocks while the
+/// card had no room for new allocations, since the start.
+static HEAP_TEXTURES_IN_FREE_PIECES: AtomicU64 = AtomicU64::new(0);
+/// Of those, the ones whose free piece was gone when creation ran (held retryably).
+static HEAP_TEXTURES_IN_FREE_PIECES_MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a texture picked by index that fits in a free piece of an in-use
+/// texture block is made while the card has no room (`VICTORY_FILL_FREE_PIECES=0` disables).
+fn fill_free_pieces() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_FREE_PIECES").is_none_or(|v| v != "0"))
 }

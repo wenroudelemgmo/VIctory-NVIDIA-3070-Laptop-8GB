@@ -3936,8 +3936,34 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
+/// How the title is told what it uses (`VICTORY_TITLE_MEMORY`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TitleMemory {
+    /// Unset: the process's commit, capped at 85 % of the title's limit so
+    /// host-side shader/texture/driver commit never tells GTA VI it is at 100 %
+    /// OOM and stops asset streaming (TrustNo1-Coder/Darner `55722bd`).
+    Kept,
+    /// `process`: the process's uncapped commit as before.
+    Process,
+}
+
+fn title_memory_mode() -> TitleMemory {
+    static MODE: OnceLock<TitleMemory> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_TITLE_MEMORY").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Ok("process") => TitleMemory::Process,
+        _ => TitleMemory::Kept,
+    })
+}
+
+fn title_used(process_commit: usize, limit: usize, mode: TitleMemory) -> usize {
+    match mode {
+        TitleMemory::Process => process_commit,
+        TitleMemory::Kept => process_commit.min(limit / 100 * 85),
+    }
+}
+
 /// The title's memory limit (its budget less what it handed the system)
-/// and our process's commit as what it uses.
+/// and what it is told it uses ([`title_used`]).
 fn title_memory() -> (usize, usize) {
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
@@ -3947,7 +3973,7 @@ fn title_memory() -> (usize, usize) {
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
-    (limit, counters.PagefileUsage)
+    (limit, title_used(counters.PagefileUsage, limit, title_memory_mode()))
 }
 
 /// `GlobalMemoryStatusEx`, with the physical memory the title's: its limit
@@ -6337,5 +6363,17 @@ mod abi {
         let tail = WorkingSetTail::with_peak(5 << 30);
         assert_eq!(tail.title_used_peak, 5 << 30);
         assert_eq!(tail.direct_storage_used, 0);
+    }
+
+    #[test]
+    fn title_memory_caps_reported_commit_at_85_percent_by_default() {
+        let (limit, process) = (7776usize << 20, 26_000usize << 20);
+        assert_eq!(title_used(process, limit, TitleMemory::Process), process);
+        assert_eq!(title_used(process, limit, TitleMemory::Kept), limit / 100 * 85);
+        assert_eq!(title_used(1 << 20, limit, TitleMemory::Kept), 1 << 20);
+        // SAFETY: plain zeroed POD struct.
+        let mut s: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        title_memory_status(&mut s, limit as u64, title_used(process, limit, TitleMemory::Kept) as u64);
+        assert!(s.ullAvailPhys > 0 && s.dwMemoryLoad <= 85);
     }
 }

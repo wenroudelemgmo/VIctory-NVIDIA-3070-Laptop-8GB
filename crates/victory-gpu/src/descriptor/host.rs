@@ -383,15 +383,88 @@ struct Flip {
     late: Option<u64>,
 }
 
+fn parse_safe_show(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// Whether newly created title-filled pooled textures wait until their first GPU
+/// upload finishes before any shader descriptor slot exposes their host
+/// allocation (`VICTORY_TEXTURE_SAFE_SHOW=0` disables). Ported from
+/// Androtim/MiniVI `73f4cc870` (after crbns/victory-tapin `3dba942`).
+pub(crate) fn safe_show() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_safe_show(std::env::var_os("VICTORY_TEXTURE_SAFE_SHOW").as_deref()))
+}
+
+fn parse_show_after(value: Option<&std::ffi::OsStr>, safe_show_on: bool) -> bool {
+    match value {
+        Some(v) => v != "0",
+        None => safe_show_on,
+    }
+}
+
 /// Whether a title slot shows a texture that is new to it only once the
-/// submission with its upload has finished (`VICTORY_SHOW_AFTER=1`; off).
+/// submission with its upload has finished (`VICTORY_SHOW_AFTER=0`: off;
+/// defaults on with [`safe_show`]).
 /// Shown at once, the lists already on the card read it by index while it is
 /// made: all three losses whose report had the address book (n08, n11, n15)
 /// were page faults in a texture made and shown in the last tenth of a
 /// second.
 pub(crate) fn show_after() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_AFTER").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| parse_show_after(std::env::var_os("VICTORY_SHOW_AFTER").as_deref(), safe_show()))
+}
+
+const SAFE_SHOW_MAX_WAIT_FRAMES: u64 = 8;
+
+/// Safe-show counters since start: `[0]` held in `mirror`, `[1]` deferred in
+/// `texture_slots_flip`, `[2]` dropped after [`SAFE_SHOW_MAX_WAIT_FRAMES`]
+/// (left for the texture pass).
+static SAFE_SHOW_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn requeue_flip_after(sent_sub: u64, finished: u64, waited_frames: u64) -> Option<u64> {
+    (sent_sub > finished && waited_frames < SAFE_SHOW_MAX_WAIT_FRAMES).then_some(sent_sub)
+}
+
+/// If `resource` is a title-filled pooled texture whose first GPU upload has
+/// not finished yet, returns `Some(sent_submission)` (`0` if not yet created
+/// or sent). With `make == true`, creates the host copy first if missing (so
+/// pooled placements are admitted and visible to the texture pass).
+pub(crate) fn texture_unlanded(resource: crate::object::This, make: bool) -> Option<u64> {
+    if !safe_show()
+        || resource.is_null()
+        || crate::resource::buffer_bytes(resource).is_some()
+        || !crate::resource::title_fills(resource)
+        || crate::texture::host_wrote(resource as usize)
+        || crate::resource::is_aliased(resource)
+        || crate::resource::texture_memory(resource).is_none()
+    {
+        return None;
+    }
+    let copy = if make {
+        crate::resource::host_copy(resource)
+    } else {
+        crate::resource::made_copy(resource)
+    };
+    match copy {
+        Some(copy) => (crate::pool::is_pooled(&copy.texture) && !copy.landed()).then(|| copy.sent_submission()),
+        None if make => None,
+        None => Some(0),
+    }
+}
+
+/// Checks whether a view targets a title-filled pooled texture whose first GPU
+/// upload has not finished yet.
+fn view_unlanded(view: &View, make: bool) -> Option<u64> {
+    let shader = match view {
+        View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view)?,
+        View::Shader(..) => view.clone(),
+        _ => return None,
+    };
+    let View::Shader(resource, _) = shader else {
+        return None;
+    };
+    texture_unlanded(resource as crate::object::This, make)
 }
 
 /// Whether a title slot that would show a texture made while submissions
@@ -1873,6 +1946,29 @@ impl DueBuckets {
         c
     }
 
+    fn copy_due_snapshot(
+        &self,
+        frame: u64,
+        held: &FastMap<u32, u64>,
+        due_entries: &mut Vec<Entry>,
+        wake_candidates: &mut Vec<Entry>,
+    ) -> [u64; 6] {
+        due_entries.clear();
+        wake_candidates.clear();
+        for (_, bucket) in self.by_due.range(..=frame) {
+            due_entries.extend_from_slice(bucket);
+        }
+        for (&index, &write) in held {
+            if let Some(e) = self.entry(index)
+                && e.write == write
+                && e.due > frame
+            {
+                wake_candidates.push(*e);
+            }
+        }
+        [self.len as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2]]
+    }
+
     fn census(&self, frame: u64) -> [u64; 6] {
         let mut c = [self.len as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2]];
         for (_, bucket) in self.by_due.range(..=frame) {
@@ -2128,12 +2224,126 @@ impl TextureQueue {
         c
     }
 
+    /// Copies entries for lock-free due scanning ([`queue_snapshot`]).
+    /// Returns `Some(base_census)` for `due_buckets` (where `entries` holds only
+    /// `due <= frame` and `wake_entries` holds `held` candidates with `due > frame`),
+    /// or `None` for flat storage (where `entries` holds all entries and `held_out`
+    /// holds the `held` map).
+    fn copy_snapshot(
+        &self,
+        frame: u64,
+        entries: &mut Vec<Entry>,
+        wake_entries: &mut Vec<Entry>,
+        held_out: &mut FastMap<u32, u64>,
+    ) -> Option<[u64; 6]> {
+        if let Some(buckets) = &self.due_buckets {
+            return Some(buckets.copy_due_snapshot(frame, &self.held, entries, wake_entries));
+        }
+        entries.clear();
+        entries.extend_from_slice(&self.entries);
+        wake_entries.clear();
+        held_out.clear();
+        held_out.extend(self.held.iter().map(|(&k, &v)| (k, v)));
+        None
+    }
+
+    /// The [`Checked`] record of slot `index`, if it has one.
+    fn checked_record(&self, index: u32) -> Option<Checked> {
+        self.checked.get(&index).copied()
+    }
+
     #[cfg(test)]
     fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
         let mut due = Due::default();
         let c = self.collect_due_and_census(frame, &mut due);
         (due, c)
     }
+}
+
+/// Whether the texture pass scans a copied snapshot of the queue's entries
+/// outside the queue mutex (`VICTORY_QUEUE_SNAPSHOT=0` disables; on by default).
+/// Eliminates multi-second lock contention on `noting a slot's record` when the
+/// backlog grows during long sessions (ported from readmet3xt-lab/foxhound,
+/// extended to support `VICTORY_DUE_INDEX=1` buckets too).
+fn queue_snapshot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_SNAPSHOT").is_none_or(|v| v != "0"))
+}
+
+fn fill_checked(due: &mut Due, wanted: &[(u32, u32)], mut checked: impl FnMut(u32) -> Option<Checked>) {
+    for &(pos, index) in wanted {
+        if let Some(record) = checked(index) {
+            due.again[pos as usize].2 = due.checked.len() as u32;
+            due.checked.push(record);
+        }
+    }
+}
+
+fn push_snapshot_due(e: &Entry, frame: u64, c: &mut [u64; 6], due: &mut Due, wanted: &mut Vec<(u32, u32)>) {
+    let mapped = e.flags & FLAG_MAPPED != 0;
+    let again = e.flags & FLAG_CHECKED != 0;
+    c[1] += 1;
+    if !again {
+        c[4] = c[4].max(frame.saturating_sub(e.written));
+    }
+    if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
+        if again {
+            wanted.push((due.again.len() as u32, e.index));
+        }
+        due.again.push((e.index, e.write, NO_CHECKED));
+    } else {
+        due.fresh.push((e.index, e.write));
+    }
+}
+
+fn scan_due_buckets_snapshot(
+    due_entries: &[Entry],
+    wake_entries: &[Entry],
+    mut c: [u64; 6],
+    frame: u64,
+    due: &mut Due,
+    wanted: &mut Vec<(u32, u32)>,
+    mut sampled_wake: impl FnMut(u32) -> bool,
+) -> [u64; 6] {
+    for e in due_entries {
+        push_snapshot_due(e, frame, &mut c, due, wanted);
+    }
+    for e in wake_entries {
+        if sampled_wake(e.index) {
+            push_snapshot_due(e, frame, &mut c, due, wanted);
+        }
+    }
+    c
+}
+
+fn scan_due_snapshot(
+    entries: &[Entry],
+    held: &FastMap<u32, u64>,
+    frame: u64,
+    due: &mut Due,
+    wanted: &mut Vec<(u32, u32)>,
+    mut sampled_wake: impl FnMut(u32) -> bool,
+) -> [u64; 6] {
+    let mut c = [entries.len() as u64, 0, 0, 0, 0, 0];
+    for e in entries {
+        let mapped = e.flags & FLAG_MAPPED != 0;
+        let again = e.flags & FLAG_CHECKED != 0;
+        if mapped {
+            c[3] += 1;
+        } else if again {
+            c[5] += 1;
+        } else if e.looks > 0 {
+            c[2] += 1;
+        }
+        let wake = e.due > frame && held.get(&e.index) == Some(&e.write) && sampled_wake(e.index);
+        if e.due <= frame || wake {
+            push_snapshot_due(e, frame, &mut c, due, wanted);
+        }
+    }
+    c
+}
+
+impl TextureQueue {
 
     /// Every queued slot due at `frame`, and whether it was already uploaded
     /// (in part, or whole and waiting for another look).
@@ -3714,7 +3924,34 @@ impl HostHeap {
         }
         let hints = self.due_hints.each_ref().map(|h| h.load(Ordering::Relaxed));
         let mut due = Due::with_capacity(hints[0], hints[1], hints[2]);
-        let census = {
+        let census = if queue_snapshot() {
+            thread_local! {
+                static SNAPSHOT: std::cell::RefCell<(Vec<Entry>, Vec<Entry>, FastMap<u32, u64>, Vec<(u32, u32)>)> =
+                    std::cell::RefCell::new((Vec::new(), Vec::new(), FastMap::default(), Vec::new()));
+            }
+            SNAPSHOT.with(|cell| {
+                let mut snap = cell.borrow_mut();
+                let (entries, wake_entries, held, wanted) = &mut *snap;
+                let bucket_base = {
+                    let textures = self.queue(super::queue_site::DUE);
+                    textures.copy_snapshot(frame, entries, wake_entries, held)
+                };
+                wanted.clear();
+                let census = match bucket_base {
+                    Some(base) => scan_due_buckets_snapshot(entries, wake_entries, base, frame, &mut due, wanted, |index| {
+                        crate::sampled::sampled_lately(index, 30) == Some(true)
+                    }),
+                    None => scan_due_snapshot(entries, held, frame, &mut due, wanted, |index| {
+                        crate::sampled::sampled_lately(index, 30) == Some(true)
+                    }),
+                };
+                if !wanted.is_empty() {
+                    let textures = self.queue(super::queue_site::DUE);
+                    fill_checked(&mut due, wanted, |index| textures.checked_record(index));
+                }
+                census
+            })
+        } else {
             let textures = self.queue(super::queue_site::DUE);
             textures.collect_due_and_census(frame, &mut due)
         };
@@ -4399,7 +4636,9 @@ impl HostHeap {
             && let Some((view, key)) = self.prepare_texture_slot(index, handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
-            && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
+            && crate::resource::host_resource(resource as crate::object::This).is_some_and(|texture| {
+                crate::pool::fresh(texture) || texture_unlanded(resource as crate::object::This, false).is_some()
+            })
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
             return self.texture_slot_show_after(list, index, handle, key);
@@ -4570,6 +4809,7 @@ impl HostHeap {
         }
         let mut flipped = 0;
         let mut late_flipped = 0;
+        let mut requeue = Vec::new();
         for f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
@@ -4597,6 +4837,37 @@ impl HostHeap {
                     LATE[4].fetch_add(1, Relaxed);
                     continue;
                 }
+            }
+            // Wait until the first GPU upload into this pooled texture has finished
+            // executing before exposing its piece (requeue once if in flight, or
+            // leave for the texture pass after `SAFE_SHOW_MAX_WAIT_FRAMES`).
+            if safe_show()
+                && let Some(since) = f.late
+                && let Some(sent_sub) = view_unlanded(&view, false)
+            {
+                if let Some(after) = requeue_flip_after(sent_sub, finished, crate::frame::current().saturating_sub(since)) {
+                    let deferred = SAFE_SHOW_STATS[1].fetch_add(1, Relaxed) + 1;
+                    if deferred == 1 || deferred.is_multiple_of(5000) {
+                        tracing::info!(
+                            held = SAFE_SHOW_STATS[0].load(Relaxed),
+                            deferred,
+                            given_up = SAFE_SHOW_STATS[2].load(Relaxed),
+                            "texture slot flips deferred until first GPU upload lands (VICTORY_TEXTURE_SAFE_SHOW=0 disables)"
+                        );
+                    }
+                    requeue.push(Flip { after, ..f });
+                } else {
+                    let given_up = SAFE_SHOW_STATS[2].fetch_add(1, Relaxed) + 1;
+                    if given_up == 1 || given_up.is_multiple_of(500) {
+                        tracing::info!(
+                            held = SAFE_SHOW_STATS[0].load(Relaxed),
+                            deferred = SAFE_SHOW_STATS[1].load(Relaxed),
+                            given_up,
+                            "texture safe-show flip skipped without active upload; left for texture pass"
+                        );
+                    }
+                }
+                continue;
             }
             if let Some(kept) = make(&view, self.at(f.index)) {
                 #[cfg(feature = "diagnostics")]
@@ -4629,6 +4900,9 @@ impl HostHeap {
                     flipped += 1;
                 }
             }
+        }
+        if !requeue.is_empty() {
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).extend(requeue);
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
         flipped + late_flipped
@@ -6120,6 +6394,38 @@ impl HostHeap {
                         return Some((view, already_tabled));
                     }
                 }
+            }
+            if !later
+                && !self.sampler
+                && !crate::texture::BAKING.get()
+                && safe_show()
+                && is_texture_view(&view)
+                && view_unlanded(&view, true).is_some()
+            {
+                let old = view_at(shown as u32, (shown >> 32) as u32);
+                let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
+                if shown == 0 || !kept {
+                    #[cfg(feature = "diagnostics")]
+                    note_before(index, shown, "neutral, unlanded texture");
+                    self.quick_is(index, 0);
+                    self.made.set(index, 0);
+                    let kept = neutral_for(&view, self.at(index));
+                    self.put(index);
+                    self.clear_twin(index);
+                    self.keep(index, kept);
+                }
+                let held_count = SAFE_SHOW_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if held_count == 1 || held_count.is_multiple_of(5000) {
+                    tracing::info!(
+                        held = held_count,
+                        deferred = SAFE_SHOW_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
+                        given_up = SAFE_SHOW_STATS[2].load(std::sync::atomic::Ordering::Relaxed),
+                        "texture slots held back until first GPU upload lands (VICTORY_TEXTURE_SAFE_SHOW=0 disables)"
+                    );
+                }
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some((view, already_tabled));
             }
             // A texture made while lists sent before it may still run: those
             // read this slot by index, and must not find it ([`show_new_later`]).
@@ -12337,4 +12643,30 @@ mod view_limit_tests {
 thread_local! {
     /// Whether this thread is in [`HostHeap::mirror_for_pass`].
     static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+mod texture_safe_show_policy_tests {
+    use super::{SAFE_SHOW_MAX_WAIT_FRAMES, parse_safe_show, parse_show_after, requeue_flip_after};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn safe_show_defaults_on_and_drives_show_after() {
+        assert!(parse_safe_show(None));
+        assert!(parse_safe_show(Some(OsStr::new("1"))));
+        assert!(!parse_safe_show(Some(OsStr::new("0"))));
+
+        assert!(parse_show_after(None, true));
+        assert!(!parse_show_after(None, false));
+        assert!(!parse_show_after(Some(OsStr::new("0")), true));
+        assert!(parse_show_after(Some(OsStr::new("1")), false));
+    }
+
+    #[test]
+    fn requeue_target_waits_only_for_inflight_submission() {
+        assert_eq!(requeue_flip_after(50, 40, 0), Some(50));
+        assert_eq!(requeue_flip_after(50, 40, SAFE_SHOW_MAX_WAIT_FRAMES), None);
+        assert_eq!(requeue_flip_after(0, 40, 0), None);
+        assert_eq!(requeue_flip_after(40, 40, 0), None);
+    }
 }
