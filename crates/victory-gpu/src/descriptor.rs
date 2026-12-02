@@ -1149,6 +1149,19 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// Visit every live shader-visible view heap without waiting for the registry.
+#[cfg(windows)]
+pub(crate) fn for_each_view_heap(mut f: impl FnMut(&host::HostHeap)) {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else { return };
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: dropping a registered heap requires the registry's write lock.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers() && let Some(Some(host)) = heap.host.get() {
+            f(host);
+        }
+    }
+}
+
 /// Makes dynamic slot `index` of the host heap behind the title heap at
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.
@@ -1169,35 +1182,53 @@ pub(crate) fn constant_slot(
     }
 }
 
-/// Makes dynamic slot `index` of each host heap behind the title heap at
-/// `heap`, if that heap still exists, the constant buffer view of `size` bytes
-/// of `buffer` at `gpu`, acquiring `SHADER_HEAPS` once and caching the last
-/// resolved `HostHeap`.
+/// The final CBV write for each slot in a batch. Stable sorting preserves
+/// the write order among repeats of the same heap and slot.
+#[cfg(windows)]
+fn coalesce_constant_slots(slots: &mut Vec<(usize, u32, u64, u32)>) {
+    slots.sort_by_key(|&(heap, index, ..)| (heap, index));
+    let mut kept = 0;
+    for i in 0..slots.len() {
+        let slot = slots[i];
+        if slots.get(i + 1).is_none_or(|next| (slot.0, slot.1) != (next.0, next.1)) {
+            slots[kept] = slot;
+            kept += 1;
+        }
+    }
+    slots.truncate(kept);
+}
+
+/// Publish a submission's final CBVs under one registry read, resolving
+/// each heap and opening its descriptor writer once per batch.
 #[cfg(windows)]
 pub(crate) fn constant_slots_batch(
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     buffer_gpu: u64,
     slots: impl IntoIterator<Item = (usize, u32, u64, u32)>,
 ) {
+    let mut slots: Vec<_> = slots.into_iter().collect();
+    if slots.is_empty() {
+        return;
+    }
+    coalesce_constant_slots(&mut slots);
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut cached: (usize, Option<&host::HostHeap>) = (0, None);
-    for (heap, index, gpu, size) in slots {
-        let host = if heap == cached.0 && heap != 0 {
-            cached.1
-        } else {
-            let resolved = if heaps.iter().any(|&(_, _, h)| h == heap) {
-                // SAFETY: registered heaps are live while `SHADER_HEAPS` is held.
-                unsafe { &*(heap as *const Heap) }.host.get().and_then(|h| h.as_ref())
-            } else {
-                None
-            };
-            cached = (heap, resolved);
-            resolved
-        };
-        if let Some(host) = host {
-            host.constant_at_with_base(index, buffer, buffer_gpu, gpu, size);
+    for group in slots.chunk_by(|a, b| a.0 == b.0) {
+        let heap = group[0].0;
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps stay live until the registry lock is released.
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.constant_batch(buffer, buffer_gpu, group.iter().map(|&(_, index, gpu, size)| (index, gpu, size)));
         }
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn a_constant_slot_batch_keeps_each_heaps_last_write() {
+    let mut slots = vec![(2, 9, 256, 4), (1, 9, 512, 8), (2, 5, 768, 12), (2, 9, 1024, 16)];
+    coalesce_constant_slots(&mut slots);
+    assert_eq!(slots, [(1, 9, 512, 8), (2, 5, 768, 12), (2, 9, 1024, 16)]);
 }
 
 /// Hardware ray tracing: points the shader-visible heaps' slots that view the

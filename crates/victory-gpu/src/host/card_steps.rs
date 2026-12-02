@@ -623,6 +623,11 @@ fn plan_with(
     behind: &mut Option<(usize, usize)>,
     served: &mut Vec<(usize, usize)>,
 ) -> Result<Vec<(usize, u32)>, &'static str> {
+    // A submission with no writes to title memory has one level. Pick the
+    // fills and check CPU blockers together, without building dependency sets.
+    if !does.iter().any(|d| matches!(d, Does::Copy { .. } | Does::Placed { .. })) {
+        return fills_only(does);
+    }
     let takes = |d: &Does| match *d {
         Does::Copy { .. } if stage < 2 => Err("a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)"),
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
@@ -751,6 +756,27 @@ fn plan_with(
         out.push((i, level));
     }
     Ok(out)
+}
+
+fn fills_only(does: &[Does]) -> Result<Vec<(usize, u32)>, &'static str> {
+    let mut fills = Vec::new();
+    let mut unsupported = false;
+    for (i, d) in does.iter().enumerate() {
+        match *d {
+            Does::Run => return Err("a step of ours runs"),
+            Does::Read { asked: true, .. } => return Err("a texture reads it"),
+            Does::Fill { asked: true, to: true, .. } => fills.push((i, 0)),
+            Does::Fill { asked: true, to: false, .. } => unsupported = true,
+            _ => {}
+        }
+    }
+    if unsupported {
+        return Err("a fill of memory the card cannot be given the bytes of");
+    }
+    if fills.len() > MOST {
+        return Err("too many steps depend on it");
+    }
+    Ok(fills)
 }
 
 /// For [`plan_with`]: the fills of `does` that are `taken` and read only bytes
@@ -2451,6 +2477,15 @@ mod tests {
     /// What is done on the card, as (place, level), in stage 2.
     fn planned(does: &[Does]) -> Vec<(usize, u32)> {
         plan(does, 2, true, &mut None).unwrap()
+    }
+
+    #[test]
+    fn fills_only_plan_keeps_order_and_rejects_cpu_blockers() {
+        let fills = [fill(100, 32, true), fill(104, 8, false), fill(120, 48, true)];
+        assert_eq!(planned(&fills), [(0, 0), (2, 0)]);
+        let blocked = [fills[0], Does::Read { from: 100, to: 132, asked: true }];
+        assert_eq!(plan(&blocked, 2, true, &mut None), Err("a texture reads it"));
+        assert!(plan(&[fill(100, 32, true); MOST + 1], 2, true, &mut None).is_err());
     }
 
     /// The tests of the learned pages run one at a time, the registry

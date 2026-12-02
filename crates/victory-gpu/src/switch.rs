@@ -6,13 +6,19 @@ use std::ffi::OsStr;
 ///
 /// A switch used to be on whenever its variable existed, so `VICTORY_D3D12_WARP=0` (typed to switch it off, or left
 /// over from comparing two runs) still selected the software adapter. Any other value keeps the old meaning.
-fn value_is_on(value: Option<&OsStr>) -> bool {
+pub(crate) fn value_is_on(value: Option<&OsStr>) -> bool {
     value.is_some_and(|v| v != "0")
 }
 
 /// Whether the environment variable `name` switches something on.
 pub(crate) fn on(name: &str) -> bool {
     value_is_on(std::env::var_os(name).as_deref())
+}
+
+/// Whether a default-on switch is enabled for this environment value.
+#[cfg(windows)]
+pub(crate) fn value_is_default_on(value: Option<&OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
 }
 
 /// A switch that is on unless its variable is `0`, read once; with
@@ -28,7 +34,7 @@ macro_rules! toggled {
             static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
             match BIT.get_or_init(|| match $crate::ab::bit($name) {
                 Some(bit) => Err(bit),
-                None => Ok(std::env::var_os($name).is_none_or(|v| v != "0")),
+                None => Ok($crate::switch::value_is_default_on(std::env::var_os($name).as_deref())),
             }) {
                 Ok(on) => *on,
                 Err(bit) => $crate::ab::on(*bit),
@@ -37,7 +43,7 @@ macro_rules! toggled {
         #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
         {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| std::env::var_os($name).is_none_or(|v| v != "0"))
+            *ON.get_or_init(|| $crate::switch::value_is_default_on(std::env::var_os($name).as_deref()))
         }
     }};
 }

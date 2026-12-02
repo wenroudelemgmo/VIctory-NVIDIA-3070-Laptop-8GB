@@ -27,6 +27,104 @@ pub(crate) fn own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
 
+/// By default the existing split sender records the GPU compare list.
+pub(super) fn compare_on_sender() -> bool {
+    crate::toggled!("VICTORY_COMPARE_ON_SENDER")
+}
+
+/// Only Streamline on the ordered title line can hand a present to the sender.
+pub(super) fn present_on_sender() -> bool {
+    crate::asked_for!("VICTORY_PRESENT_SENT") && crate::queue::line_on() && super::can_publish()
+}
+
+pub(super) enum Published {
+    Run(Box<Handoff>),
+    Show(Box<Showing>),
+}
+
+pub(super) struct Showing {
+    chain: IDXGISwapChain3,
+    tearing: bool,
+    frame: u64,
+    token: Option<crate::streamline::Presenting>,
+}
+
+// SAFETY: a pending present exclusively owns the swap-chain call and the
+// Streamline token. The line waits before touching the swap chain again.
+unsafe impl Send for Showing {}
+
+static SHOWING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Serialize the next use of a swap chain with a present on the sender.
+/// Never wait for the sender while holding the presenter's mutex.
+pub(super) fn lock_presenter(host: &Host) -> std::sync::MutexGuard<'_, Presentation> {
+    loop {
+        let p = host.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if !SHOWING.load(Ordering::Acquire) {
+            return p;
+        }
+        drop(p);
+        super::wait_sent();
+    }
+}
+
+/// Put the present behind its back-buffer copy, before any next-frame lists.
+/// The caller holds the submission lock and the presenter.
+pub(super) fn hand_present(p: &Presenter, frame: u64, token: Option<crate::streamline::Presenting>) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("Streamline presents are sent in submission order (VICTORY_PRESENT_SENT=1)"));
+    SHOWING.store(true, Ordering::Release);
+    super::publish(Published::Show(Box::new(Showing {
+        chain: p.swap_chain.clone(),
+        tearing: p.presents_tearing,
+        frame,
+        token,
+    })));
+}
+
+pub(super) fn count_present(p: &mut Presenter, shown: i32, retry: Option<i32>) {
+    p.panel.frame(p.meter.line_due());
+    p.advisor.frame();
+    p.menu.frame();
+    p.meter.frame(p.hwnd, shown, retry);
+}
+
+/// Run on the FIFO sender, so later submissions cannot replace the frame's
+/// contents between the final copy and Streamline's Present call.
+pub(super) fn show_published(host: &Host, job: Showing) {
+    let mut showing = crate::timeline::span("sender: the host's Present");
+    let Showing { chain, tearing, frame, token } = job;
+    let called = crate::streamline::present_called(&token);
+    // SAFETY: this job owns the current swap-chain call. The next present
+    // and swap-chain reconfiguration wait for it.
+    let shown = unsafe { chain.Present(0, if tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) };
+    let retry = if shown.is_err() && tearing {
+        // SAFETY: the same chain and exclusive call as above.
+        Some(unsafe { chain.Present(0, DXGI_PRESENT(0)) }.0)
+    } else {
+        None
+    };
+    crate::streamline::present_returned(called);
+    crate::streamline::present_ends(token);
+    crate::streamline::fsr::presented(&chain, frame);
+    showing.next("the frame meter");
+    {
+        let mut presentation = host.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = presentation.presenter.as_mut() {
+            if retry.is_some() {
+                tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+                p.presents_tearing = false;
+            } else if shown.is_err() && !p.present_refused {
+                p.present_refused = true;
+                tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+            }
+            count_present(p, shown.0, retry);
+        }
+    }
+    SHOWING.store(false, Ordering::Release);
+    crate::sampled::wake_pending();
+}
+
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
 

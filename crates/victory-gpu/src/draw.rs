@@ -4466,6 +4466,7 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        let park = crate::pool::park_on();
         if !room {
             request_idle_reclaim();
         }
@@ -4889,7 +4890,9 @@ impl State {
             // Held from the free-pieces decision until the host texture is made:
             // it is cut from an already-in-use block's free piece or not made at all.
             let mut only_free = None;
-            if !room && is_texture {
+            // The park tries card holes without growth first, then places a
+            // whole copy in L0. The ordinary small-mip path remains opt-out.
+            if !room && is_texture && !park {
                 let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 let has_its_texture = reupload_when_full() && made;
                 if !has_its_texture {
@@ -5083,9 +5086,25 @@ impl State {
             // A view over a texture the host copied into takes its levels
             // from it first (`crate::texture::seed_later`).
             crate::texture::seed_pending(list, resource);
-            let Ok(texture) = timed(5, || crate::resource::host_resource_for_upload(resource)) else {
-                served = false;
-                break;
+            let texture = match timed(5, || crate::resource::host_resource_for_upload(resource)) {
+                Ok(texture) => texture,
+                Err(crate::resource::TextureDeferred::ParkedFull) => {
+                    // Keep this slot due without stopping uploads to copies
+                    // that already have memory or can fit another hole.
+                    served = false;
+                    refused += 1;
+                    request_idle_reclaim();
+                    outcome(slot_outcome::HELD);
+                    tells.tell(index, write, Told::Held(frame + most));
+                    if refused > 1024 {
+                        break;
+                    }
+                    continue;
+                }
+                Err(crate::resource::TextureDeferred::Pressure) => {
+                    served = false;
+                    break;
+                }
             };
             // The free piece was gone (raced away or larger after alignment):
             // hold back retryably as on a full card, never marking Done/refused.

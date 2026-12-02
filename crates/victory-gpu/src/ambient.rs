@@ -744,12 +744,31 @@ void keep_depth(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
     depths[at.y * width + at.x] = depth.Load(int3(at.xy, 0));
 }
+#if defined(DESPIKE) && !defined(CLEAN)
+groupshared float s_was_luma[10][10];
+float probe_luma(int2 p, int2 limit) {
+    uint2 q = uint2(clamp(p, int2(0, 0), max(limit, int2(0, 0))));
+    return dot(finite_nonneg3(unpack(light[q])), LUMA);
+}
+#endif
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void raise(uint3 at : SV_DispatchThreadID) {
+void raise(uint3 at : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
+    int2 p = int2(at.xy);
+#if defined(DESPIKE) && !defined(CLEAN)
+    int2 limit = int2(width, height) - 1;
+    int2 gp = int2(gt.xy) + 1;
+    int2 side = int2(gt.x == 0 ? -1 : (gt.x == 7 ? 1 : 0),
+                     gt.y == 0 ? -1 : (gt.y == 7 ? 1 : 0));
+    s_was_luma[gp.y][gp.x] = probe_luma(p, limit);
+    if (side.x != 0) s_was_luma[gp.y][gp.x + side.x] = probe_luma(p + int2(side.x, 0), limit);
+    if (side.y != 0) s_was_luma[gp.y + side.y][gp.x] = probe_luma(p + int2(0, side.y), limit);
+    if (side.x != 0 && side.y != 0) s_was_luma[gp.y + side.y][gp.x + side.x] = probe_luma(p + side, limit);
+    // Partial tiles and sky must participate before any thread can return.
+    GroupMemoryBarrierWithGroupSync();
+#endif
     float2 size = float2(width, height);
     if (at.x >= width || at.y >= height) return;
-    int2 p = int2(at.xy);
     float3 c = seen(p, size);
     // Sky pixels do not use diffuse screen probes; skip neighbor reads and AO.
     if (c.z >= 999.0) return;
@@ -837,6 +856,26 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
+#if defined(DESPIKE) && !defined(CLEAN)
+    // One bright neighbour may be the other half of a two-pixel spike.
+    // At the screen edge only count real neighbours, once each.
+    float nb_hi1 = 0.0, nb_hi2 = 0.0;
+    [unroll] for (int y = -1; y <= 1; ++y) {
+        [unroll] for (int x = -1; x <= 1; ++x) {
+            int2 nb = p + int2(x, y);
+            if ((x != 0 || y != 0) && nb.x >= 0 && nb.y >= 0 && nb.x <= limit.x && nb.y <= limit.y) {
+                float luma = s_was_luma[uint(gp.y + y)][uint(gp.x + x)];
+                nb_hi2 = max(nb_hi2, min(nb_hi1, luma));
+                nb_hi1 = max(nb_hi1, luma);
+            }
+        }
+    }
+    float fluma = dot(found, LUMA);
+    float ref_luma = max(nb_hi2, fluma);
+    if (has > max(ref_luma * 2.2, 0.08)) {
+        was *= (ref_luma * 1.35) / max(has, 1e-6);
+    }
+#endif
     // Never under `least` times the estimate (1 without rays; the band's with them).
 #ifdef CLEAN
     // Without ray tracing, stale probe tiles stay on near indoor surfaces and faces
@@ -910,10 +949,20 @@ fn clean() -> &'static str {
     }
 }
 
+const DESPIKE_DEFINE: &str = "#define DESPIKE\n";
+
+/// Opt-in 3x3 LDS isolated probe firefly despike without raising dark shadows
+/// (`VICTORY_AMBIENT_DESPIKE=1`).
+fn despike() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::value_is_on(std::env::var_os("VICTORY_AMBIENT_DESPIKE").as_deref()))
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
+    let despike = if despike() { DESPIKE_DEFINE } else { "" };
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{}{SOURCE}", clean()), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{}{despike}{SOURCE}", clean()), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -1569,6 +1618,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn despike_is_opt_in() {
+        use crate::switch::value_is_on;
+        use std::ffi::OsStr;
+
+        assert!(!value_is_on(None));
+        assert!(!value_is_on(Some(OsStr::new("0"))));
+        assert!(value_is_on(Some(OsStr::new("1"))));
+    }
+
     /// Every pass compiles: one that did not would take the stand-in away
     /// at the first frame (and the one without a depth, itself alone).
     #[test]
@@ -1585,7 +1644,7 @@ mod tests {
             ("BOUND", s!("bound_light")),
         ];
         for (part, entry) in passes {
-            for extra in ["", "#define CLEAN\n"] {
+            for extra in ["", DESPIKE_DEFINE, "#define CLEAN\n", "#define CLEAN\n#define DESPIKE\n"] {
                 let code = crate::host::compile(&format!("#define {part}\n{extra}{SOURCE}"), entry, s!("cs_5_1"));
                 assert!(code.is_ok(), "{part} ({extra:?}): {:?}", code.err());
             }

@@ -2202,6 +2202,26 @@ impl Physical {
     fn shows(&self, at: usize, slice: &Slice) -> bool {
         self.slice_at(at).is_some_and(|shown| Arc::ptr_eq(&shown.section, &slice.section) && shown.index == slice.index)
     }
+
+    /// An eager mapping cannot skip a matching destination that still has
+    /// one or more lazy slices. An overlapping view can begin before `at`.
+    fn shows_slices<'a>(
+        &self,
+        at: usize,
+        count: usize,
+        lazy: bool,
+        mut slice: impl FnMut(usize) -> Option<&'a Slice>,
+    ) -> bool {
+        let bytes = count.saturating_mul(PAGE);
+        if !lazy && maybe_lazy(at, bytes) {
+            let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+            let end = at.saturating_add(bytes);
+            if lazy.range(..end).next_back().is_some_and(|(&base, (len, _))| base.saturating_add(*len) > at) {
+                return false;
+            }
+        }
+        (0..count).all(|i| slice(i).is_some_and(|item| self.shows(at + i * PAGE, item)))
+    }
 }
 
 /// Maps `n` pages at `address`, in place of what is mapped there; null
@@ -2250,7 +2270,7 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         && remap_same()
         && {
             let table = page_table();
-            pages.iter().enumerate().all(|(i, page)| table.pages.get(page).is_some_and(|slice| physical.shows(base + i * PAGE, slice)))
+            physical.shows_slices(base, n, lazy, |i| table.pages.get(&pages[i]))
         }
     {
         remap_saved(n);
@@ -4233,6 +4253,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     }
     // SAFETY: the title's own arguments.
     let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok != 0 && kind & windows_sys::Win32::System::Memory::MEM_DECOMMIT != 0 {
+        victory_gpu::title_memory_decommitted(address as usize, size);
+    }
     if ok != 0
         && kind & MEM_COALESCE_PLACEHOLDERS != 0
         && let Some((page_at, page_size)) = page_aligned_range(address as usize, size)
@@ -5275,6 +5298,15 @@ mod tests {
         assert_eq!(map_pages(c, 3, pages.as_ptr(), false), c);
         // SAFETY: mapped.
         assert_eq!(unsafe { c.cast::<u8>().read() }, 20);
+
+        // An eager remap of an identical slice must make it real, even
+        // where the lazy destination starts before the remapped range.
+        assert_eq!(map_pages(c, 3, std::ptr::null(), false), c);
+        assert_eq!(map_pages(c, 3, pages.as_ptr(), true), c);
+        assert!(lazy(c));
+        assert_eq!(map_pages(at(c, 1), 1, pages[1..].as_ptr(), false), at(c, 1));
+        assert_eq!(host(at(c, 1)), MEM_COMMIT);
+        assert!(lazy(c) && lazy(at(c, 2)));
 
         // Cut in two: the ends stay lazy, the middle is unmapped; asked
         // through the runtime's hook, an end is mapped with its bytes.

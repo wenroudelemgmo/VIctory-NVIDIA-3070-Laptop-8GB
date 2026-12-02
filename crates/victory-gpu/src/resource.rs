@@ -2425,6 +2425,8 @@ pub(crate) fn made_with_its_view(this: This) -> bool {
 const CREATION_PRESSURED: u8 = 1;
 #[cfg(windows)]
 const CREATION_REFUSED: u8 = 2;
+#[cfg(windows)]
+const CREATION_PARK_DEFERRED: u8 = 3;
 
 /// Whether `this` is a texture whose host copy is not made yet (and may
 /// still be): a descriptor slot written with a view of it waits
@@ -2438,7 +2440,7 @@ pub(crate) fn host_waits(this: This) -> bool {
     let state = r.host.creation.load(std::sync::atomic::Ordering::Relaxed);
     r.desc.dimension != BUFFER
         && state != CREATION_REFUSED
-        && (lazy() || state == CREATION_PRESSURED)
+        && (lazy() || matches!(state, CREATION_PRESSURED | CREATION_PARK_DEFERRED))
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
@@ -2449,10 +2451,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     hosted_with(this, make, try_host_texture).ok().flatten()
 }
 
-/// The allocation is still eligible after the renderer's memory cooldown.
+/// The copy should be retried. A full L0 park is local to this texture.
 #[cfg(windows)]
 #[derive(Debug)]
-pub(crate) struct TextureDeferred;
+pub(crate) enum TextureDeferred {
+    Pressure,
+    ParkedFull,
+}
 
 #[cfg(windows)]
 fn hosted_with(
@@ -2472,7 +2477,7 @@ fn hosted_with(
             return Ok(None);
         }
         if state == CREATION_PRESSURED && crate::residency::upload_refused() {
-            return Err(TextureDeferred);
+            return Err(TextureDeferred::Pressure);
         }
         if let Some(shared) = shared_source(this) {
             let n = ALIAS_SHARE_COUNTS[1].fetch_add(1, Relaxed) + 1;
@@ -2509,7 +2514,8 @@ fn hosted_with(
         const TEXTURE_2D: u32 = 3;
         let mut tiled = None;
         let mut texture = None;
-        let shape_fits = fills(&r.desc)
+        let shape_fits = !crate::pool::park_on()
+            && fills(&r.desc)
             && r.desc.dimension == TEXTURE_2D
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
@@ -2563,17 +2569,21 @@ fn hosted_with(
                 // fit; never mark `CREATION_REFUSED` so the slot retries cleanly.
                 return Ok(None);
             }
-            Err(error) if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
+            Err(TextureAllocationError::ParkedFull) => {
+                r.host.creation.store(CREATION_PARK_DEFERRED, Relaxed);
+                return Err(TextureDeferred::ParkedFull);
+            }
+            Err(TextureAllocationError::Driver(error)) if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
                 crate::residency::allocation_error(&error);
                 r.host.creation.store(CREATION_PRESSURED, Relaxed);
-                return Err(TextureDeferred);
+                return Err(TextureDeferred::Pressure);
             }
             _ => {
                 r.host.creation.store(CREATION_REFUSED, Relaxed);
                 return Ok(None);
             }
         };
-        if state == CREATION_PRESSURED {
+        if matches!(state, CREATION_PRESSURED | CREATION_PARK_DEFERRED) {
             r.host.creation.store(0, Relaxed);
         }
         r.host.twin_tried.store(false, Relaxed);
@@ -2738,6 +2748,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// Room for a *new* local texture block when parking is enabled. Existing
+/// holes stay usable, but their bytes are already in DXGI's local usage.
+#[cfg(windows)]
+pub(crate) fn park_card_headroom(memory: Option<[u64; 4]>) -> u64 {
+    let Some([budget, used, ..]) = memory else { return 0 };
+    if !room(memory) {
+        return 0;
+    }
+    let reserve = crate::shadow::card_room_kept().saturating_add(targets_room_kept(memory));
+    room_line(budget).saturating_sub(face_headroom_bytes()).min(budget.saturating_sub(REAL_MARGIN))
+        .saturating_sub(used.saturating_add(reserve))
 }
 
 /// The card's memory in use as the texture queue counts it ([`room`]) and
@@ -3670,11 +3693,15 @@ pub(crate) fn let_go_idle() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
-    // Copies replaced by ones with more levels, as any let go.
+    // A copy replaced by one with more levels can still be named by a
+    // recorded list or a descriptor slot. Wait for those references to go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
-        let (gone, keep): (Vec<_>, Vec<_>) =
-            replaced.drain(..).partition(|(at, _)| crate::host::long_ago(*at, 1000, IDLE_FRAMES));
+        let (gone, keep): (Vec<_>, Vec<_>) = replaced.drain(..).partition(|(at, made)| {
+            crate::host::long_ago(*at, 1000, IDLE_FRAMES)
+                && crate::host::references(&made.0.texture) <= 1
+                && made.1.as_ref().is_none_or(|t| crate::host::references(&t.colour.texture) <= 1)
+        });
         *replaced = keep;
         drop(replaced);
         for (_, made) in gone {
@@ -4162,6 +4189,14 @@ fn frame_at(ring: &std::collections::VecDeque<(u64, u64)>, at_ms: u64) -> Option
     ring.iter().rev().find(|&&(_, ms)| ms <= at_ms).map(|&(frame, _)| frame)
 }
 
+#[cfg(any(windows, test))]
+fn idle_frame_at(ring: &std::collections::VecDeque<(u64, u64)>, frame: u64, now_ms: u64, idle_ms: u64) -> Option<u64> {
+    // Saturating at process time zero can make a fresh sample look idle.
+    // Repeated samples of a stalled frame still describe the active frame.
+    let at = now_ms.checked_sub(idle_ms)?;
+    frame_at(ring, at).filter(|&cutoff| cutoff < frame)
+}
+
 /// The addresses of the oldest of `copies` (address, last use, bytes),
 /// sorted, whose bytes first cover `need`.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -4252,10 +4287,10 @@ fn record_frame_ring(frame: u64, now_ms: u64, idle_ms: u64) -> Option<u64> {
     if ring.back().is_none_or(|&(_, ms)| now_ms >= ms + 1000) {
         ring.push_back((frame, now_ms));
     }
-    while ring.len() > 120 {
+    while ring.front().is_some_and(|&(_, ms)| now_ms.saturating_sub(ms) >= 120_000) {
         ring.pop_front();
     }
-    frame_at(&ring, now_ms.saturating_sub(idle_ms))
+    idle_frame_at(&ring, frame, now_ms, idle_ms)
 }
 
 // --- Compaction of sparse texture blocks under VRAM or host commit pressure ---
@@ -4307,14 +4342,14 @@ fn compact_plan(memory: Option<[u64; 4]>) -> Option<std::collections::HashSet<(u
     if !compact_on() || !crate::pool::on() {
         return None;
     }
-    if crate::pool::texture_room() < COMPACT_HOLES {
+    if crate::pool::compaction_room() < COMPACT_HOLES {
         return None;
     }
     let floor = compact_commit_floor();
     let short_of_commit =
         floor != 0 && crate::residency::memory_status().is_some_and(|status| status.ullAvailPageFile < floor);
     let card_over = memory.is_some_and(|[budget, used, ..]| used >= budget.saturating_sub(256 << 20));
-    if !short_of_commit && !card_over {
+    if !short_of_commit && !card_over && !crate::pool::park_under_pressure(memory) {
         return None;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4659,8 +4694,8 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     if need == 0 {
         return (0, 0);
     }
-    // Not yet a frame `evict_idle_ms` back: nothing is known idle by its slots.
-    let Some(cutoff) = cutoff else {
+    // Use an observed frame far enough back in time and in frames.
+    let Some(cutoff) = cutoff.filter(|&past| frame.saturating_sub(past) >= frames.max(1)) else {
         return (0, 0);
     };
     if !forced && now_ms < NEXT_SLOT_MS.load(Relaxed) {
@@ -5564,16 +5599,33 @@ fn host_texture_as(
     alias: Option<(usize, u64)>,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<(crate::alias_rt::AliasFootprint, crate::alias_rt::OverflowLease)>)> {
     try_host_texture(desc, state, clear, reserved, alias)
-        .inspect_err(crate::residency::allocation_error)
+        .inspect_err(|err| {
+            if let TextureAllocationError::Driver(err) = err {
+                crate::residency::allocation_error(err);
+            }
+        })
         .ok()
         .flatten()
 }
 
 #[cfg(windows)]
-type TextureAllocation = windows::core::Result<Option<(
+enum TextureAllocationError {
+    Driver(windows::core::Error),
+    ParkedFull,
+}
+
+#[cfg(windows)]
+impl From<windows::core::Error> for TextureAllocationError {
+    fn from(err: windows::core::Error) -> Self {
+        Self::Driver(err)
+    }
+}
+
+#[cfg(windows)]
+type TextureAllocation = Result<Option<(
     windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     Option<(crate::alias_rt::AliasFootprint, crate::alias_rt::OverflowLease)>,
-)>>;
+)>, TextureAllocationError>;
 
 #[cfg(windows)]
 fn try_host_texture(
@@ -5644,19 +5696,25 @@ fn try_host_texture(
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+    {
+        use crate::pool::Pooled;
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
+        match unsafe {
             crate::pool::texture(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
             )
+        } {
+            Pooled::Made(t) => {
+                crate::host::name(&t, || {
+                    format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+                });
+                return Ok(Some((t, None)));
+            }
+            Pooled::Deferred => return Err(TextureAllocationError::ParkedFull),
+            Pooled::Unpooled => {}
         }
-    {
-        crate::host::name(&t, || {
-            format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
-        });
-        return Ok(Some((t, None)));
     }
     // The texture pass's free-pieces path on a full card: never create a
     // committed resource in place of a free piece the pool did not have.
@@ -5753,14 +5811,14 @@ fn try_host_texture(
     };
     if let Err(e) = made {
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
-        return Err(e);
+        return Err(e.into());
     }
     if !reserved
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident_soon(&host.device, t, true)
     {
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
-        return Err(e);
+        return Err(e.into());
     }
     if let Some(t) = &texture {
         crate::host::name(t, || {
@@ -7153,6 +7211,11 @@ mod tests {
         assert_eq!(frame_at(&ring, 2_500), Some(114));
         assert_eq!(frame_at(&ring, 3_000), Some(130));
         assert_eq!(frame_at(&ring, 999), None, "the ring does not reach back that far");
+        assert_eq!(idle_frame_at(&ring, 130, 3_000, 1_000), Some(114));
+        assert_eq!(idle_frame_at(&ring, 130, 3_000, 2_001), None);
+        assert_eq!(idle_frame_at(&ring, 130, 4_000, 1_000), None, "frame 130 is still active");
+        let startup = [(0, 0)].into();
+        assert_eq!(idle_frame_at(&startup, 1, 100, 1_000), None);
     }
 
     /// The oldest copies go first, until their bytes cover the need; the
@@ -7798,7 +7861,7 @@ mod tests {
         };
         let image = new_image();
         let first = hosted_with(image.get(), true, |_, _, _, _, _| {
-            Err(Error::from_hresult(E_OUTOFMEMORY))
+            Err(Error::from_hresult(E_OUTOFMEMORY).into())
         });
         assert!(
             host_waits(image.get()),
@@ -7826,7 +7889,7 @@ mod tests {
         }
         let invalid = new_image();
         let rejected = hosted_with(invalid.get(), true, |_, _, _, _, _| {
-            Err(Error::from_hresult(E_INVALIDARG))
+            Err(Error::from_hresult(E_INVALIDARG).into())
         });
         assert!(matches!(rejected, Ok(None)));
         assert!(!host_waits(invalid.get()));

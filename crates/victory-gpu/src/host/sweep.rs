@@ -134,15 +134,15 @@ fn sweep_once(now: u64) {
 }
 
 fn parse_bury_lag(raw: Option<&str>) -> u64 {
-    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(16)
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(64)
 }
 
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
-/// is reset: the device losses of the night of 2026-11-25 were page faults in
-/// memory nothing of ours named any more, at no command in particular. Objects
-/// let go while nothing runs wait as well: lists recorded and not yet sent may
-/// name them. `VICTORY_BURY_LAG=0`: not.
+/// is reset. With async submit and `VICTORY_PRESENT_RELEASE=2`, the title
+/// recorded up to 53 lists ahead of the sender in V17-B2. Let go at least
+/// 64 submissions later by default so those lists can still name the objects.
+/// `VICTORY_BURY_LAG=0`: retire as soon as the last known submission finishes.
 pub(crate) fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| parse_bury_lag(std::env::var("VICTORY_BURY_LAG").ok().as_deref()))
@@ -150,13 +150,13 @@ pub(crate) fn bury_lag() -> u64 {
 
 fn parse_landed_lag(raw: Option<&str>, bury_lag: u64) -> usize {
     raw.and_then(|v| v.trim().parse().ok())
-        .unwrap_or(8usize)
-        .min(bury_lag as usize)
+        .unwrap_or(32usize)
+        .min(usize::try_from(bury_lag).unwrap_or(usize::MAX))
 }
 
 /// Completed submissions held in `line.landed` before `list::recycle` resets
 /// their `HostList`s, releases dynamic descriptor slots, and returns pooled
-/// scratch/upload chunks. Defaults to `8` (bounded by [`bury_lag`]; override
+/// scratch/upload chunks. Defaults to `32` (bounded by [`bury_lag`]; override
 /// with `VICTORY_LANDED_LAG`).
 pub(super) fn landed_lag() -> usize {
     static LAG: OnceLock<usize> = OnceLock::new();
@@ -165,9 +165,23 @@ pub(super) fn landed_lag() -> usize {
     })
 }
 
+fn parse_spare_warm_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(SPARE_MOST >> 20)
+        .min(SPARE_MOST >> 20) << 20
+}
+
+/// Keep this much scratch memory in the spare pools when a sweep sees
+/// memory pressure and commit is still available (`VICTORY_SPARE_WARM_MB`).
+/// Emptying them each second makes the next lists allocate the same chunks.
+pub(super) fn spare_warm_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| parse_spare_warm_bytes(std::env::var("VICTORY_SPARE_WARM_MB").ok().as_deref()))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_bury_lag, parse_landed_lag, parse_sweep_async};
+    use super::{parse_bury_lag, parse_landed_lag, parse_spare_warm_bytes, parse_sweep_async};
 
     #[test]
     fn sweep_async_defaults_on_and_honors_zero_override() {
@@ -179,12 +193,21 @@ mod tests {
 
     #[test]
     fn bury_and_landed_lag_defaults_and_clamping() {
-        assert_eq!(parse_bury_lag(None), 16);
+        assert_eq!(parse_bury_lag(None), 64);
         assert_eq!(parse_bury_lag(Some("32")), 32);
-        assert_eq!(parse_bury_lag(Some("bad")), 16);
-        assert_eq!(parse_landed_lag(None, 16), 8);
-        assert_eq!(parse_landed_lag(Some("12"), 16), 12);
-        assert_eq!(parse_landed_lag(Some("24"), 16), 16);
+        assert_eq!(parse_bury_lag(Some("bad")), 64);
+        assert_eq!(parse_landed_lag(None, 64), 32);
+        assert_eq!(parse_landed_lag(Some("12"), 64), 12);
+        assert_eq!(parse_landed_lag(Some("72"), 64), 64);
         assert_eq!(parse_landed_lag(None, 4), 4);
+        assert_eq!(parse_landed_lag(None, 0), 0);
+    }
+
+    #[test]
+    fn spare_warm_defaults_to_the_scratch_pool_limit() {
+        assert_eq!(parse_spare_warm_bytes(None), 128 << 20);
+        assert_eq!(parse_spare_warm_bytes(Some("512")), 128 << 20);
+        assert_eq!(parse_spare_warm_bytes(Some(" 64 ")), 64 << 20);
+        assert_eq!(parse_spare_warm_bytes(Some("0")), 0);
     }
 }

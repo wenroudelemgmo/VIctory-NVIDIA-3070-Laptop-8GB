@@ -467,6 +467,24 @@ fn view_unlanded(view: &View, make: bool) -> Option<u64> {
     texture_unlanded(resource as crate::object::This, make)
 }
 
+/// An array already filled by the ahead queue can be shown without a
+/// neutral slot or an extra submission, once its heap is safe to expose.
+fn show_prefilled(view: &View) -> bool {
+    const ARRAY: u32 = D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32;
+    if !anti_flicker() {
+        return false;
+    }
+    let shader = match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 && desc[1] == ARRAY => placed_texture(view),
+        View::Shader(_, Some(desc)) if desc[1] == ARRAY => Some(view.clone()),
+        _ => None,
+    };
+    let Some(View::Shader(resource, _)) = shader else { return false };
+    crate::resource::made_copy(resource as crate::object::This).is_some_and(|copy| {
+        crate::texture::ahead::is_done(&copy.ahead) && crate::pool::begun_before(&copy.texture).is_none()
+    })
+}
+
 /// Whether a title slot that would show a texture made while submissions
 /// begun before it may still run shows it only once those have finished
 /// (`VICTORY_SHOW_NEW_LATER=1`; off: at once, as before). Also an A/B switch
@@ -561,14 +579,23 @@ pub(crate) fn neutral_all_kinds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NEUTRAL_ALL_KINDS").is_none_or(|v| v != "0"))
 }
 
-/// The gray (0x80 in every channel) stand-in texture of `kind`, made once.
+/// Keep texture slots visible while their uploaded views are being changed.
+fn anti_flicker() -> bool {
+    crate::toggled!("VICTORY_ANTI_FLICKER")
+}
+
+fn neutral_row(opaque: bool) -> [u8; 256] {
+    std::array::from_fn(|i| if opaque && i % 4 == 3 { 0xff } else { 0x80 })
+}
+
+/// The gray stand-in texture of `kind`, made once.
 fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
     static TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
     TEXTURES[kind as usize].get_or_init(|| make_neutral(kind)).as_ref()
 }
 
-/// Makes the gray stand-in of `kind` ([`neutral_of`]): one level of
-/// R8G8B8A8 0x80, every face of a cube filled.
+/// Makes the gray stand-in of `kind` ([`neutral_of`]). Alpha stays opaque
+/// with anti-flicker so foliage whose texture is pending survives alpha test.
 fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     let (dimension, depth_or_array) = match kind {
         Neutral::Flat => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u16),
@@ -579,10 +606,11 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     let host = host()?;
     let device = &host.device;
     let (from, data) = host.upload_buffer(256)?;
+    let row = neutral_row(anti_flicker());
     // SAFETY: the buffer's mapping; plain creation and recording,
     // waited for before what it names goes.
     unsafe {
-        std::ptr::write_bytes(data, 0x80, 256);
+        std::ptr::copy_nonoverlapping(row.as_ptr(), data, row.len());
         let mut made: Option<ID3D12Resource> = None;
         device
             .CreateCommittedResource(
@@ -654,6 +682,10 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
 /// [`neutral_all_kinds`] also a 1D, 3D or cube texture's, of a stand-in of
 /// that kind); else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if anti_flicker() && is_integer_format(view_dxgi_format(view)) {
+        null_for(view, at);
+        return None;
+    }
     const TEXTURE1D: u32 = 2;
     const TEXTURE1D_ARRAY: u32 = 3;
     const TEXTURE2D: u32 = 4;
@@ -797,7 +829,13 @@ fn remove_pending_list_flip(id: u64) {
 /// ([`HostHeap::texture_slots_flip`]); on any thread. Not if the heap is at
 /// something else: the next texture pass does.
 pub(crate) fn flip_now() {
-    let _ = super::with_view_heap(HostHeap::texture_slots_flip);
+    if anti_flicker() {
+        super::for_each_view_heap(|heap| {
+            heap.texture_slots_flip();
+        });
+    } else {
+        let _ = super::with_view_heap(HostHeap::texture_slots_flip);
+    }
 }
 
 /// Since the start: slots made from their new view after its upload had run,
@@ -4582,6 +4620,9 @@ impl HostHeap {
         let (true, Some(view)) = (key != 0, view) else {
             return false;
         };
+        if show_prefilled(&view) && self.publish_uploaded_slot(index, handle, key) {
+            return false;
+        }
         let stale = {
             let _made = self.made.lock(index);
             let Some(shown) = self.made.get(index) else {
@@ -4818,17 +4859,19 @@ impl HostHeap {
             if shown == f.key {
                 continue;
             }
-            // Written again since, or made null: that write is in the queue.
-            // (A slot shown late is null until now.)
+            // A sharper upload still belongs to this record after a stale
+            // mirror clears its host slot. The title key below decides whether
+            // the slot was actually rewritten.
+            let cleared_sharper = shown == 0 && f.late.is_none() && anti_flicker();
             let view = view_at(f.key as u32, (f.key >> 32) as u32);
-            let there = shown != 0 || f.late.is_some();
+            let there = shown != 0 || f.late.is_some() || cleared_sharper;
             let (true, true, Some(view)) = (f.key != 0 && record_key(f.handle) == f.key, there, view) else {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 continue;
             };
             // Its memory went meanwhile: the texture pass finds that.
-            if f.late.is_some()
+            if (f.late.is_some() || cleared_sharper)
                 && let View::Placed(_, resource, desc) = &view
             {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
@@ -4837,6 +4880,13 @@ impl HostHeap {
                     LATE[4].fetch_add(1, Relaxed);
                     continue;
                 }
+            }
+            // A concurrent clear may also have released the uploaded copy.
+            if cleared_sharper && let Some(sent) = view_unlanded(&view, false) {
+                if sent > finished {
+                    requeue.push(Flip { after: sent, ..f });
+                }
+                continue;
             }
             // Wait until the first GPU upload into this pooled texture has finished
             // executing before exposing its piece (requeue once if in flight, or
@@ -6042,57 +6092,50 @@ impl HostHeap {
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
         // SAFETY: a live buffer.
         let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        self.constant_at_with_base(index, buffer, buffer_gpu, gpu, size);
+        self.constant_batch(buffer, buffer_gpu, [(index, gpu, size)]);
     }
 
-    /// Like [`HostHeap::constant_at`], reusing an already-fetched `buffer_gpu`
-    /// base address across a batch of slots targeting the same buffer.
-    pub(crate) fn constant_at_with_base(
+    /// The final dynamic slot writes of a batch, all from one backing buffer.
+    pub(super) fn constant_batch(
         &self,
-        index: u32,
         buffer: &ID3D12Resource,
         buffer_gpu: u64,
-        gpu: u64,
-        size: u32,
+        slots: impl IntoIterator<Item = (u32, u64, u32)>,
     ) {
-        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        let holds = crate::toggled!("VICTORY_SLOT_HOLDS");
         let Some(host) = host() else { return };
-        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-            BufferLocation: gpu,
-            SizeInBytes: constant_bytes(size),
-        };
-        // SAFETY: a slot of our heap; the memory is the caller's.
-        unsafe {
-            host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
-        };
-        self.put(index);
-        // A program that reads it as raw bytes reads its twin.
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
-        if let Some(twin) = twin {
-            let first = (gpu - buffer_gpu) / 4;
-            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_TYPELESS,
-                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_SRV {
-                        FirstElement: first,
-                        NumElements: desc.SizeInBytes / 4,
-                        StructureByteStride: 0,
-                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                    },
-                },
+        for (index, gpu, size) in slots {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                BufferLocation: gpu,
+                SizeInBytes: constant_bytes(size),
             };
-            // SAFETY: as above, and a slot of our heaps.
-            unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
+            // SAFETY: a slot of our heap; the memory is the caller's.
+            unsafe { host.device.CreateConstantBufferView(Some(&desc), self.at(index)) };
+            self.put(index);
+            // A program that reads it as raw bytes reads its twin.
+            let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
+            if let Some(twin) = twin {
+                let first = (gpu - buffer_gpu) / 4;
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: first,
+                            NumElements: desc.SizeInBytes / 4,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                // SAFETY: the caller's live buffer and a slot of our heap.
+                unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
+            }
+            self.twin_made(index, twin.is_some());
+            self.write_stride(index, 0);
+            self.keep_ref(index, holds.then_some(buffer));
         }
-        self.twin_made(index, twin.is_some());
-        self.write_stride(index, 0);
-        // After the descriptor: what it showed is let go when nothing shows
-        // it any more.
-        self.keep_ref(index, holds.then_some(buffer));
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -7928,8 +7971,43 @@ impl Kin {
     }
 }
 
+fn view_dxgi_format(view: &View) -> DXGI_FORMAT {
+    let format = match view {
+        View::Shader(_, Some(desc)) => desc[0],
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            if desc[0] == 0 { resource[8] } else { desc[0] }
+        }
+        _ => 0,
+    };
+    DXGI_FORMAT(crate::resource::pc_format(format) as i32)
+}
+
+fn is_integer_format(format: DXGI_FORMAT) -> bool {
+    matches!(format,
+        DXGI_FORMAT_R32G32B32A32_UINT | DXGI_FORMAT_R32G32B32A32_SINT
+        | DXGI_FORMAT_R32G32B32_UINT | DXGI_FORMAT_R32G32B32_SINT
+        | DXGI_FORMAT_R16G16B16A16_UINT | DXGI_FORMAT_R16G16B16A16_SINT
+        | DXGI_FORMAT_R32G32_UINT | DXGI_FORMAT_R32G32_SINT
+        | DXGI_FORMAT_R10G10B10A2_UINT
+        | DXGI_FORMAT_R8G8B8A8_UINT | DXGI_FORMAT_R8G8B8A8_SINT
+        | DXGI_FORMAT_R16G16_UINT | DXGI_FORMAT_R16G16_SINT
+        | DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_SINT
+        | DXGI_FORMAT_R8G8_UINT | DXGI_FORMAT_R8G8_SINT
+        | DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R16_SINT
+        | DXGI_FORMAT_R8_UINT | DXGI_FORMAT_R8_SINT
+        | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+    )
+}
+
+fn compatible_view_formats(a: DXGI_FORMAT, b: DXGI_FORMAT) -> bool {
+    a == b || !(is_integer_format(a) || is_integer_format(b))
+}
+
 /// [`Kin`] of the view `old`, which a slot shows, and `new`.
 fn kin(old: &View, new: &View) -> Kin {
+    if anti_flicker() && !compatible_view_formats(view_dxgi_format(old), view_dxgi_format(new)) {
+        return Kin::None;
+    }
     if same_placed_texture(old, new) {
         return Kin::Same;
     }
@@ -8415,7 +8493,11 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         // cubes), not always 2D.
         View::Shader(_, Some(desc)) => return null_like(desc, at),
         View::Placed(false, _, desc) => {
-            return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
+            let mut words: [u32; 10] = desc[..10].try_into().unwrap_or_default();
+            if anti_flicker() && words[0] == 0 {
+                words[0] = view_dxgi_format(view).0 as u32;
+            }
+            return null_like(&words, at);
         }
         View::Constant(..) => {
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
@@ -8525,7 +8607,8 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => w[5] = 1,
     }
     let mut desc = srv_desc(&w);
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let format = DXGI_FORMAT(crate::resource::pc_format(words[0]) as i32);
+    desc.Format = if anti_flicker() && is_integer_format(format) { format } else { DXGI_FORMAT_R8G8B8A8_UNORM };
     desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
@@ -8561,6 +8644,39 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anti_flicker_defaults_on_and_makes_neutral_alpha_opaque() {
+        use crate::switch::value_is_default_on;
+        use std::ffi::OsStr;
+
+        assert!(value_is_default_on(None));
+        assert!(value_is_default_on(Some(OsStr::new("1"))));
+        assert!(!value_is_default_on(Some(OsStr::new("0"))));
+        assert!(neutral_row(true).chunks_exact(4).all(|p| p == [0x80, 0x80, 0x80, 0xff]));
+        assert_eq!(neutral_row(false), [0x80; 256]);
+    }
+
+    #[test]
+    fn integer_texture_views_are_only_compatible_with_the_same_format() {
+        let uint = DXGI_FORMAT_R8G8B8A8_UINT;
+        let sint = DXGI_FORMAT_R32_SINT;
+        let unorm = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut texture = [0; 14];
+        texture[0] = 3;
+        texture[8] = uint.0 as u32;
+        let mut desc = [0; 16];
+        desc[1] = 4;
+        assert_eq!(view_dxgi_format(&View::Placed(false, texture, desc)), uint);
+        desc[0] = unorm.0 as u32;
+        assert_eq!(view_dxgi_format(&View::Placed(false, texture, desc)), unorm);
+        assert!(is_integer_format(uint) && is_integer_format(sint));
+        assert!(!is_integer_format(unorm) && !is_integer_format(DXGI_FORMAT_R32_FLOAT));
+        assert!(compatible_view_formats(uint, uint));
+        assert!(!compatible_view_formats(uint, sint));
+        assert!(!compatible_view_formats(uint, unorm));
+        assert!(!compatible_view_formats(unorm, uint));
+    }
 
     /// A host sampler heap has all 2,048 slots, whatever the title's count, so a sampler index the
     /// shader clamps to 2,047 (`victory-shader`, `emit/shader.rs`) stays inside it.
