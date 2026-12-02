@@ -467,24 +467,6 @@ fn view_unlanded(view: &View, make: bool) -> Option<u64> {
     texture_unlanded(resource as crate::object::This, make)
 }
 
-/// An array already filled by the ahead queue can be shown without a
-/// neutral slot or an extra submission, once its heap is safe to expose.
-fn show_prefilled(view: &View) -> bool {
-    const ARRAY: u32 = D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32;
-    if !anti_flicker() {
-        return false;
-    }
-    let shader = match view {
-        View::Placed(false, resource, desc) if resource[0] != 1 && desc[1] == ARRAY => placed_texture(view),
-        View::Shader(_, Some(desc)) if desc[1] == ARRAY => Some(view.clone()),
-        _ => None,
-    };
-    let Some(View::Shader(resource, _)) = shader else { return false };
-    crate::resource::made_copy(resource as crate::object::This).is_some_and(|copy| {
-        crate::texture::ahead::is_done(&copy.ahead) && crate::pool::begun_before(&copy.texture).is_none()
-    })
-}
-
 /// Whether a title slot that would show a texture made while submissions
 /// begun before it may still run shows it only once those have finished
 /// (`VICTORY_SHOW_NEW_LATER=1`; off: at once, as before). Also an A/B switch
@@ -4620,9 +4602,6 @@ impl HostHeap {
         let (true, Some(view)) = (key != 0, view) else {
             return false;
         };
-        if show_prefilled(&view) && self.publish_uploaded_slot(index, handle, key) {
-            return false;
-        }
         let stale = {
             let _made = self.made.lock(index);
             let Some(shown) = self.made.get(index) else {
@@ -8005,8 +7984,13 @@ fn compatible_view_formats(a: DXGI_FORMAT, b: DXGI_FORMAT) -> bool {
 
 /// [`Kin`] of the view `old`, which a slot shows, and `new`.
 fn kin(old: &View, new: &View) -> Kin {
-    if anti_flicker() && !compatible_view_formats(view_dxgi_format(old), view_dxgi_format(new)) {
-        return Kin::None;
+    if anti_flicker() {
+        if !compatible_view_formats(view_dxgi_format(old), view_dxgi_format(new)) {
+            return Kin::None;
+        }
+        if matches!((old, new), (View::Shader(..), View::Placed(..)) | (View::Placed(..), View::Shader(..))) {
+            return Kin::None;
+        }
     }
     if same_placed_texture(old, new) {
         return Kin::Same;
@@ -8493,11 +8477,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         // cubes), not always 2D.
         View::Shader(_, Some(desc)) => return null_like(desc, at),
         View::Placed(false, _, desc) => {
-            let mut words: [u32; 10] = desc[..10].try_into().unwrap_or_default();
-            if anti_flicker() && words[0] == 0 {
-                words[0] = view_dxgi_format(view).0 as u32;
-            }
-            return null_like(&words, at);
+            return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
         View::Constant(..) => {
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
@@ -8607,8 +8587,7 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => w[5] = 1,
     }
     let mut desc = srv_desc(&w);
-    let format = DXGI_FORMAT(crate::resource::pc_format(words[0]) as i32);
-    desc.Format = if anti_flicker() && is_integer_format(format) { format } else { DXGI_FORMAT_R8G8B8A8_UNORM };
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
