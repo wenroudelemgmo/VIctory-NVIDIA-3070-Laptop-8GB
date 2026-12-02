@@ -745,7 +745,7 @@ void keep_depth(uint3 at : SV_DispatchThreadID) {
     depths[at.y * width + at.x] = depth.Load(int3(at.xy, 0));
 }
 #if defined(DESPIKE) && !defined(CLEAN)
-groupshared float s_was_luma[10][10];
+groupshared float s_was_luma[14][14];
 float probe_luma(int2 p, int2 limit) {
     uint2 q = uint2(clamp(p, int2(0, 0), max(limit, int2(0, 0))));
     return dot(finite_nonneg3(unpack(light[q])), LUMA);
@@ -757,13 +757,14 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
     int2 p = int2(at.xy);
 #if defined(DESPIKE) && !defined(CLEAN)
     int2 limit = int2(width, height) - 1;
-    int2 gp = int2(gt.xy) + 1;
-    int2 side = int2(gt.x == 0 ? -1 : (gt.x == 7 ? 1 : 0),
-                     gt.y == 0 ? -1 : (gt.y == 7 ? 1 : 0));
-    s_was_luma[gp.y][gp.x] = probe_luma(p, limit);
-    if (side.x != 0) s_was_luma[gp.y][gp.x + side.x] = probe_luma(p + int2(side.x, 0), limit);
-    if (side.y != 0) s_was_luma[gp.y + side.y][gp.x] = probe_luma(p + int2(0, side.y), limit);
-    if (side.x != 0 && side.y != 0) s_was_luma[gp.y + side.y][gp.x + side.x] = probe_luma(p + side, limit);
+    int2 gp = int2(gt.xy) + 3;
+    uint gi = gt.y * 8 + gt.x;
+    int2 origin = int2(at.xy) - int2(gt.xy) - int2(3, 3);
+    [unroll] for (uint idx = gi; idx < 196; idx += 64) {
+        uint ty = idx / 14;
+        uint tx = idx - ty * 14;
+        s_was_luma[ty][tx] = probe_luma(origin + int2(int(tx), int(ty)), limit);
+    }
     // Partial tiles and sky must participate before any thread can return.
     GroupMemoryBarrierWithGroupSync();
 #endif
@@ -857,23 +858,29 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
 #if defined(DESPIKE) && !defined(CLEAN)
-    // One bright neighbour may be the other half of a two-pixel spike.
-    // At the screen edge only count real neighbours, once each.
-    float nb_hi1 = 0.0, nb_hi2 = 0.0;
-    [unroll] for (int y = -1; y <= 1; ++y) {
-        [unroll] for (int x = -1; x <= 1; ++x) {
-            int2 nb = p + int2(x, y);
-            if ((x != 0 || y != 0) && nb.x >= 0 && nb.y >= 0 && nb.x <= limit.x && nb.y <= limit.y) {
-                float luma = s_was_luma[uint(gp.y + y)][uint(gp.x + x)];
-                nb_hi2 = max(nb_hi2, min(nb_hi1, luma));
-                nb_hi1 = max(nb_hi1, luma);
-            }
-        }
-    }
+    // Radius-3 8-point ring lower-median suppresses 1x1..5x5 stale indoor probe
+    // flecks while preserving real multi-pixel sunlit/lamp edges and dark shadows.
+    float cur = dot(was, LUMA);
+    float r0 = s_was_luma[uint(gp.y - 3)][uint(gp.x - 3)];
+    float r1 = s_was_luma[uint(gp.y - 3)][uint(gp.x    )];
+    float r2 = s_was_luma[uint(gp.y - 3)][uint(gp.x + 3)];
+    float r3 = s_was_luma[uint(gp.y    )][uint(gp.x - 3)];
+    float r4 = s_was_luma[uint(gp.y    )][uint(gp.x + 3)];
+    float r5 = s_was_luma[uint(gp.y + 3)][uint(gp.x - 3)];
+    float r6 = s_was_luma[uint(gp.y + 3)][uint(gp.x    )];
+    float r7 = s_was_luma[uint(gp.y + 3)][uint(gp.x + 3)];
+    #define CSWAP(a, b) { float lo = min(a, b); float hi = max(a, b); a = lo; b = hi; }
+    CSWAP(r0, r1); CSWAP(r2, r3); CSWAP(r4, r5); CSWAP(r6, r7);
+    CSWAP(r0, r2); CSWAP(r1, r3); CSWAP(r4, r6); CSWAP(r5, r7);
+    CSWAP(r1, r2); CSWAP(r5, r6);
+    CSWAP(r0, r4); CSWAP(r1, r5); CSWAP(r2, r6); CSWAP(r3, r7);
+    CSWAP(r2, r4); CSWAP(r3, r5);
+    CSWAP(r1, r2); CSWAP(r3, r4); CSWAP(r5, r6);
+    #undef CSWAP
     float fluma = dot(found, LUMA);
-    float ref_luma = max(nb_hi2, fluma);
-    if (has > max(ref_luma * 2.2, 0.08)) {
-        was *= (ref_luma * 1.35) / max(has, 1e-6);
+    float ref_luma = max(r3, fluma);
+    if (cur > max(ref_luma * 1.35, 0.03)) {
+        was *= (ref_luma * 1.12) / max(cur, 1e-6);
     }
 #endif
     // Never under `least` times the estimate (1 without rays; the band's with them).
