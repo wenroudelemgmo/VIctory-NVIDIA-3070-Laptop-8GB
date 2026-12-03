@@ -497,9 +497,133 @@ fn wrapper_of(symbol: &str) -> Option<(usize, usize)> {
     }
 }
 
+/// Whether `XboxBvhBuilder.dll` builds, copies, rehydrations, and validations
+/// are stubbed out as no-ops (`VICTORY_BVH_STUB=1`; off unless asked). Active
+/// only while nothing uses the built structures (`VICTORY_BVH_BUILDER != 1`,
+/// `VICTORY_HW_RT != 1`, and compacted-size answering off). Prebuild info and
+/// constructor/destructor remain untouched. Ported from Foxhound `467bbf63` (GPL-3.0).
+pub fn bvh_stub_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_BVH_STUB").is_some_and(|v| v == "1");
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        asked && !builder && !crate::hwrt::requested() && !answers()
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BvhStub {
+    Build,
+    Batched,
+    Copy,
+    Rehydrate,
+    Nothing,
+    Valid,
+}
+
+const BVH_STUBBED: [(&str, BvhStub); 8] = [
+    (
+        "?BuildRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@IPEBUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC@@@Z",
+        BvhStub::Build,
+    ),
+    (BATCHED_SYMBOL, BvhStub::Batched),
+    (
+        "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z",
+        BvhStub::Copy,
+    ),
+    (
+        "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z",
+        BvhStub::Rehydrate,
+    ),
+    (
+        "?RehydrateRaytracingAccelerationStructureBatchedX@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+        BvhStub::Rehydrate,
+    ),
+    (
+        "?RehydrateRaytracingAccelerationStructureX@XboxBvhBuilder@@QEAAJPEAUID3D12Device11@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+        BvhStub::Rehydrate,
+    ),
+    (
+        "?CpuValidateResultX@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+        BvhStub::Nothing,
+    ),
+    (
+        "?ValidateRehydrateAccelerationStructureBuildDesc@XboxBvhBuilder@@QEAAJPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+        BvhStub::Valid,
+    ),
+];
+
+static BVH_SKIPPED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn bvh_skip(kind: usize) -> Option<u64> {
+    let n = BVH_SKIPPED[kind].fetch_add(1, Ordering::Relaxed) + 1;
+    (n == 1 || n.is_multiple_of(65536)).then_some(n)
+}
+
+extern "system" fn stub_bvh_build(_this: *mut c_void, _list: *mut c_void, _desc: *const c_void, posts: u32, _post: *const c_void) {
+    if posts > 0 {
+        static ASKED: std::sync::Once = std::sync::Once::new();
+        ASKED.call_once(|| {
+            tracing::warn!(posts, "acceleration-structure builder: a skipped build asked for post-build info (VICTORY_BVH_STUB; once a run)");
+        });
+    }
+    if let Some(n) = bvh_skip(0) {
+        tracing::info!(n, "acceleration-structure builder: builds skipped (VICTORY_BVH_STUB)");
+    }
+}
+
+extern "system" fn stub_bvh_batched(_this: *mut c_void, _list: *mut c_void, _n: u32, _descs: *const c_void) {
+    if let Some(n) = bvh_skip(0) {
+        tracing::info!(n, "acceleration-structure builder: builds skipped (VICTORY_BVH_STUB)");
+    }
+}
+
+extern "system" fn stub_bvh_copy(_this: *mut c_void, _list: *mut c_void, _dest: u64, _source: u64, _mode: u32) {
+    if let Some(n) = bvh_skip(1) {
+        tracing::info!(n, "acceleration-structure builder: copies skipped (VICTORY_BVH_STUB)");
+    }
+}
+
+extern "system" fn stub_bvh_rehydrate(_this: *mut c_void, _a: *mut c_void, _b: u64, _c: *const c_void, _d: *const c_void) -> i32 {
+    if let Some(n) = bvh_skip(2) {
+        tracing::info!(n, "acceleration-structure builder: rehydrations skipped (VICTORY_BVH_STUB)");
+    }
+    0
+}
+
+extern "system" fn stub_bvh_nothing(_this: *mut c_void, _list: *mut c_void, _desc: *const c_void) {
+    if let Some(n) = bvh_skip(3) {
+        tracing::info!(n, "acceleration-structure builder: validations skipped (VICTORY_BVH_STUB)");
+    }
+}
+
+extern "system" fn stub_bvh_valid(_this: *mut c_void, _desc: *const c_void) -> i32 {
+    if let Some(n) = bvh_skip(3) {
+        tracing::info!(n, "acceleration-structure builder: validations skipped (VICTORY_BVH_STUB)");
+    }
+    0
+}
+
+fn bvh_stub_for(symbol: &str) -> Option<usize> {
+    let (_, kind) = BVH_STUBBED.iter().find(|(n, _)| *n == symbol)?;
+    let addr = match kind {
+        BvhStub::Build => stub_bvh_build as *const () as usize,
+        BvhStub::Batched => stub_bvh_batched as *const () as usize,
+        BvhStub::Copy => stub_bvh_copy as *const () as usize,
+        BvhStub::Rehydrate => stub_bvh_rehydrate as *const () as usize,
+        BvhStub::Nothing => stub_bvh_nothing as *const () as usize,
+        BvhStub::Valid => stub_bvh_valid as *const () as usize,
+    };
+    tracing::info!(symbol, "acceleration-structure builder: skipped (VICTORY_BVH_STUB=1)");
+    Some(addr)
+}
+
 /// The address to bind instead of the builder's own method, when compacted
-/// sizes are answered and this is one of the two methods involved.
+/// sizes are answered or `VICTORY_BVH_STUB=1` skips unused RT builder work.
 pub fn hook(symbol: &str, real: usize) -> Option<usize> {
+    if bvh_stub_on() {
+        return bvh_stub_for(symbol);
+    }
     if !answers() {
         return None;
     }
@@ -572,6 +696,9 @@ mod tests {
         assert_eq!(wrapper_of(BATCHED_SYMBOL).map(|w| w.0), Some(BATCHED));
         assert_eq!(wrapper_of(PREBUILD_SYMBOL).map(|w| w.0), Some(PREBUILD));
         assert_eq!(wrapper_of("?SomethingElse@XboxBvhBuilder@@QEAAXXZ"), None);
+        assert!(bvh_stub_for(PREBUILD_SYMBOL).is_none(), "prebuild info must stay active");
+        assert!(bvh_stub_for(BATCHED_SYMBOL).is_some(), "batched build is stubbed");
+        assert_eq!(BVH_STUBBED.len(), 8);
     }
 
     #[test]

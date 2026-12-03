@@ -91,11 +91,12 @@ float4 plane(Texture2D<float4> t, float4 source, float4 place, float2 uv) {
     return t.SampleLevel(smooth_, sample_uv, 0);
 }
 [RootSignature(RS)]
-// Bit-level NaN/Inf-safe saturate (from aki-gta6/aki-runtime 33c21b9 via ProjectLeonida/mandy a8d2f48):
-// plain saturate(NaN) evaluates to 0.0 (black specks / black sun).
+// Bit-level NaN/Inf-safe saturate: maps NaN -> 0.0 so invalid scene/post-process
+// pixels or overlay alphas never turn into solid white blocks or blank white
+// frames, while preserving +Inf -> 1.0 via saturate(+Inf). (MiniVI #276)
 float clean1(float x) {
 #if CLEAN
-    return (asuint(x) & 0x7FFFFFFFu) > 0x7F800000u ? 1.0 : saturate(x);
+    return (asuint(x) & 0x7FFFFFFFu) > 0x7F800000u ? 0.0 : saturate(x);
 #else
     return saturate(x);
 #endif
@@ -110,7 +111,9 @@ float4 ps(V v) : SV_Target {
     float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
     s.rgb += shadow_lift * dark * dark;
     float4 o = has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0;
-    return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
+    // Sanitize before blending so `s.rgb * (1 - o.a)` cannot produce `+Inf * 0 = NaN`
+    // behind opaque overlay pixels and a NaN `o.a` keeps `s.rgb` visible.
+    return float4(clean(clean(o.rgb) + clean(s.rgb) * (1 - clean1(o.a))), 1);
 }
 // One plane alone, unclamped: what a copy into a swap chain of its family
 // would show (a float swap chain keeps values above one).
@@ -338,6 +341,29 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
         92 | 93 => Some(DXGI_FORMAT_B8G8R8X8_UNORM),
         10 | 11 | 13 | 24 | 26 | 28 | 31 | 67 | 87 | 88 => Some(d.Format),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod clean_tests {
+    use super::*;
+
+    #[test]
+    fn clean1_flushes_nan_to_zero_and_sanitizes_before_blend() {
+        assert!(
+            SOURCE.contains("? 0.0 : saturate(x)"),
+            "clean1 must flush NaN to 0.0 rather than 1.0 white"
+        );
+        assert!(
+            SOURCE.contains("clean(clean(o.rgb) + clean(s.rgb) * (1 - clean1(o.a)))"),
+            "compositor must sanitize planes before blending to avoid +Inf * 0 = NaN"
+        );
+        for clean_nan in [false, true] {
+            let defs = if clean_nan { "#define CLEAN 1\n" } else { "#define CLEAN 0\n" };
+            let src = format!("{defs}{SOURCE}");
+            assert!(crate::host::compile(&src, s!("vs"), s!("vs_5_1")).is_ok());
+            assert!(crate::host::compile(&src, s!("ps"), s!("ps_5_1")).is_ok());
+        }
     }
 }
 

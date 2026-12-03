@@ -6798,6 +6798,17 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     {
         return Some(written);
     }
+    thread_local! {
+        static PLACED_SEEN: std::cell::RefCell<crate::listcpu::Remembered<(u64, [u32; 14]), usize, 1024>> =
+            const { std::cell::RefCell::new(crate::listcpu::Remembered::new()) };
+    }
+    let seen_on = crate::listcpu::placed_seen();
+    let seen_hash = if seen_on { crate::listcpu::hash_words(address, desc) } else { 0 };
+    if seen_on
+        && let Some(r) = PLACED_SEEN.with(|seen| seen.borrow().get(seen_hash, &(address, *desc)))
+    {
+        return Some(r as This);
+    }
     let shards = placed_shards();
     if shards
         && let Some(&r) = placed_shard(address, desc)
@@ -6805,6 +6816,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             .unwrap_or_else(|e| e.into_inner())
             .get(&(address, *desc))
     {
+        if seen_on {
+            PLACED_SEEN.with(|seen| seen.borrow_mut().put(seen_hash, (address, *desc), r));
+        }
         return Some(r as This);
     }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());

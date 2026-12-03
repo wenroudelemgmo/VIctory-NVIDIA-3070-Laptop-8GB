@@ -203,7 +203,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, path, name: kept.clone() };
+    let file = File { files, path, name: kept.clone(), id: decoded::file_id(&kept) };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -419,6 +419,211 @@ struct File {
     name: String,
     /// The path as the title named it, for error records.
     path: Vec<u16>,
+    /// Case-insensitive path hash for [`decoded`].
+    id: u64,
+}
+
+/// Second-hit decoded request cache (`VICTORY_DSTORAGE_CACHE`, on unless `"0"`;
+/// `VICTORY_DSTORAGE_CACHE_MB=<n>`, default 1024 MiB). Avoids repeated zlib/BCPack
+/// decodes on camera turns (victory-lap `133b95245`, GPL-3.0).
+mod decoded {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub(super) struct Key {
+        pub(super) file: u64,
+        pub(super) offset: u64,
+        pub(super) source: u32,
+        pub(super) destination: u32,
+        pub(super) intermediate: u32,
+        pub(super) options: u32,
+    }
+
+    struct Entry {
+        bytes: Arc<[u8]>,
+        used: u64,
+    }
+
+    const SHARDS: usize = 16;
+    const LARGEST: usize = 32 << 20;
+    const FREE_COMMIT_FLOOR: u64 = 3 << 30;
+
+    static MAPS: [Mutex<Option<HashMap<Key, Entry>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static CLOCK: AtomicU64 = AtomicU64::new(1);
+    static ONCE: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+    static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+    fn made_before(key: &Key) -> bool {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        let mut once = ONCE.lock().unwrap_or_else(|e| e.into_inner());
+        let once = once.get_or_insert_with(Default::default);
+        if once.len() >= 1 << 20 {
+            once.clear();
+        }
+        !once.insert(hasher.finish())
+    }
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_CACHE").is_none_or(|v| v != "0"))
+    }
+
+    fn limit() -> u64 {
+        static LIMIT: OnceLock<u64> = OnceLock::new();
+        *LIMIT.get_or_init(|| {
+            std::env::var("VICTORY_DSTORAGE_CACHE_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(1024)
+                << 20
+        })
+    }
+
+    fn shard(key: &Key) -> &'static Mutex<Option<HashMap<Key, Entry>>> {
+        let mix = (key.offset ^ key.file.rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        &MAPS[(mix >> 60) as usize % SHARDS]
+    }
+
+    pub(super) fn file_id(path: &str) -> u64 {
+        path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    pub(super) fn get(key: &Key) -> Option<Arc<[u8]>> {
+        let mut map = shard(key).lock().unwrap_or_else(|e| e.into_inner());
+        match map.as_mut().and_then(|m| m.get_mut(key)) {
+            Some(entry) => {
+                entry.used = CLOCK.fetch_add(1, Relaxed);
+                STATS[0].fetch_add(1, Relaxed);
+                STATS[1].fetch_add(entry.bytes.len() as u64, Relaxed);
+                Some(entry.bytes.clone())
+            }
+            None => None,
+        }
+    }
+
+    pub(super) fn put(key: Key, bytes: &[u8]) {
+        STATS[2].fetch_add(1, Relaxed);
+        STATS[3].fetch_add(bytes.len() as u64, Relaxed);
+        if bytes.is_empty() || bytes.len() > LARGEST || limit() == 0 {
+            return;
+        }
+        if !made_before(&key) {
+            return;
+        }
+        static SPARE: AtomicU64 = AtomicU64::new(1);
+        let n = CLOCK.fetch_add(1, Relaxed);
+        if n.is_multiple_of(64) {
+            let free = victory_gpu::commit_left().unwrap_or(u64::MAX);
+            SPARE.store(u64::from(free >= FREE_COMMIT_FLOOR), Relaxed);
+            if free < FREE_COMMIT_FLOOR / 2 {
+                trim(BYTES.load(Relaxed) / 4 * 3);
+            }
+        }
+        if SPARE.load(Relaxed) == 0 {
+            STATS[5].fetch_add(1, Relaxed);
+            return;
+        }
+        let len = bytes.len() as u64;
+        {
+            let mut map = shard(&key).lock().unwrap_or_else(|e| e.into_inner());
+            let map = map.get_or_insert_with(HashMap::new);
+            if let Some(old) = map.insert(key, Entry { bytes: Arc::from(bytes), used: n }) {
+                BYTES.fetch_sub(old.bytes.len() as u64, Relaxed);
+            }
+        }
+        if BYTES.fetch_add(len, Relaxed) + len > limit() {
+            trim(limit() / 10 * 9);
+        }
+    }
+
+    fn trim(most: u64) {
+        static TRIMMING: Mutex<()> = Mutex::new(());
+        let Ok(_one) = TRIMMING.try_lock() else {
+            return;
+        };
+        let mut all: Vec<(u64, Key, u64)> = Vec::new();
+        for map in &MAPS {
+            if let Some(map) = map.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                all.extend(map.iter().map(|(k, e)| (e.used, *k, e.bytes.len() as u64)));
+            }
+        }
+        all.sort_unstable_by_key(|e| e.0);
+        let mut kept = BYTES.load(Relaxed);
+        for (used, key, _) in all {
+            if kept <= most {
+                break;
+            }
+            let mut map = shard(&key).lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = map.as_mut()
+                && map.get(&key).is_some_and(|e| e.used == used)
+                && let Some(gone) = map.remove(&key)
+            {
+                let len = gone.bytes.len() as u64;
+                kept = BYTES.fetch_sub(len, Relaxed) - len;
+                STATS[4].fetch_add(len, Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn line() {
+        static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let Ok(mut since) = SINCE.try_lock() else {
+            return;
+        };
+        let began = *since.get_or_insert_with(std::time::Instant::now);
+        let secs = began.elapsed().as_secs_f64();
+        if secs < 5.0 {
+            return;
+        }
+        *since = Some(std::time::Instant::now());
+        let [found, found_bytes, not, not_bytes, gone, refused] = STATS.each_ref().map(|s| s.swap(0, Relaxed) as f64);
+        if found + not == 0.0 {
+            return;
+        }
+        let entries: usize = MAPS.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
+        tracing::info!(
+            "dstorage: decoded requests kept (VICTORY_DSTORAGE_CACHE {}), a second: {:.0} found ({:.1} MB copied), {:.0} decoded ({:.1} MB); {} kept, {} MB of {} at most; {:.1} MB let go, {:.0} not added for want of commit",
+            if on() { "on" } else { "off" },
+            found / secs,
+            found_bytes / 1e6 / secs,
+            not / secs,
+            not_bytes / 1e6 / secs,
+            entries,
+            BYTES.load(Relaxed) >> 20,
+            limit() >> 20,
+            gone / 1e6 / secs,
+            refused / secs,
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn what_was_decoded_is_found_again_by_what_it_follows_from() {
+            let key = |offset| Key { file: file_id("G:\\Data.rpf"), offset, source: 10, destination: 40, intermediate: 0, options: 1 };
+            assert_eq!(file_id("g:\\data.RPF"), file_id("G:\\Data.rpf"));
+            assert!(get(&key(7 << 40)).is_none());
+            // Kept from the second time it is made.
+            put(key(7 << 40), &[1, 2, 3]);
+            assert!(get(&key(7 << 40)).is_none());
+            put(key(7 << 40), &[1, 2, 3]);
+            assert_eq!(get(&key(7 << 40)).as_deref(), Some(&[1u8, 2, 3][..]));
+            assert!(get(&key(8 << 40)).is_none());
+            assert!(get(&Key { destination: 41, ..key(7 << 40) }).is_none());
+            assert!(get(&Key { options: 2, ..key(7 << 40) }).is_none());
+            put(key(7 << 40), &[9]);
+            assert_eq!(get(&key(7 << 40)).as_deref(), Some(&[9u8][..]));
+        }
+    }
 }
 
 /// The path of the file `request` reads from; empty for a request whose
@@ -2480,6 +2685,27 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
+    let kept = (options & MEMORY_SOURCE == 0 && decoded::on()).then(|| decoded::Key {
+        // SAFETY: a file object we created; the title keeps it open.
+        file: unsafe { &*request.source.cast::<Instance<File>>() }.state.id,
+        offset: request.offset,
+        source: request.source_size,
+        destination: request.destination_size,
+        intermediate: request.intermediate_size,
+        options: (options & (ZLIB | BCPACK)) as u32,
+    });
+    if let Some(key) = &kept {
+        decoded::line();
+        if let Some(bytes) = decoded::get(key) {
+            landed();
+            return into_destination(request, size, |out| {
+                let n = bytes.len().min(out.len());
+                out[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            })
+            .map_err(|hr| fail(hr, "copying what it decoded to before"));
+        }
+    }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     landed();
@@ -2492,12 +2718,22 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    let mut made: Option<Vec<u8>> = None;
+    into_destination(request, size, |out| {
+        let n = match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        }?;
+        if kept.is_some() {
+            made = Some(out[..n.min(out.len())].to_vec());
+        }
+        Ok(n)
     })?;
+    if let (Some(key), Some(bytes)) = (kept, made) {
+        decoded::put(key, &bytes);
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,

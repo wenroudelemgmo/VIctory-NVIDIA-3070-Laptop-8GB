@@ -68,7 +68,13 @@ mod fileback;
 pub fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()> {
     shadow::cpu_mirror_files(folder)
 }
+/// Available OS commit headroom in bytes (for caches such as `dstorage::decoded`).
+#[cfg(windows)]
+pub fn commit_left() -> Option<u64> {
+    residency::memory_status().map(|m| residency::available_commit(&m))
+}
 pub mod fence;
+mod listcpu;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;

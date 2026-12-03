@@ -86,6 +86,13 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Keeps the reflection history (`CS_UpdateHistory`, dispatched indirectly).
+    /// Without rays every glossy texel holds the missed ray's sky: glowing eyes
+    /// and an oily white sheen on wooden floors indoors (`VICTORY_REFLECT_MOST`).
+    Reflect,
+    /// Filters the light of transparent surfaces and particles, a 3D volume
+    /// before the eye (`CS_SpatialFilterAlpha`; `VICTORY_AMBIENT_ALPHA`).
+    Alpha,
 }
 
 /// The program's part in this, by its name in the container.
@@ -97,6 +104,10 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_UpdateHistory") {
+        Some(Role::Reflect)
+    } else if has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -120,6 +131,14 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where `CS_UpdateHistory` keeps reflections (R32_UINT holding R9G9B9E5;
+/// from ProjectLeonida/mandy ce55bf1c).
+pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
+/// Where `CS_SpatialFilterAlpha` writes the light of transparent surfaces and
+/// particles (3D R11G11B10_FLOAT; from ProjectLeonida/mandy 915f7654).
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
+/// Where the resolve's 288-byte view constants live (for `VICTORY_AMBIENT_MEMORY`).
+pub(crate) const VIEW: (u8, u32) = (1, 0);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -423,8 +442,139 @@ fn shade() -> [f32; 2] {
     })
 }
 
+/// Maximum reflection history brightness as a multiple of room light
+/// (`VICTORY_REFLECT_MOST=<multiple>`; unset or 0: off). From ProjectLeonida/mandy ce55bf1c.
+fn reflect_most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_REFLECT_MOST")
+            .unwrap_or_default()
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        if set > 0.0 {
+            tracing::info!(most = set, "reflection history bounded by room light (VICTORY_REFLECT_MOST)");
+        }
+        set
+    })
+}
+
+/// Maximum transparent/particle volume brightness as a multiple of room light
+/// (`VICTORY_AMBIENT_ALPHA=<multiple>`; unset or 0: off). From ProjectLeonida/mandy 915f7654.
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_ALPHA")
+            .unwrap_or_default()
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        if set > 0.0 {
+            tracing::info!(most = set, "transparent/particle light volume bounded by room light (VICTORY_AMBIENT_ALPHA)");
+        }
+        set
+    })
+}
+
+/// Directional camera-frame light memory (`VICTORY_AMBIENT_MEMORY=<share>[,<seconds>]`;
+/// unset or 0: off). Keeps 16x16 octahedral directions around the camera so turning toward
+/// a bright window or dark floor does not swing the entire room's indirect light.
+/// Ported from slaktarn/ReVIctory (GPL-3.0-or-later).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Memory {
+    share: f32,
+    fade: f32,
+}
+
+fn parse_memory(set: &str) -> Option<Memory> {
+    let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok());
+    let share = parts.next().flatten().filter(|v| v.is_finite() && *v > 0.0)?.min(1.0);
+    let fade = parts.next().flatten().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(20.0);
+    Some(Memory { share, fade })
+}
+
+fn memory() -> Option<Memory> {
+    static SET: OnceLock<Option<Memory>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let memory = parse_memory(&std::env::var("VICTORY_AMBIENT_MEMORY").unwrap_or_default());
+        if let Some(m) = memory {
+            tracing::info!(
+                share = m.share,
+                fade = m.fade,
+                "the stand-in remembers the light by direction, by the title's camera (VICTORY_AMBIENT_MEMORY)"
+            );
+        }
+        memory
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Camera {
+    right: [f32; 3],
+    up: [f32; 3],
+    away: [f32; 3],
+    tan: [f32; 2],
+}
+
+/// Decodes the camera frame from the first 60 bytes of the resolve's view constants.
+pub(crate) fn camera_from_view(bytes: &[u8]) -> Option<Camera> {
+    let w = |i: usize| -> Option<f32> {
+        Some(f32::from_le_bytes(bytes.get(i * 4..i * 4 + 4)?.try_into().ok()?))
+    };
+    let (tx, ty, pa, near, far) = (w(0)?, w(1)?, w(2)?, w(13)?, w(14)?);
+    if ![tx, ty, pa, near, far].into_iter().all(f32::is_finite)
+        || !(0.01..10.0).contains(&tx)
+        || !(0.01..10.0).contains(&ty)
+        || !(1e-4..100.0).contains(&near)
+        || far <= near * 2.0
+        || far >= 1e7
+        || (pa - (-near * far / (far - near))).abs() > 0.01 * near
+    {
+        return None;
+    }
+    let norm = |v: [f32; 3]| -> Option<[f32; 3]> {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (l.is_finite() && l > 1e-4).then(|| v.map(|c| c / l))
+    };
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let away = norm([w(6)?, w(9)?, w(12)?])?;
+    let right = norm([w(4)? / tx, w(7)? / tx, w(10)? / tx])?;
+    let up = norm([w(5)? / ty, w(8)? / ty, w(11)? / ty])?;
+    if dot(away, right).abs() > 0.05 || dot(away, up).abs() > 0.05 || dot(right, up).abs() > 0.05 {
+        return None;
+    }
+    let right = norm(std::array::from_fn(|i| right[i] - dot(right, away) * away[i]))?;
+    let up = norm(std::array::from_fn(|i| up[i] - dot(up, away) * away[i] - dot(up, right) * right[i]))?;
+    Some(Camera { right, up, away, tan: [tx, ty] })
+}
+
+static CAMERA: Mutex<Option<(Camera, u64)>> = Mutex::new(None);
+
+pub(crate) fn note_view(bytes: &[u8]) {
+    let camera = camera_from_view(bytes);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(?camera, "the stand-in's memory: the title's camera"));
+    if let Some(camera) = camera {
+        *CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = Some((camera, crate::host::now_ms()));
+    }
+}
+
+fn camera() -> Option<Camera> {
+    memory()?;
+    let (camera, at) = (*CAMERA.lock().unwrap_or_else(|e| e.into_inner()))?;
+    (crate::host::now_ms().saturating_sub(at) <= 500).then_some(camera)
+}
+
+pub(crate) fn wants_view() -> bool {
+    memory().is_some()
+}
+
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
+#define RS "RootConstants(num32BitConstants=34, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -440,13 +590,23 @@ cbuffer Set : register(b0) {
     uint garbage;
     float floor_least;
     float floor_share;
+    float mem_share; float mem_fade; float mem_dt; float mem_jump;
+    float rx; float ry; float rz; float ux; float uy; float uz; float fx; float fy; float fz;
+    float cam_tx; float cam_ty; uint cam_ok;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
 // light at each of the 25 places of a cell the keep reads (x; y: written).
+// After FLOOR: directional memory (NOW, HARM[3], AROUND, TALLIED, BINS[256]).
 #define SHARES (2 * CELLS + 1)
 #define FLOOR (SHARES + 25 * CELLS)
+#define MEM (FLOOR + 1)
+#define NOW (MEM + 0)
+#define HARM (MEM + 1)
+#define AROUND (MEM + 4)
+#define TALLIED (MEM + 5)
+#define BINS (MEM + 16)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -455,6 +615,43 @@ RWStructuredBuffer<float> depths : register(u3);
 // Floor stats for host readback (`VICTORY_AMBIENT_FLOOR`).
 RWStructuredBuffer<uint> stats : register(u4);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+float3 unpack(uint v) {
+    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
+}
+uint pack(float3 c) {
+    c = clamp(c, 0.0, 65408.0);
+    float top = max(c.r, max(c.g, c.b));
+    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
+    float scale = exp2(float(24 - e));
+    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
+    uint3 m = min(uint3(c * scale + 0.5), 511u);
+    return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
+
+float3 octa(float2 e) {
+    float3 v = float3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    return v;
+}
+float3x3 cam_turn() {
+    return float3x3(rx, ux, fx, ry, uy, fy, rz, uz, fz);
+}
+bool to_cell(float3 d, out float2 c) {
+    c = 0.0;
+    if (d.z <= 0.05) return false;
+    c = float2((d.x / d.z / cam_tx + 1.0) * 0.5 * CX - 0.5, (1.0 - d.y / d.z / cam_ty) * 0.5 * CY - 0.5);
+    return all(c >= -0.5) && all(c <= float2(CX, CY) - 0.5);
+}
+float3 remembered(float3 found, float3 all, float3 n) {
+    if (mem_share <= 0.0 || cells[AROUND].a < 1.0) return found;
+    float4 r = cells[HARM], g = cells[HARM + 1], b = cells[HARM + 2];
+    float3 m = float3(r.w, g.w, b.w);
+    float3 lit = m + 2.0 * float3(dot(r.xyz, n), dot(g.xyz, n), dot(b.xyz, n));
+    lit = clamp(lit, 0.1 * m, 3.0 * m);
+    float here = clamp(dot(all, LUMA) / max(dot(cells[NOW].rgb, LUMA), 1e-5), 0.25, 4.0);
+    return lerp(found, lit * here, mem_share);
+}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -517,6 +714,7 @@ void mean(uint gi : SV_GroupIndex) {
         updated = min(updated, 2.0);
 #endif
         cells[CELLS] = float4(updated, 1.0);
+        cells[NOW] = float4(now, 1.0);
         if (floor_share > 0.0 && kept != 0 && width > 0 && height > 0) {
             float2 size = float2(width, height);
             float zsum = 0.0;
@@ -546,6 +744,94 @@ void mean(uint gi : SV_GroupIndex) {
             stats[2] = asuint(dot(f, LUMA));
             stats[3] = asuint(dist);
         }
+    }
+}
+groupshared float4 ga[256];
+groupshared float4 gb[256];
+groupshared float4 gc[256];
+groupshared float4 gd[256];
+void mem_reduce(uint t) {
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (t < s) {
+            ga[t] += ga[t + s];
+            gb[t] += gb[t + s];
+            gc[t] += gc[t + s];
+            gd[t] += gd[t + s];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+float3 between_cells(float2 c) {
+    c = clamp(c, float2(0.0, 0.0), float2(CX - 1, CY - 1));
+    int2 a = int2(floor(c));
+    int2 b = min(a + 1, int2(CX - 1, CY - 1));
+    float2 f = c - float2(a);
+    float3 p = cells[a.y * CX + a.x].rgb, q = cells[a.y * CX + b.x].rgb;
+    float3 r = cells[b.y * CX + a.x].rgb, s = cells[b.y * CX + b.x].rgb;
+    return lerp(lerp(p, q, f.x), lerp(r, s, f.x), f.y);
+}
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void remember(uint t : SV_GroupIndex) {
+    float3x3 world = cam_turn();
+    float4 around = cells[AROUND];
+    bool started = around.a >= 1.0;
+    float2 o = (float2(t % 16, t / 16) + 0.5) / 16.0 * 2.0 - 1.0;
+    float3 dw = normalize(octa(o));
+    float3 lit = 0;
+    float on = 0;
+    for (uint i = 0; i < 9; i++) {
+        float2 at;
+        float3 dv = mul(normalize(octa(o + (float2(i % 3, i / 3) - 1.0) * (2.0 / 48.0))), world);
+        if (to_cell(dv, at)) {
+            lit += between_cells(at);
+            on += 1.0;
+        }
+    }
+    bool is_seen = on >= 5.0;
+    lit = is_seen ? lit / on : 0.0;
+    float4 bin = cells[BINS + t];
+    bool is_kept = bin.a >= 1.0 && bin.a < 1.0 + mem_fade;
+    ga[t] = is_seen ? float4(lit, 1.0) : 0.0;
+    gb[t] = is_seen && is_kept ? float4(dot(lit, LUMA), dot(bin.rgb, LUMA), 1.0, 0.0) : 0.0;
+    gc[t] = 0;
+    gd[t] = 0;
+    mem_reduce(t);
+    float4 shown = ga[0];
+    float3 pair = gb[0].xyz;
+    GroupMemoryBarrierWithGroupSync();
+    float a = max(pair.x, 1e-5), b = max(pair.y, 1e-5);
+    bool jumped = !started || (mem_jump > 0.0 && pair.z >= 3.0 && max(a / b, b / a) > mem_jump);
+    if (is_seen) {
+        bin = float4(bin.a >= 1.0 && !jumped ? lerp(bin.rgb, lit, follow) : lit, 1.0);
+    } else if (jumped) {
+        bin = 0.0;
+    } else if (bin.a >= 1.0) {
+        bin.a += mem_dt;
+    }
+    cells[BINS + t] = bin;
+    float3 p = octa(o);
+    float lately = bin.a >= 1.0 ? exp(-(bin.a - 1.0) / max(mem_fade, 0.1)) : 0.0;
+    float wt = lately / pow(length(p), 3.0);
+    ga[t] = float4(bin.rgb * wt, wt);
+    gb[t] = float4(bin.r * wt * dw, 0.0);
+    gc[t] = float4(bin.g * wt * dw, 0.0);
+    gd[t] = float4(bin.b * wt * dw, 0.0);
+    mem_reduce(t);
+    if (t == 0) {
+        float whole = ga[0].w;
+        float3 now = cells[NOW].rgb;
+        float3 m = whole > 1e-6 ? ga[0].rgb / whole : now;
+        whole = max(whole, 1e-6);
+        cells[HARM] = float4(mul(gb[0].xyz / whole, world), m.r);
+        cells[HARM + 1] = float4(mul(gc[0].xyz / whole, world), m.g);
+        cells[HARM + 2] = float4(mul(gd[0].xyz / whole, world), m.b);
+        float age = jumped ? 0.001 : (started ? around.a - 1.0 : 0.0) + mem_dt;
+        cells[AROUND] = float4(m, 1.0 + age);
+        cells[CELLS] = float4(m, 1.0);
+        float4 was = cells[TALLIED];
+        cells[TALLIED] = float4(shown.w, was.y + (jumped && started ? 1.0 : 0.0), 0.0, 0.0);
     }
 }
 #endif
@@ -724,20 +1010,27 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef GUARD_REFLECT
+RWTexture2D<uint> kept_refl : register(u0);
+// ProjectLeonida/mandy ce55bf1c: bound reflection history to a multiple of room
+// light (`air` root constant) and desaturate extreme sky-miss hues on glossy
+// indoor surfaces (wooden floors, character eyes).
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void guard_reflect(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    float3 c = finite_nonneg3(unpack(kept_refl[at.xy]));
+    float y = dot(c, LUMA);
+    float peak = max(c.r, max(c.g, c.b));
+    c = lerp(c, y.xxx, saturate((peak / max(y, 1e-6) - 2.0) * 0.5));
+    float cap = air * max(dot(finite_nonneg3(cells[CELLS].rgb), LUMA), 0.05);
+    if (y > cap) c *= cap / y;
+    kept_refl[at.xy] = pack(c);
+}
+#endif
+
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
-float3 unpack(uint v) {
-    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
-}
-uint pack(float3 c) {
-    c = clamp(c, 0.0, 65408.0);
-    float top = max(c.r, max(c.g, c.b));
-    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
-    float scale = exp2(float(24 - e));
-    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
-    uint3 m = min(uint3(c * scale + 0.5), 511u);
-    return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
-}
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void keep_depth(uint3 at : SV_DispatchThreadID) {
@@ -841,6 +1134,7 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
+    found = remembered(found, all, n);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     if (floor_share > 0.0) found = max(found, cells[FLOOR].rgb * floor_share * saturate(cells[FLOOR].a) * level * open);
     if (floor_share > 0.0 && floor_least > 0.0)
@@ -915,13 +1209,13 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
 /// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 18;
+const WORDS: usize = 34;
 const MOST: usize = 9;
 const LEAST: usize = 13;
 
 /// Bytes of the cells' buffer, points' buffer, and kept-depth buffer.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1 + 16 + 256) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 /// Kept depth buffer: one float per texel up to 2560x1440.
 const DEPTH_BYTES: u64 = 2560 * 1440 * 4;
@@ -930,12 +1224,14 @@ struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
+    remember: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     keep_depth: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    guard_reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
@@ -988,12 +1284,14 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     };
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
+    let remember = pipeline("KEEP", s!("remember"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let keep_depth = pipeline("RAISE", s!("keep_depth"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let guard_reflect = pipeline("GUARD_REFLECT", s!("guard_reflect"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
@@ -1002,12 +1300,14 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
         mean,
+        remember,
         place,
         gather,
         raise,
         keep_depth,
         air,
         reflect,
+        guard_reflect,
         bound,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
@@ -1481,11 +1781,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
-    static SAID: Mutex<u32> = Mutex::new(0);
+    if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
+        return false;
+    }
+    if role == Role::Reflect && (constant > 0.0 || reflect_most() == 0.0) {
+        return false;
+    }
+    static SAID: Mutex<[u8; 6]> = Mutex::new([0; 6]);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 5 {
-            *said += 1;
+        let n = &mut said[role as usize];
+        if *n < 2 {
+            *n += 1;
             tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
         }
     }
@@ -1533,7 +1840,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = depth_h;
     words[8] = 0.04f32.to_bits();
     words[MOST] = most.to_bits();
-    words[10] = air().to_bits();
+    words[10] = match role {
+        Role::Alpha => alpha(),
+        Role::Reflect => reflect_most(),
+        _ => air(),
+    }
+    .to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
@@ -1541,6 +1853,39 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[15] = garbage();
     words[16] = floor_least.to_bits();
     words[17] = floor_share.to_bits();
+    let mem_cam = if let Some(mem) = memory() {
+        static LAST_MS: AtomicU64 = AtomicU64::new(0);
+        let now_ms = crate::host::now_ms();
+        let dt = if role == Role::Radiance {
+            let prev = LAST_MS.swap(now_ms, Ordering::Relaxed);
+            if prev == 0 { 1.0 / 30.0 } else { (now_ms.saturating_sub(prev) as f32 / 1000.0).clamp(0.001, 0.5) }
+        } else {
+            1.0 / 30.0
+        };
+        words[18] = mem.share.to_bits();
+        words[19] = mem.fade.to_bits();
+        words[20] = dt.to_bits();
+        words[21] = 3.5f32.to_bits();
+        if let Some(cam) = camera() {
+            words[22] = cam.right[0].to_bits();
+            words[23] = cam.right[1].to_bits();
+            words[24] = cam.right[2].to_bits();
+            words[25] = cam.up[0].to_bits();
+            words[26] = cam.up[1].to_bits();
+            words[27] = cam.up[2].to_bits();
+            words[28] = cam.away[0].to_bits();
+            words[29] = cam.away[1].to_bits();
+            words[30] = cam.away[2].to_bits();
+            words[31] = cam.tan[0].to_bits();
+            words[32] = cam.tan[1].to_bits();
+            words[33] = 1;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1584,6 +1929,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Radiance => {
                 run_scoped(&pass.keep, 8, 9, 1, &pass.cells);
                 run_scoped(&pass.mean, 1, 1, 1, &pass.cells);
+                if mem_cam {
+                    run_scoped(&pass.remember, 1, 1, 1, &pass.cells);
+                }
                 KEPT.store(true, Ordering::Relaxed);
                 if floor_share > 0.0
                     && let Some(data) = pass.stats.1
@@ -1591,7 +1939,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     floor_line(data);
                 }
             }
-            Role::Air => run_global(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air | Role::Alpha => {
+                run_global(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
+            }
+            Role::Reflect => {
+                run_global(&pass.guard_reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            }
             Role::Resolve => {
                 if constant == 0.0 && need_gather(frame, views.depth_size, depth_key) {
                     run_scoped(&pass.place, 8, 9, 1, &pass.cells);
@@ -1645,12 +1998,14 @@ mod tests {
         let passes = [
             ("KEEP", s!("keep")),
             ("KEEP", s!("mean")),
+            ("KEEP", s!("remember")),
             ("PLACE", s!("place")),
             ("GATHER", s!("gather")),
             ("RAISE", s!("raise")),
             ("RAISE", s!("keep_depth")),
             ("AIR", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
+            ("GUARD_REFLECT", s!("guard_reflect")),
             ("BOUND", s!("bound_light")),
         ];
         for (part, entry) in passes {
@@ -1686,7 +2041,7 @@ mod tests {
             ..Default::default()
         };
         assert!(neutral_image(Role::Resolve, &image));
-        for role in [Role::Radiance, Role::Air, Role::Miss] {
+        for role in [Role::Radiance, Role::Air, Role::Miss, Role::Reflect, Role::Alpha] {
             assert!(!neutral_image(role, &image));
         }
         for bad in [
@@ -1697,6 +2052,34 @@ mod tests {
         ] {
             assert!(!neutral_image(Role::Resolve, &bad));
         }
+    }
+
+    #[test]
+    fn roles_memory_and_camera_decode_match_expectations() {
+        assert_eq!(role(b"..CS_UpdateHistory_1234.."), Some(Role::Reflect));
+        assert_eq!(role(b"..CS_SpatialFilterAlpha_08e7839f.."), Some(Role::Alpha));
+        assert_eq!(role(b"..CS_VarianceFilterAlpha_b92710bc.."), None);
+        assert_eq!(parse_memory("0.5,15"), Some(Memory { share: 0.5, fade: 15.0 }));
+        assert_eq!(parse_memory("0.6"), Some(Memory { share: 0.6, fade: 20.0 }));
+        assert_eq!(parse_memory("0"), None);
+        assert_eq!(parse_memory(""), None);
+        // Identity perspective camera: right=(1,0,0), up=(0,1,0), away=(0,0,1), tx=0.8, ty=0.45, near=0.1, far=1000.
+        let mut words = [0.0f32; 15];
+        words[0] = 0.8;
+        words[1] = 0.45;
+        words[2] = -0.1 * 1000.0 / (1000.0 - 0.1);
+        words[4] = 0.8;
+        words[8] = 0.45;
+        words[12] = 1.0;
+        words[13] = 0.1;
+        words[14] = 1000.0;
+        let bytes: Vec<u8> = words.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let cam = camera_from_view(&bytes).expect("valid perspective camera");
+        assert!((cam.right[0] - 1.0).abs() < 1e-5);
+        assert!((cam.up[1] - 1.0).abs() < 1e-5);
+        assert!((cam.away[2] - 1.0).abs() < 1e-5);
+        assert!((cam.tan[0] - 0.8).abs() < 1e-5);
+        assert!((cam.tan[1] - 0.45).abs() < 1e-5);
     }
 
     #[test]

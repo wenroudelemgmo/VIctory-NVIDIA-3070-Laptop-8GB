@@ -987,11 +987,135 @@ impl<T> Default for HeapRanges<T> {
     }
 }
 
+mod heap_sweep;
+
+/// The parts of a heap's slots ([`HEAP_ROUND`]; `HostHeap::buffer_slots_of`).
+const PARTS: usize = HEAP_ROUND as usize;
+
+/// A copy and the span of it that ranges cover.
+type Span<T> = (std::sync::Arc<T>, u64, u64);
+
+fn copy_key<T>(copy: &std::sync::Arc<T>) -> usize {
+    std::sync::Arc::as_ptr(copy) as usize
+}
+
+/// Whether heap buffer spans are maintained incrementally as slots change
+/// (`VICTORY_INDEX_HEAP_SPANS`; on unless `"0"`).
+fn index_heap_spans() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::toggled!("VICTORY_INDEX_HEAP_SPANS");
+        tracing::info!(
+            backend = if on { "indexed" } else { "joined every pass" },
+            "heap buffer spans (VICTORY_INDEX_HEAP_SPANS)"
+        );
+        on
+    })
+}
+
+enum SweepState<T> {
+    Legacy(HeapRanges<std::sync::Arc<T>>),
+    Indexed(heap_sweep::IndexedSweep<T>),
+}
+
+impl<T> Default for SweepState<T> {
+    fn default() -> Self {
+        Self::new(index_heap_spans())
+    }
+}
+
+impl<T> SweepState<T> {
+    fn new(indexed: bool) -> Self {
+        if indexed {
+            Self::Indexed(Default::default())
+        } else {
+            Self::Legacy(HeapRanges::default())
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Legacy(ranges) => ranges.clear(),
+            Self::Indexed(sweep) => sweep.clear(),
+        }
+    }
+
+    fn forget_part(&mut self, part: u32, parts: u32) {
+        match self {
+            Self::Legacy(ranges) => ranges.forget_part(part, parts),
+            Self::Indexed(sweep) => sweep.forget_part(part),
+        }
+    }
+
+    fn set(&mut self, slot: u32, range: Option<Span<T>>) {
+        match self {
+            Self::Legacy(ranges) => ranges.set(slot, range),
+            Self::Indexed(sweep) => sweep.set(slot, range),
+        }
+    }
+
+    fn get(&self, slot: u32) -> Option<(&std::sync::Arc<T>, u64, u64)> {
+        match self {
+            Self::Legacy(ranges) => ranges.get(slot).map(|(c, a, b)| (c, *a, *b)),
+            Self::Indexed(sweep) => sweep.get(slot),
+        }
+    }
+
+    fn slots_where(&self, f: impl Fn(&std::sync::Arc<T>) -> bool) -> Vec<u32> {
+        match self {
+            Self::Legacy(ranges) => ranges.slots_where(f),
+            Self::Indexed(sweep) => sweep.slots_where(f),
+        }
+    }
+
+    fn each_span(&mut self, last_spans: usize, mut visit: impl FnMut(&Span<T>)) -> (usize, u32) {
+        match self {
+            Self::Legacy(ranges) => {
+                let mut spans: crate::host::ByCopy<Span<T>> =
+                    std::collections::HashMap::with_capacity_and_hasher(last_spans, Default::default());
+                let mut views = 0u32;
+                let mut last_key = 0usize;
+                let mut last_span = (0u64, 0u64);
+                let mut last_copy: Option<&std::sync::Arc<T>> = None;
+                for (copy, from, to) in ranges.ranges() {
+                    views += 1;
+                    let key = copy_key(copy);
+                    if key == last_key {
+                        last_span.0 = last_span.0.min(*from);
+                        last_span.1 = last_span.1.max(*to);
+                        continue;
+                    }
+                    if let Some(prev) = last_copy {
+                        let span = spans.entry(last_key).or_insert_with(|| (prev.clone(), last_span.0, last_span.1));
+                        span.1 = span.1.min(last_span.0);
+                        span.2 = span.2.max(last_span.1);
+                    }
+                    last_key = key;
+                    last_copy = Some(copy);
+                    last_span = (*from, *to);
+                }
+                if let Some(prev) = last_copy {
+                    let span = spans.entry(last_key).or_insert_with(|| (prev.clone(), last_span.0, last_span.1));
+                    span.1 = span.1.min(last_span.0);
+                    span.2 = span.2.max(last_span.1);
+                }
+                spans.values().for_each(&mut visit);
+                (spans.len(), views)
+            }
+            Self::Indexed(sweep) => {
+                sweep.finish();
+                sweep.values().for_each(&mut visit);
+                (sweep.len(), sweep.views())
+            }
+        }
+    }
+}
+
 /// Descriptor-derived references belong to the heap that produced them.
 #[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
-    ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    ranges: SweepState<crate::shadow::Shadow>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
     last_spans: usize,
@@ -1021,12 +1145,12 @@ pub(crate) static HEAP_SKIPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2
 /// What a slot keeps from the last pass (`VICTORY_HEAP_SKIP`): its range and
 /// unordered flag, if the record it holds `now` is the one they were found from.
 fn kept_if_same<T: Clone>(
-    range: Option<&(T, u64, u64)>,
+    range: Option<(&T, u64, u64)>,
     was: Option<&([u32; 3], bool)>,
     now: Option<[u32; 3]>,
 ) -> Option<((T, u64, u64), bool)> {
-    let ((record, written), range) = (was?, range?);
-    (now? == *record).then(|| (range.clone(), *written))
+    let ((record, written), (copy, from, to)) = (was?, range?);
+    (now? == *record).then(|| ((copy.clone(), from, to), *written))
 }
 
 impl<T> HeapRanges<T> {
@@ -1111,14 +1235,98 @@ mod heap_range_tests {
     fn a_slot_keeps_its_range_only_with_the_same_record() {
         let mut ranges = HeapRanges::default();
         ranges.set(4, Some(("copy", 16, 32)));
+        fn get<'a>(r: &'a HeapRanges<&'static str>, s: u32) -> Option<(&'a &'static str, u64, u64)> {
+            r.get(s).map(|(c, a, b)| (c, *a, *b))
+        }
         let was = ([7, 1, 2], true);
-        assert_eq!(kept_if_same(ranges.get(4), Some(&was), Some([7, 1, 2])), Some((("copy", 16, 32), true)));
-        assert_eq!(kept_if_same(ranges.get(4), Some(&was), Some([7, 1, 3])), None, "a new generation");
-        assert_eq!(kept_if_same(ranges.get(4), Some(&was), None), None, "no view any more");
-        assert_eq!(kept_if_same(ranges.get(4), None, Some([7, 1, 2])), None, "no record kept");
+        assert_eq!(kept_if_same(get(&ranges, 4), Some(&was), Some([7, 1, 2])), Some((("copy", 16, 32), true)));
+        assert_eq!(kept_if_same(get(&ranges, 4), Some(&was), Some([7, 1, 3])), None, "a new generation");
+        assert_eq!(kept_if_same(get(&ranges, 4), Some(&was), None), None, "no view any more");
+        assert_eq!(kept_if_same(get(&ranges, 4), None, Some([7, 1, 2])), None, "no record kept");
         ranges.forget_part(0, 4);
-        assert_eq!(kept_if_same(ranges.get(4), Some(&was), Some([7, 1, 2])), None, "forgotten for the round");
-        assert_eq!(kept_if_same(ranges.get(99), Some(&was), Some([7, 1, 2])), None, "past the end");
+        assert_eq!(kept_if_same(get(&ranges, 4), Some(&was), Some([7, 1, 2])), None, "forgotten for the round");
+        assert_eq!(kept_if_same(get(&ranges, 99), Some(&was), Some([7, 1, 2])), None, "past the end");
+    }
+
+    #[test]
+    fn indexed_spans_match_legacy_joined_spans_across_300_passes() {
+        use super::{PARTS, Span, SweepState, copy_key};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        fn spans(sweep: &mut SweepState<u32>) -> (u32, Vec<(usize, u64, u64)>) {
+            let mut all = Vec::new();
+            let (copies, views) = sweep.each_span(16, |(copy, from, to)| all.push((copy_key(copy), *from, *to)));
+            assert_eq!(copies, all.len());
+            all.sort_unstable();
+            (views, all)
+        }
+        fn oracle(slots: &BTreeMap<u32, Span<u32>>) -> (u32, Vec<(usize, u64, u64)>) {
+            let mut joined: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+            for (copy, from, to) in slots.values() {
+                let span = joined.entry(copy_key(copy)).or_insert((*from, *to));
+                (span.0, span.1) = (span.0.min(*from), span.1.max(*to));
+            }
+            (slots.len() as u32, joined.into_iter().map(|(k, (a, b))| (k, a, b)).collect())
+        }
+        let copies: Vec<Arc<u32>> = (0..24).map(Arc::new).collect();
+        let mut state = 0x1234_5678_u64;
+        let mut random = |n: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % n
+        };
+        const SLOTS: u32 = 700;
+        let mut sweeps = [SweepState::new(false), SweepState::new(true)];
+        let mut slots: BTreeMap<u32, Span<u32>> = BTreeMap::new();
+        for pass in 0..300u32 {
+            let mut look: Vec<(u32, Option<Span<u32>>)> = Vec::new();
+            let pick = |random: &mut dyn FnMut(usize) -> usize| -> Option<Span<u32>> {
+                (random(5) != 0).then(|| {
+                    let from = random(1 << 16) as u64;
+                    (copies[random(copies.len())].clone(), from, from + 1 + random(4096) as u64)
+                })
+            };
+            if pass % 40 == 0 {
+                for sweep in &mut sweeps {
+                    sweep.clear();
+                }
+                slots.clear();
+                look.extend((0..SLOTS).map(|slot| (slot, pick(&mut random))));
+            } else {
+                let part = pass % PARTS as u32;
+                for sweep in &mut sweeps {
+                    sweep.forget_part(part, PARTS as u32);
+                }
+                slots.retain(|slot, _| slot % PARTS as u32 != part);
+                for s in (0..SLOTS).filter(|s| s % PARTS as u32 == part) {
+                    if random(6) != 0 {
+                        look.push((s, pick(&mut random)));
+                    }
+                }
+                for _ in 0..random(40) {
+                    let s = random(SLOTS as usize) as u32;
+                    look.push((s, pick(&mut random)));
+                }
+            }
+            for (slot, range) in look {
+                for sweep in &mut sweeps {
+                    sweep.set(slot, range.clone());
+                }
+                match range {
+                    Some(r) => slots.insert(slot, r),
+                    None => slots.remove(&slot),
+                };
+            }
+            let want = oracle(&slots);
+            for sweep in &mut sweeps {
+                assert_eq!(spans(sweep), want, "pass {pass}");
+            }
+            // Also verify `get` and `slots_where` match between backends.
+            let target_copy = copy_key(&copies[pass as usize % copies.len()]);
+            assert_eq!(
+                sweeps[0].slots_where(|c| copy_key(c) == target_copy),
+                sweeps[1].slots_where(|c| copy_key(c) == target_copy),
+            );
+        }
     }
 
     /// Round by round every slot is looked at again once, whatever was
@@ -2184,80 +2392,38 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
-        std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
-    let mut views = 0u32;
-    let mut last_key = 0usize;
-    let mut last_span = (0u64, 0u64);
-    let mut last_shadow: Option<&std::sync::Arc<crate::shadow::Shadow>> = None;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if key == last_key {
-            last_span.0 = last_span.0.min(*from);
-            last_span.1 = last_span.1.max(*to);
-            continue;
-        }
-        if let Some(prev) = last_shadow {
-            let span = spans.entry(last_key).or_insert_with(|| {
-                crate::shadow::heap_used(prev);
-                (prev.clone(), last_span.0, last_span.1)
-            });
-            span.1 = span.1.min(last_span.0);
-            span.2 = span.2.max(last_span.1);
-        }
-        last_key = key;
-        last_shadow = Some(shadow);
-        last_span = (*from, *to);
-    }
-    if let Some(prev) = last_shadow {
-        let span = spans.entry(last_key).or_insert_with(|| {
-            crate::shadow::heap_used(prev);
-            (prev.clone(), last_span.0, last_span.1)
-        });
-        span.1 = span.1.min(last_span.0);
-        span.2 = span.2.max(last_span.1);
-    }
-    let copies = spans.len();
-    *last_spans = copies;
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
-    // Memory that is not write-watched is copied whole by every refresh.
-    // It was once refreshed only every 120 frames (unmapped pages read
-    // one by one cost 14 GB a frame in run 11, before they were
-    // remembered): streamed geometry then drew from stale buffers, and
-    // the garbage ended runs (the card stopped answering 14-90 frames
-    // into the opening cutscene; with every frame it ran on). The pass
-    // costs some 30 ms a frame this way.
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let every = *EVERY.get_or_init(|| {
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
-    if every > 1 {
-        let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
-        for (_, (shadow, from, to)) in spans {
-            if shadow.unwatched() {
-                let id = shadow.id();
-                if let Some(&(last, low, high)) = unwatched.get(&id)
-                    && frame >= last && frame - last < every && low <= from && to <= high
-                {
-                    next_unwatched.insert(id, (last, low, high));
-                    continue;
-                }
-                next_unwatched.insert(id, (frame, from, to));
-            }
-            let end = to.min(from + shadow.left(from));
-            found.push((shadow, from, end));
-        }
-        *unwatched = next_unwatched;
+    let mut found = Vec::with_capacity(*last_spans);
+    let mut bytes = 0u64;
+    let mut next_unwatched = if every > 1 {
+        std::collections::HashMap::with_capacity(unwatched.len())
     } else {
-        if !unwatched.is_empty() {
-            unwatched.clear();
+        std::collections::HashMap::new()
+    };
+    let (copies, views) = ranges.each_span(*last_spans, |(shadow, from, to)| {
+        crate::shadow::heap_used(shadow);
+        bytes += *to - *from;
+        if every > 1 && shadow.unwatched() {
+            let id = shadow.id();
+            if let Some(&(last, low, high)) = unwatched.get(&id)
+                && frame >= last && frame - last < every && low <= *from && *to <= high
+            {
+                next_unwatched.insert(id, (last, low, high));
+                return;
+            }
+            next_unwatched.insert(id, (frame, *from, *to));
         }
-        for (_, (shadow, from, to)) in spans {
-            let end = to.min(from + shadow.left(from));
-            found.push((shadow, from, end));
-        }
+        let end = (*to).min(*from + shadow.left(*from));
+        found.push((shadow.clone(), *from, end));
+    });
+    *last_spans = copies;
+    if every > 1 {
+        *unwatched = next_unwatched;
+    } else if !unwatched.is_empty() {
+        unwatched.clear();
     }
     drop(kept);
     #[cfg(feature = "diagnostics")]
@@ -5514,10 +5680,13 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, REFLECTIONS, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
+        if role == Role::Resolve && crate::ambient::wants_view() {
+            self.ambient_camera(t);
+        }
         // Which surfaces the miss program's rays are of (its first root
         // constant): water's reflections are left as they are (the depth
         // here is of what lies under it).
@@ -5584,6 +5753,8 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
+            Role::Reflect => REFLECTIONS,
+            Role::Alpha => ALPHA,
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -5764,7 +5935,7 @@ impl State {
                 })
             })
             .or_else(|| frame_depth(false)),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::Reflect | Role::Alpha => image,
         };
         // The rays' image alone, for a miss program whose tables hold no depth
         // of the picture (`crate::ambient::without_depth`).
@@ -5820,7 +5991,7 @@ impl State {
             return bound;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve | Role::Reflect) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // The miss program's image is of half the picture's size, its depth
         // (32-bit) of the whole.
@@ -5843,7 +6014,7 @@ impl State {
             }
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+        if of.Format.0 != format || !sizes || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             // The image is the rays', the depth found is not the picture's.
             if without_depth(&of, image) {
@@ -5879,6 +6050,40 @@ impl State {
             crate::ambient::note_miss(MissNote::Ran(layer));
         }
         ran
+    }
+
+    /// Reads the resolve pass's camera view constants (`crate::ambient::VIEW`)
+    /// for directional light memory (`VICTORY_AMBIENT_MEMORY`).
+    fn ambient_camera(&self, t: &crate::pipeline::Translated) {
+        let (slot, offset) = crate::ambient::VIEW;
+        if !t.used.iter().any(|u| {
+            u.kind == ResourceType::Srv && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+        }) {
+            once!("no camera for the stand-in's memory: the resolve reads no view constants there");
+            return;
+        }
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return;
+        };
+        let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else {
+            return;
+        };
+        let (address, len) = match &view {
+            View::Constant(address, size) => (*address, u64::from(*size)),
+            other => match crate::descriptor::host::buffer_range(other) {
+                Some(range) => range,
+                None => {
+                    once!("no camera for the stand-in's memory: the view constants are not a buffer");
+                    return;
+                }
+            },
+        };
+        let mut bytes = [0u8; 60];
+        if len < 60 || !crate::host::read_into(address as *const u8, &mut bytes) {
+            once!(len, "no camera for the stand-in's memory: its view constants not read");
+            return;
+        }
+        crate::ambient::note_view(&bytes);
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -7722,9 +7927,17 @@ impl State {
         // the run before: the tables noted are another program's.)
         if kind == DISPATCH
             && !joined
-            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && let Some(
+                role @ (crate::ambient::Role::Miss
+                | crate::ambient::Role::Reflect
+                | crate::ambient::Role::Alpha),
+            ) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on(role)
         {
+            if matches!(role, crate::ambient::Role::Reflect | crate::ambient::Role::Alpha) {
+                static SAID_INDIRECT: std::sync::Once = std::sync::Once::new();
+                SAID_INDIRECT.call_once(|| tracing::info!(?role, "a stand-in's program is dispatched indirectly: the guard follows it there"));
+            }
             unsettle_indirect(list);
             if self.ambient(list, p, role) {
                 self.host_pipeline = 0;
