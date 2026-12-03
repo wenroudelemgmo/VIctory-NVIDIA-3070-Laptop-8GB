@@ -390,6 +390,24 @@ impl PageEpochs {
         leaf[page & (Self::L2_LEN - 1)].store(now, Release);
     }
 
+    fn page_epoch(&self, page: usize) -> u64 {
+        use std::sync::atomic::Ordering::Acquire;
+        let l0 = page >> Self::L0_SHIFT;
+        let mid_ptr = self.0[l0].load(Acquire);
+        if mid_ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: non-null and permanently allocated.
+        let mid = unsafe { &*mid_ptr };
+        let leaf_ptr = mid[(page >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
+        if leaf_ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: non-null and permanently allocated.
+        let leaf = unsafe { &*leaf_ptr };
+        leaf[page & (Self::L2_LEN - 1)].load(Acquire)
+    }
+
     fn all_within(
         &self,
         first: usize,
@@ -398,33 +416,38 @@ impl PageEpochs {
         ranged: u64,
         all_copied: bool,
     ) -> bool {
+        self.all_within_with(first, last, taken, || ranged, all_copied)
+    }
+
+    fn all_within_with(
+        &self,
+        first: usize,
+        last: usize,
+        taken: &[std::sync::atomic::AtomicU64],
+        ranged: impl FnOnce() -> u64,
+        all_copied: bool,
+    ) -> bool {
         use std::sync::atomic::Ordering::Acquire;
         if last > Self::MAX_PAGES {
             return false;
         }
         // Ultra-common fast path (~95% of buffers): single 64 KiB page.
         if last == first + 1 {
-            let t = taken[0].load(Acquire).max(ranged);
-            if t == 0 {
-                return false;
+            let t0 = taken[0].load(Acquire);
+            if t0 != 0 {
+                let w = self.page_epoch(first);
+                return w <= t0 || {
+                    let r = ranged();
+                    r != 0 && w <= r
+                };
             }
-            let l0 = first >> Self::L0_SHIFT;
-            let mid_ptr = self.0[l0].load(Acquire);
-            if mid_ptr.is_null() {
-                return true;
-            }
-            // SAFETY: non-null and permanently allocated.
-            let mid = unsafe { &*mid_ptr };
-            let leaf_ptr = mid[(first >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
-            if leaf_ptr.is_null() {
-                return true;
-            }
-            // SAFETY: non-null and permanently allocated.
-            let leaf = unsafe { &*leaf_ptr };
-            let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
-            return w <= t;
+            let r = ranged();
+            return r != 0 && self.page_epoch(first) <= r;
         }
-        if !all_copied && ranged == 0 && taken.iter().any(|at| at.load(Acquire) == 0) {
+        let mut ranged_fn = Some(ranged);
+        let mut cached_ranged: Option<u64> = None;
+        let mut get_ranged = || *cached_ranged.get_or_insert_with(|| ranged_fn.take().map_or(0, |f| f()));
+        if !all_copied && taken.iter().any(|at| at.load(Acquire) == 0) && get_ranged() == 0 {
             return false;
         }
         let mut page = first;
@@ -451,8 +474,8 @@ impl PageEpochs {
                 while page < l1_end {
                     let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
                     if w != 0 {
-                        let t = taken[page - first].load(Acquire).max(ranged);
-                        if w > t {
+                        let t = taken[page - first].load(Acquire);
+                        if w > t && w > get_ranged() {
                             return false;
                         }
                     }
@@ -1883,7 +1906,7 @@ pub(crate) fn nothing_new_with(
     end: usize,
     base: usize,
     copied_at: &[std::sync::atomic::AtomicU64],
-    ranged: u64,
+    ranged: impl FnOnce() -> u64,
     all_copied: bool,
 ) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -1899,7 +1922,7 @@ pub(crate) fn nothing_new_with(
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
         return false;
     };
-    WRITTEN_EPOCHS.all_within(first, last, taken, ranged, all_copied)
+    WRITTEN_EPOCHS.all_within_with(first, last, taken, ranged, all_copied)
 }
 
 /// Cut a reference to the first and last pages its copy may still need.
@@ -1949,7 +1972,7 @@ pub(crate) fn nothing_new_single(
     end: usize,
     base: usize,
     copied_at: &[std::sync::atomic::AtomicU64],
-    ranged: u64,
+    ranged: impl FnOnce() -> u64,
     all_copied: bool,
 ) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -1965,7 +1988,7 @@ pub(crate) fn nothing_new_single(
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
         return false;
     };
-    WRITTEN_EPOCHS.all_within(first, last, taken, ranged, all_copied)
+    WRITTEN_EPOCHS.all_within_with(first, last, taken, ranged, all_copied)
 }
 
 /// [`nothing_new_all`]'s test of one range past the bits, `taken` cut to pages `first..last`.
@@ -7513,7 +7536,7 @@ mod tests {
         assert!(asked(start + PAGE, start + 2 * PAGE).is_some());
         // A copy that took its pages at `first` holds all of it.
         let at_first = [first; 4].map(std::sync::atomic::AtomicU64::new);
-        assert!(nothing_new_single(start, start + len, start / PAGE, &at_first, 0, false));
+        assert!(nothing_new_single(start, start + len, start / PAGE, &at_first, || 0, false));
 
         // Bytes 0x1100..0x2100 of the second page: its parts 1 and 2.
         owner_wrote(start + PAGE + 0x1100, 0x1000);
@@ -7523,9 +7546,9 @@ mod tests {
         assert_eq!(page, start / PAGE + 1);
         assert!(first < write && write < second);
         assert_eq!(parts_written(&[(page, first)]), [0b110]);
-        assert!(!nothing_new_single(start, start + len, start / PAGE, &at_first, 0, false));
+        assert!(!nothing_new_single(start, start + len, start / PAGE, &at_first, || 0, false));
         let at_second = [second; 4].map(std::sync::atomic::AtomicU64::new);
-        assert!(nothing_new_single(start, start + len, start / PAGE, &at_second, 0, false));
+        assert!(nothing_new_single(start, start + len, start / PAGE, &at_second, || 0, false));
 
         // A write across two pages is told of both; a range that is only
         // partly owned is not owned.

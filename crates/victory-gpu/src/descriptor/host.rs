@@ -110,8 +110,10 @@ impl Slots {
     }
 }
 
-/// The record each slot of a heap was last made from, and a lock for every
-/// few hundredth of the slots: whoever makes a slot holds its lock, and no
+#[repr(align(128))]
+struct MadeLock(Mutex<()>);
+
+/// The record each slot of a heap was last made from, and striped locks: whoever makes a slot holds its lock, and no
 /// other.
 ///
 /// One lock for the heap was what everything of a frame waited for once the
@@ -120,26 +122,36 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
-    locks: [Mutex<()>; Self::LOCKS],
+    locks: Box<[MadeLock]>,
+    bits: u32,
 }
 
 impl Made {
-    const LOCKS: usize = 512;
+    const LOCKS: u32 = 14;
 
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
-        Made { keys, locks: [const { Mutex::new(()) }; Self::LOCKS] }
+        let bits = count.next_power_of_two().trailing_zeros().clamp(6, Self::LOCKS);
+        let locks = (0..1usize << bits).map(|_| MadeLock(Mutex::new(()))).collect();
+        Made { keys, locks, bits }
     }
 
-    /// The lock slot `index` is made under. Neighbours have different ones.
+    /// Adjacent slots and threads stepping through separate parts of a heap
+    /// land on different locks. The locks sit 128 bytes apart because cores
+    /// can fetch cache lines in pairs.
+    fn stripe(&self, index: u32) -> &Mutex<()> {
+        let lock = index.wrapping_mul(0x9E37_79B1) >> (32 - self.bits);
+        &self.locks[lock as usize].0
+    }
+
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
+        self.stripe(index).lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// [`Made::lock`] if no other thread holds it now; `None` if one does.
     fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
-        match self.locks[index as usize % Self::LOCKS].try_lock() {
+        match self.stripe(index).try_lock() {
             Ok(guard) => Some(guard),
             Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => None,

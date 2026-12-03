@@ -15439,7 +15439,11 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard
             && !mesh
         {
-            if !(e.done && self.s.pixel) {
+            // A pixel program's colour exports before the last under the same guard as it (EXEC
+            // the kills left, `ir::without_kill_outs`): a lane outside it is not written, as it
+            // would not be by the last. (A lane outside one export's EXEC but inside a later
+            // one's would lose that one too: not what the title's compiler writes.)
+            if !(self.s.pixel && (e.done || super::kill_quads())) {
                 return Err("a conditional export");
             }
             let t = self.s.m.bool(true);

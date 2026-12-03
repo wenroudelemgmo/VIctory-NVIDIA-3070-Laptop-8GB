@@ -643,11 +643,9 @@ pub(crate) struct State {
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
-    /// Whether `targets` have already been transitioned to `RENDER_TARGET`
-    /// since the last `set_targets`, `synced`, or `reset`.
-    targets_synced: bool,
-    /// Last host state transitioned for `depth` (0 when invalidated).
-    last_depth_state: u32,
+    /// List state epoch and depth state last prepared for the bound targets.
+    prepared_targets_epoch: u64,
+    prepared_depth_state: u32,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// Whether the title has supplied a topology to restore after internal work.
@@ -671,8 +669,9 @@ pub(crate) struct State {
     /// them ([`batches`]).
     batch: Option<Batch>,
     batch_list_id: u64,
-    /// Last heap buffer registration in this host recording (recording id, stride table VA).
-    heap_buffers_done: std::cell::Cell<(u64, u64)>,
+    /// Bindless table addresses cached by recording id and bound heaps.
+    heap_buffers_cache: Option<(u64, [usize; 2], u64)>,
+    heap_strides_cache: Option<(u64, [usize; 2], u64)>,
     /// Nothing that writes through shaders, copies or clears was recorded
     /// in this host list since its last full wait ([`quiet_waits`]).
     quiet: bool,
@@ -2461,6 +2460,8 @@ impl State {
         }
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
+        self.heap_buffers_cache = None;
+        self.heap_strides_cache = None;
         self.graphics.clear();
         self.compute.clear();
         self.vertex = Default::default();
@@ -2468,8 +2469,7 @@ impl State {
         self.targets.clear();
         self.depth = 0;
         self.depth_state = 0;
-        self.targets_synced = false;
-        self.last_depth_state = 0;
+        self.prepared_targets_epoch = 0;
         self.topology = 0;
         self.topology_set = false;
         self.host_targets = None;
@@ -2507,6 +2507,8 @@ impl State {
         self.pipeline = pipeline as usize;
         self.sample_mask = None;
         self.heaps = [0; 2];
+        self.heap_buffers_cache = None;
+        self.heap_strides_cache = None;
         self.graphics.clear();
         self.compute.clear();
         self.vertex = Default::default();
@@ -2514,8 +2516,7 @@ impl State {
         self.targets.clear();
         self.depth = 0;
         self.depth_state = 0;
-        self.targets_synced = false;
-        self.last_depth_state = 0;
+        self.prepared_targets_epoch = 0;
         self.topology = 0;
         self.topology_set = false;
         self.host_targets = None;
@@ -2597,6 +2598,9 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        // A new heap can reuse the guest address of a released one.
+        self.heap_buffers_cache = None;
+        self.heap_strides_cache = None;
         let was = std::mem::take(&mut self.heaps);
         for &h in heaps {
             if !h.is_null() {
@@ -2698,8 +2702,7 @@ impl State {
         let Some(host) = crate::host::host() else {
             return;
         };
-        self.targets_synced = false;
-        self.last_depth_state = 0;
+        self.prepared_targets_epoch = 0;
         self.targets.clear();
         let mut views = Few::<_, 8>::default();
         let mut keys = Few::<_, 8>::default();
@@ -2888,8 +2891,7 @@ impl State {
     /// Restore guest bindings after a list cut or an internal depth pass.
     /// The next draw or dispatch sets its pipeline, heaps and root arguments.
     pub(crate) fn replay(&mut self, list: &HostList) {
-        self.targets_synced = false;
-        self.last_depth_state = 0;
+        self.prepared_targets_epoch = 0;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -3257,21 +3259,8 @@ impl State {
             }
         }
         const RENDER_TARGET: u32 = 0x4;
-        if !self.targets_synced {
-            for &t in &self.targets {
-                crate::list::ensure_state(list, t as This, RENDER_TARGET);
-            }
-            self.targets_synced = true;
-        }
-        if self.depth != 0 {
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
-            // A view that writes neither plane keeps the texture readable:
-            // the depth read state, together with the shader read states
-            // if this draw's shaders read the same texture (the write state
-            // put it out of the state those views need, and a move to it
-            // and back for every such draw).
-            let state = if self.depth_state == DEPTH_READ {
+        let depth_wanted = if self.depth != 0 {
+            if self.depth_state == DEPTH_READ {
                 let (tested, read) = TESTED_DEPTH.get();
                 if read && tested == self.depth {
                     DEPTH_READ | SHADER_RESOURCE
@@ -3280,10 +3269,31 @@ impl State {
                 }
             } else {
                 DEPTH_WRITE
-            };
-            if state != self.last_depth_state {
-                crate::list::ensure_state(list, self.depth as This, state);
-                self.last_depth_state = state;
+            }
+        } else {
+            0
+        };
+        let state_epoch = list.state_epoch();
+        if self.prepared_targets_epoch != state_epoch || self.prepared_depth_state != depth_wanted {
+            let mut all_resolved = true;
+            for &t in &self.targets {
+                all_resolved &= crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            }
+            if self.depth != 0 {
+                // A depth texture shaders also write: what they wrote, first.
+                list.twin_use(self.depth as This, false, true);
+                // A view that writes neither plane keeps the texture readable:
+                // the depth read state, together with the shader read states
+                // if this draw's shaders read the same texture (the write state
+                // put it out of the state those views need, and a move to it
+                // and back for every such draw).
+                all_resolved &= crate::list::ensure_state(list, self.depth as This, depth_wanted);
+            }
+            if all_resolved {
+                self.prepared_targets_epoch = list.state_epoch();
+                self.prepared_depth_state = depth_wanted;
+            } else {
+                self.prepared_targets_epoch = 0;
             }
         }
         true
@@ -3946,7 +3956,14 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+    fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        let uid = list.use_id();
+        if let Some((cached_uid, cached_heaps, gpu)) = self.heap_buffers_cache
+            && cached_uid == uid
+            && cached_heaps == self.heaps
+        {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3955,10 +3972,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let use_id = list.use_id();
-        if self.heap_buffers_done.replace((use_id, gpu)) == (use_id, gpu) {
-            return Some(gpu);
-        }
+        self.heap_buffers_cache = Some((uid, self.heaps, gpu));
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
         if !list.first_use(gpu as usize | 1) {
@@ -4017,7 +4031,14 @@ impl State {
     /// The GPU address of the bound view heap's stride/kind table without
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
-    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+    fn heap_strides(&mut self, list: &HostList) -> Option<u64> {
+        let uid = list.use_id();
+        if let Some((cached_uid, cached_heaps, gpu)) = self.heap_strides_cache
+            && cached_uid == uid
+            && cached_heaps == self.heaps
+        {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -4032,6 +4053,7 @@ impl State {
         {
             list.keep(buffer);
         }
+        self.heap_strides_cache = Some((uid, self.heaps, gpu));
         Some(gpu)
     }
 
@@ -7510,8 +7532,7 @@ impl State {
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
-        self.targets_synced = false;
-        self.last_depth_state = 0;
+        self.prepared_targets_epoch = 0;
         if self.batch.as_ref().is_some_and(|b| b.wrote && (batches() != 3 || b.anywhere)) {
             self.batch = None;
         }
@@ -9643,8 +9664,10 @@ mod tests {
             state.targets.push(1);
             state.depth = 1;
             state.depth_state = 0x10;
-            state.targets_synced = true;
-            state.last_depth_state = 0x10;
+            state.prepared_targets_epoch = host_list.state_epoch();
+            state.prepared_depth_state = 0x10;
+            state.heap_buffers_cache = Some((host_list.use_id(), state.heaps, 0x300));
+            state.heap_strides_cache = state.heap_buffers_cache;
             state.set_topology(host_list, 4);
             state.set_viewports(
                 host_list,
@@ -9689,8 +9712,9 @@ mod tests {
             assert!(state.targets.is_empty());
             assert_eq!(state.depth, 0);
             assert_eq!(state.depth_state, 0);
-            assert!(!state.targets_synced);
-            assert_eq!(state.last_depth_state, 0);
+            assert_eq!(state.prepared_targets_epoch, 0);
+            assert_eq!(state.heap_buffers_cache, None);
+            assert_eq!(state.heap_strides_cache, None);
             assert_eq!(state.topology, 0);
             assert!(!state.topology_set);
             assert!(state.host_targets.is_none());

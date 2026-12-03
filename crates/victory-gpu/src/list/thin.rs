@@ -558,9 +558,11 @@ fn start() {
                     }
                 };
                 crate::timeline::point("recording dequeued", std::sync::Arc::as_ptr(&recording) as u64);
+                let _retire = crate::host::RetireScope::begin();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
+                drop(recording);
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {

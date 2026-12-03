@@ -807,7 +807,7 @@ fn frame_of_refreshes() {
     println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
 }
 
-/// Snapshot-backed `Shadow::nothing_new_with`, `sift_spans`, and large
+/// Snapshot-backed `Shadow::nothing_new_with`, `Batch::filter_unchanged`, and large
 /// `Batch::flush` (`> 256` chunked path) agree with `Shadow::nothing_new`
 /// across mixed watched, guarded, dirty, partial-page (`ranged`),
 /// never-updated, and empty-clamped buffers, while reusing `Batch`
@@ -893,8 +893,9 @@ fn chunked_nothing_new_with_matches_individual() {
         entries.iter().map(|(s, from, to)| s.nothing_new_with(&ahead_snap, *from, *to - *from)).collect();
     assert_eq!(with_snap, expected, "nothing_new_with diverged from Shadow::nothing_new");
 
-    // Verify `sift_spans` keeps the exact same dirty subset in order.
-    let sifted = super::sift_spans(entries.clone(), &ahead_snap);
+    // Verify the pre-filter keeps the exact same dirty subset in order.
+    let mut sifted = entries.clone();
+    Batch::filter_unchanged(&mut ahead_snap, &mut sifted);
     let kept_ptrs: Vec<usize> = sifted.iter().map(|e| Arc::as_ptr(&e.0) as usize).collect();
     let expected_dirty_ptrs: Vec<usize> = entries
         .iter()
@@ -1139,4 +1140,133 @@ fn frame_of_refresh_front() {
         best_ms,
         clean_sum_ms / measured,
     );
+}
+
+#[test]
+fn batch_prefilter_beyond_few_skips_clean_and_retains_dirty_unwatched_pending_ranged() {
+    const CLEAN: usize = 257; // Above both the source and fork thresholds.
+    let clean_region = title(CLEAN * PAGE, true);
+    let mut clean = Vec::with_capacity(CLEAN);
+    for i in 0..CLEAN {
+        let addr = clean_region + i * PAGE;
+        let data = memory(PAGE);
+        let shadow = Shadow::unbacked(addr as u64, data, PAGE as u64, false);
+        shadow.update(addr, PAGE);
+        // Poison byte 0 in copy only (without writing title memory) so any redundant copy overwrites it.
+        // SAFETY: dedicated `data` buffer of `PAGE` bytes.
+        unsafe { *data = 0xAA };
+        clean.push((shadow, addr, data));
+    }
+
+    // 1) Dirty guarded-view shadow (written after initial update).
+    let dirty_reg = title(2 * PAGE, true);
+    let dirty_data = memory(2 * PAGE);
+    let dirty_shadow = Shadow::unbacked(dirty_reg as u64, dirty_data, (2 * PAGE) as u64, false);
+    dirty_shadow.update(dirty_reg, 2 * PAGE);
+    // SAFETY: dedicated view allocation.
+    unsafe { (dirty_reg as *mut u8).write_volatile(0x5A) };
+
+    // 2) Unwatched shadow (plain allocation without write-watch).
+    let unwatched_reg = memory(2 * PAGE) as usize;
+    let unwatched_data = memory(2 * PAGE);
+    let unwatched_shadow = Shadow::unbacked(unwatched_reg as u64, unwatched_data, (2 * PAGE) as u64, false);
+    unwatched_shadow.update(unwatched_reg, 2 * PAGE);
+    assert!(unwatched_shadow.unwatched());
+    // SAFETY: dedicated allocation.
+    unsafe { (unwatched_reg as *mut u8).write_volatile(0x7C) };
+
+    // 3) Pending shadow with pending write on page 0 and uncopied gap on page 1.
+    let pending_reg = title(2 * PAGE, true);
+    let pending_data = memory(2 * PAGE);
+    let pending_shadow = Shadow::unbacked(pending_reg as u64, pending_data, (2 * PAGE) as u64, false);
+    // SAFETY: dedicated view allocation.
+    unsafe { ((pending_reg + PAGE) as *mut u8).write_volatile(0x8D) };
+    pending_shadow.writing(pending_reg, PAGE);
+
+    // 4) Partial-page `ranged_seq`-changed shadow: page 0 is partial (`copied[0] == 0`); writing inside
+    // `[512, PAGE)` and updating a non-overlapping subrange `[100, 356)` advances `ranged_seq` to a
+    // narrower `ranged[0]` while `ranged[1]` remains older than the write.
+    let ranged_reg = title(3 * PAGE, true);
+    let ranged_data = memory(3 * PAGE);
+    let ranged_shadow = Shadow::unbacked(ranged_reg as u64, ranged_data, (3 * PAGE) as u64, false);
+    ranged_shadow.update(ranged_reg + 512, 2 * PAGE);
+    // SAFETY: dedicated view allocation.
+    unsafe { ((ranged_reg + 512) as *mut u8).write_volatile(0x9E) };
+    ranged_shadow.update(ranged_reg + 100, 256);
+
+    // Verify the pre-filter drops the clean spans and retains the four dirty or uncertain cases.
+    let mut spans: Vec<(Arc<Shadow>, usize, usize)> = clean
+        .iter()
+        .map(|(s, addr, _)| (s.clone(), *addr, *addr + PAGE))
+        .chain([
+            (dirty_shadow.clone(), dirty_reg, dirty_reg + 2 * PAGE),
+            (unwatched_shadow.clone(), unwatched_reg, unwatched_reg + 2 * PAGE),
+            (pending_shadow.clone(), pending_reg, pending_reg + 2 * PAGE),
+            (ranged_shadow.clone(), ranged_reg + 512, ranged_reg + 512 + 2 * PAGE),
+        ])
+        .collect();
+    assert_eq!(spans.len(), CLEAN + 4);
+    let mut ahead_snap = Vec::new();
+    let skipped = Batch::filter_unchanged(&mut ahead_snap, &mut spans);
+    assert_eq!(skipped, CLEAN);
+    assert_eq!(spans.len(), 4);
+    assert!(spans.iter().any(|(s, ..)| Arc::ptr_eq(s, &dirty_shadow)));
+    assert!(spans.iter().any(|(s, ..)| Arc::ptr_eq(s, &unwatched_shadow)));
+    assert!(spans.iter().any(|(s, ..)| Arc::ptr_eq(s, &pending_shadow)));
+    assert!(spans.iter().any(|(s, ..)| Arc::ptr_eq(s, &ranged_shadow)));
+
+    // The flush leaves clean sentinels intact and updates the retained spans.
+    let mut batch = Batch::default();
+    for (s, addr, _) in &clean {
+        batch.add(s, *addr, PAGE);
+    }
+    batch.add(&dirty_shadow, dirty_reg, 2 * PAGE);
+    batch.add(&unwatched_shadow, unwatched_reg, 2 * PAGE);
+    batch.add(&pending_shadow, pending_reg, 2 * PAGE);
+    batch.add(&ranged_shadow, ranged_reg + 512, 2 * PAGE);
+    batch.flush();
+
+    for (i, &(_, _, data)) in clean.iter().enumerate() {
+        // SAFETY: `data` has `PAGE` bytes.
+        assert_eq!(unsafe { *data }, 0xAA, "clean span {i} should be skipped before worker dispatch");
+    }
+    // SAFETY: dedicated `data` buffers.
+    unsafe {
+        assert_eq!(*dirty_data, 0x5A);
+        assert_eq!(*unwatched_data, 0x7C);
+        assert_eq!(*pending_data, 0x00, "pending page 0 must stay untouched");
+        assert_eq!(*pending_data.add(PAGE), 0x8D, "free gap page 1 must update");
+        assert_eq!(*ranged_data.add(512), 0x9E, "ranged_seq-changed span must update");
+    }
+
+    // Exercise the front refresh after its spans have been collected.
+    // SAFETY: dedicated view/copy allocations.
+    unsafe {
+        (dirty_reg as *mut u8).write_volatile(0x6B);
+        (unwatched_reg as *mut u8).write_volatile(0x8E);
+        ((pending_reg + PAGE) as *mut u8).write_volatile(0xAF);
+        ((ranged_reg + 512) as *mut u8).write_volatile(0xC1);
+    }
+    ranged_shadow.update(ranged_reg + 100, 256);
+
+    let mut front_batch = Batch::default();
+    let entries = clean.iter().map(|(s, addr, _)| (s.clone(), *addr, *addr + PAGE)).chain(spans);
+    for (shadow, from, to) in entries {
+        let key = Arc::as_ptr(&shadow) as usize;
+        front_batch.spans_at.insert(key, front_batch.spans.len());
+        front_batch.spans.push((shadow, from, to));
+        front_batch.front_spans.push((key, from, to));
+    }
+    front_batch.refresh_front_spans::<()>(&mut [], |_| 0, &|_| {});
+    for (i, &(_, _, data)) in clean.iter().enumerate() {
+        // SAFETY: `data` has `PAGE` bytes.
+        assert_eq!(unsafe { *data }, 0xAA, "refresh_front skipped clean span {i}");
+    }
+    // SAFETY: dedicated `data` buffers.
+    unsafe {
+        assert_eq!(*dirty_data, 0x6B);
+        assert_eq!(*unwatched_data, 0x8E);
+        assert_eq!(*pending_data.add(PAGE), 0xAF);
+        assert_eq!(*ranged_data.add(512), 0xC1);
+    }
 }

@@ -713,7 +713,7 @@ fn translate_programs(
 ) {
     for p in programs {
         t.programs += 1;
-        match victory_shader::spill::build(&p) {
+        match victory_shader::spill::build(&p).map(|q| victory_shader::emit::pixel_form(q, p.stage)) {
             Ok(program) => {
                 t.translated += 1;
                 t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
