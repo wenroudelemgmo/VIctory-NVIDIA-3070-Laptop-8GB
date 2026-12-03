@@ -191,14 +191,15 @@ pub(super) fn drain_retired_uavs(finished: u64) {
 }
 
 /// Pure VRAM pressure classification (`(high, critical)`) for [`UAV_SPARE`] trimming;
-/// `<= 8 GiB` GPUs trigger earlier (`82%` / `88%`) to preserve local headroom.
+/// `<= 8 GiB` GPUs trigger at `88%` / `93%` so healthy ~85% steady-state usage
+/// avoids 1 Hz trim/refill thrashing while still preserving local headroom.
 pub(super) fn uav_usage_state(budget: u64, used: u64) -> (bool, bool) {
     if budget == 0 {
         return (false, false);
     }
     let pct = u128::from(used) * 100 / u128::from(budget);
     if (budget >> 20) <= 7_500 {
-        (pct >= 82, pct >= 88)
+        (pct >= 88, pct >= 93)
     } else {
         (pct >= 88, pct >= 95)
     }
@@ -724,9 +725,9 @@ mod tests {
         assert_eq!(uav_warm_floor_for(Some(6073 * MIB)), 8 << 20);
         assert_eq!(uav_warm_floor_for(Some(16 * GIB)), UAV_SPARE_WARM_FLOOR);
 
-        assert_eq!(uav_usage_state(6000 * MIB, 4900 * MIB), (false, false));
-        assert_eq!(uav_usage_state(6000 * MIB, 4920 * MIB), (true, false));
-        assert_eq!(uav_usage_state(6000 * MIB, 5280 * MIB), (true, true));
+        assert_eq!(uav_usage_state(6000 * MIB, 5200 * MIB), (false, false));
+        assert_eq!(uav_usage_state(6000 * MIB, 5280 * MIB), (true, false));
+        assert_eq!(uav_usage_state(6000 * MIB, 5580 * MIB), (true, true));
         assert_eq!(uav_usage_state(16 * GIB, (16 * GIB * 82) / 100), (false, false));
         assert_eq!(uav_usage_state(16 * GIB, (16 * GIB * 88).div_ceil(100)), (true, false));
         assert_eq!(uav_usage_state(16 * GIB, (16 * GIB * 95).div_ceil(100)), (true, true));

@@ -155,7 +155,7 @@ fn trim_idle<T>(pool: &Mutex<Vec<T>>, keep: usize) {
 /// Release unissued buffers where their memory is needed by the texture pool.
 pub(crate) fn trim_buffer_pools(host_pressure: bool, video: Option<[u64; 4]>) {
     let small_card_pressure = video.is_some_and(|[budget, used, ..]| {
-        budget > 0 && budget <= (7500 << 20) && used.saturating_mul(100) >= budget.saturating_mul(82)
+        budget > 0 && budget <= (7500 << 20) && used.saturating_mul(100) >= budget.saturating_mul(88)
     });
     if host_pressure {
         trim_idle(&SHARED, 0);

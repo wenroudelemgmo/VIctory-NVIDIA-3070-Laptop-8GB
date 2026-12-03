@@ -779,9 +779,8 @@ impl State {
     }
 
     fn release_dynamic_slots(&mut self) {
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n, true);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+        self.dynamic.clear();
     }
 
     /// The list's submission has run (submissions are waited for): the

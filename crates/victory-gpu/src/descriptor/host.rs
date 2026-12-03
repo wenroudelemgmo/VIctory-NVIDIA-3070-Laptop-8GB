@@ -6015,9 +6015,7 @@ impl HostHeap {
         }
         // Use the normal submission retirement path with the slot locks
         // and allocator lock released.
-        for resource in retired {
-            crate::host::retire_resource(resource);
-        }
+        crate::host::retire_resources(retired);
     }
 
     /// Takes the resources the taken dynamic slots `at..at + n` keep into
@@ -6062,9 +6060,7 @@ impl HostHeap {
             }
             self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
         }
-        for resource in retired {
-            crate::host::retire_resource(resource);
-        }
+        crate::host::retire_resources(retired);
     }
 
     /// Number of currently free dynamic slots (for tests).
