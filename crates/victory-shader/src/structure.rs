@@ -1360,7 +1360,9 @@ impl<'a> Lanes<'a> {
                     }
                     if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
                         self.scc_lane.insert(scc, m);
-                        if exec.is_some_and(|e| self.b.implies(m, e)) {
+                        if r.exec.is_some_and(|(_, em)| em == m)
+                            || exec.is_some_and(|e| self.b.implies(m, e))
+                        {
                             self.scc_within_exec.insert(scc);
                         }
                     }

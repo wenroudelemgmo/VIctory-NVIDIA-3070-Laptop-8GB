@@ -2310,7 +2310,7 @@ pub(crate) struct HostList {
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
-    coming: Mutex<Vec<(usize, std::sync::Arc<aside::Sweeps>)>>,
+    coming: Mutex<Vec<(usize, std::sync::Arc<aside::Coming>)>>,
 
     /// Another number each time something changes that what a draw reads
     /// depends on ([`HostList::changed_something`]); no two lists have the
@@ -4829,6 +4829,10 @@ impl Drop for Deferred {
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
 }
+
+/// Recording state extracted from a completed [`HostList`] for batched retirement.
+#[allow(dead_code)]
+pub(crate) struct RetiredRecording(Deferred, Scratch, Scratch);
 
 /// Whether a queue's submissions go to the card without a wait for each
 /// (`VICTORY_LATE_WAIT=1` to `3`; stage 3 by default wherever the relay is on, which it is unless `VICTORY_RELAY=0`, [`late_stage`]; off in the timing run, which
@@ -11579,35 +11583,37 @@ impl HostList {
     }
 
     /// Marks where the recording first needs the heap's buffer descriptors.
-    pub(crate) fn refreshes_coming(&self, sweeps: &std::sync::Arc<aside::Sweeps>) {
+    pub(crate) fn refreshes_coming(&self, pass: std::sync::Arc<aside::Coming>) {
         let at = self.deferred().steps().len();
-        self.coming.lock().unwrap_or_else(|e| e.into_inner()).push((at, sweeps.clone()));
+        self.coming.lock().unwrap_or_else(|e| e.into_inner()).push((at, pass));
     }
 
     fn wait_coming(&self) {
-        for (_, sweeps) in &*self.coming.lock().unwrap_or_else(|e| e.into_inner()) {
-            if let Some(pass) = sweeps.newest() {
-                pass.wait();
-            }
+        let passes: Vec<std::sync::Arc<aside::Coming>> = self
+            .coming
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, pass)| pass.clone())
+            .collect();
+        for pass in passes {
+            pass.wait();
         }
     }
 
     fn discard_coming(&self) {
         let coming = std::mem::take(&mut *self.coming.lock().unwrap_or_else(|e| e.into_inner()));
-        for (_, sweeps) in coming {
-            if let Some(pass) = sweeps.newest() {
-                pass.wait();
-            }
+        for (_, pass) in coming {
+            pass.wait();
         }
     }
 
-    /// With the submission lock held, give the newest pass to the first
+    /// With the submission lock held, give this frame's pass to the first
     /// list that uses it, before planning any refreshes of that submission.
     fn take_coming(&self) {
         let coming = std::mem::take(&mut *self.coming.lock().unwrap_or_else(|e| e.into_inner()));
         let mut inserted = 0;
-        for (at, sweeps) in coming {
-            let Some(pass) = sweeps.newest() else { continue };
+        for (at, pass) in coming {
             let found = pass.take();
             if found.is_empty() {
                 continue;
@@ -11712,9 +11718,9 @@ impl HostList {
     }
 
     /// The fence has completed, so the command allocator can be reset.
-    /// Keep the old recording's uploads, scratch and resource owners for
-    /// the normal retirement lag, independently of the allocator.
-    pub(crate) fn retire_recording(&self) {
+    /// Extracts the old recording's uploads, scratch and resource owners so
+    /// `list::recycle` can batch-retire them for the normal retirement lag.
+    pub(crate) fn take_recording(&self) -> RetiredRecording {
         self.recycle_read_backs();
         let deferred = std::mem::take(&mut *self.deferred());
         let scratch = std::mem::take(&mut *self.scratch.lock().unwrap_or_else(|e| e.into_inner()));
@@ -11722,7 +11728,7 @@ impl HostList {
             &mut *self.shared_scratch.lock().unwrap_or_else(|e| e.into_inner()),
             Scratch::shared(),
         );
-        retire((deferred, scratch, shared));
+        RetiredRecording(deferred, scratch, shared)
     }
 
     /// Returns this list's read-back buffers straight to the pool. Call only

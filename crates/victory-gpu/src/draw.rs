@@ -3978,7 +3978,7 @@ impl State {
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
-            let began = host.buffer_pass.start(frame, move || {
+            let (began, pass) = host.buffer_pass.for_frame(frame, move || {
                 crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
@@ -3988,8 +3988,8 @@ impl State {
                     .unwrap_or_default()
             });
             // A list can reach the submission queue before the one that
-            // started this pass. Give every dependent list its own anchor.
-            list.refreshes_coming(&host.buffer_pass);
+            // started this pass. Give every dependent list this frame's ticket.
+            list.refreshes_coming(pass);
             if !began {
                 return Some(gpu);
             }

@@ -5974,12 +5974,14 @@ impl<'a> Lower<'a> {
         let local = self.x.p.blocks[b].insts.last()
             .and_then(|last| last.read(Reg::S(crate::ir::VCC)))
             .is_some_and(|lo| st.active.contains(&lo) && self.def_block.get(&lo).copied() == Some(b));
-        if !outside && local {
+        let divergent = !all_lane_blocks(st)
+            .is_some_and(|all| all.get(b).copied().unwrap_or(false))
+            || !self.all_lanes(b);
+        if !outside && (local || !divergent) {
             return false;
         }
         // A converged vote can read full VCC even when EXEC does not contain it.
-        !wide || !all_lane_blocks(st).is_some_and(|all| all.get(b).copied().unwrap_or(false))
-            || !self.all_lanes(b)
+        !wide || divergent
     }
 
     fn reduction_overlap(&mut self, limit: Value, upper: bool) -> Result<V, Why> {

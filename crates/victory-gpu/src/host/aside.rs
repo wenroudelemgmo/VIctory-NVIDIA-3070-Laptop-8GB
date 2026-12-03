@@ -57,17 +57,24 @@ impl Coming {
 pub(crate) struct Sweeps(Mutex<Option<(u64, std::sync::Arc<Coming>)>>);
 
 impl Sweeps {
-    pub(crate) fn start(&self, frame: u64, work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> bool {
+    /// Returns `(started, pass)` for `frame`: starts `work` if no pass for
+    /// `frame` (or newer) has begun yet, and returns the exact `Arc<Coming>`
+    /// ticket so every list recorded in `frame` waits on and claims from its
+    /// own frame's pass (never stalling under `submitted` on a later frame).
+    pub(crate) fn for_frame(
+        &self,
+        frame: u64,
+        work: impl FnOnce() -> Vec<Refresh> + Send + 'static,
+    ) -> (bool, std::sync::Arc<Coming>) {
         let mut newest = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if newest.as_ref().is_some_and(|(started, _)| *started >= frame) {
-            return false;
+        if let Some((started, pass)) = newest.as_ref()
+            && *started >= frame
+        {
+            return (false, pass.clone());
         }
-        *newest = Some((frame, begin(work)));
-        true
-    }
-
-    pub(crate) fn newest(&self) -> Option<std::sync::Arc<Coming>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, pass)| pass.clone())
+        let pass = begin(work);
+        *newest = Some((frame, pass.clone()));
+        (true, pass)
     }
 }
 
@@ -139,19 +146,23 @@ mod tests {
     #[test]
     fn the_newest_pass_wins_even_while_it_is_running() {
         let sweeps = Sweeps::default();
-        assert!(sweeps.start(1, Vec::new));
-        let previous = sweeps.newest().unwrap();
+        let (started, previous) = sweeps.for_frame(1, Vec::new);
+        assert!(started);
         previous.wait();
         let (go, wait) = std::sync::mpsc::channel::<()>();
-        assert!(sweeps.start(2, move || {
+        let (started, newest) = sweeps.for_frame(2, move || {
             let _ = wait.recv();
             Vec::new()
-        }));
-        let newest = sweeps.newest().unwrap();
+        });
+        assert!(started);
         assert!(!std::sync::Arc::ptr_eq(&previous, &newest));
         assert!(newest.0.lock().unwrap().is_none());
-        assert!(!sweeps.start(2, Vec::new));
-        assert!(!sweeps.start(1, Vec::new));
+        let (again, same_two) = sweeps.for_frame(2, Vec::new);
+        assert!(!again);
+        assert!(std::sync::Arc::ptr_eq(&newest, &same_two));
+        let (older, still_two) = sweeps.for_frame(1, Vec::new);
+        assert!(!older);
+        assert!(std::sync::Arc::ptr_eq(&newest, &still_two));
         go.send(()).unwrap();
         assert!(newest.take().is_empty());
         assert!(newest.take().is_empty());

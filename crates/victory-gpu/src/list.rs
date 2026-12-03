@@ -310,23 +310,21 @@ impl Detached {
         &self.host
     }
 
-    /// With no retirement lag, gives back dynamic slots as soon as the fence completes.
+    /// Releases only dynamic descriptor slots once the host fence completes.
     pub(crate) fn release_landed_slots(&mut self) {
-        if crate::host::bury_lag() == 0 {
-            self._state.release_landed_slots();
-        }
+        self._state.release_landed_slots();
     }
 
+    /// Releases this list's dynamic descriptor slots once its GPU submission
+    /// has completed, retiring any backing D3D12 resources through `bury_lag`
+    /// while returning the free slot indices immediately so tables never starve.
     pub(crate) fn release_tables(&mut self) {
-        if crate::host::bury_lag() == 0 {
-            self._state.tables_done(true);
-        }
+        self._state.tables_done(true);
     }
 
+    /// Returns reusable scratch chunks once the GPU submission has landed.
     pub(crate) fn release_scratch(&self) {
-        if crate::host::bury_lag() == 0 {
-            self.host.release_scratch();
-        }
+        self.host.release_scratch();
     }
 }
 
@@ -503,17 +501,42 @@ fn return_idle_host(host: crate::host::HostList) {
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     let lag = crate::host::bury_lag() > 0;
+    if !pools() {
+        let mut retired = if lag { Vec::with_capacity(lists.len()) } else { Vec::new() };
+        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+            if ran.contains(&i) {
+                host.recycle_read_backs();
+            }
+            if lag {
+                retired.push((_uploads, _state));
+            }
+            drop(host);
+        }
+        if !retired.is_empty() {
+            crate::host::retire(retired);
+        }
+        return;
+    }
+    let mut retired = if lag { Vec::with_capacity(lists.len()) } else { Vec::new() };
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         if !ran.contains(&i) {
+            if lag {
+                retired.push((None, _uploads, _state));
+            }
             continue;
         }
         if lag {
-            host.retire_recording();
-            crate::host::retire((_uploads, _state));
+            // Batch retired recording/upload/state drops into one `retire()`
+            // call per `recycle()` so the allocator recycles immediately
+            // without locking the graveyard mutex per list.
+            retired.push((Some(host.take_recording()), _uploads, _state));
         } else {
             drop((_uploads, _state));
         }
         return_idle_host(host);
+    }
+    if !retired.is_empty() {
+        crate::host::retire(retired);
     }
 }
 
