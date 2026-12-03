@@ -56,6 +56,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows_sys::Win32::System::Memory as mem;
 
 use crate::inplace::{Placed, cover, native_stretch};
 
@@ -122,7 +123,9 @@ struct Region {
     heap: ID3D12Heap,
     /// Our own view of the stretch; the heap was opened on it and every placed buffer keeps it
     /// alive, so the title's own views of the same pages stay free to change.
-    view: std::sync::Arc<crate::inplace::SectionView>,
+    view: Option<std::sync::Arc<crate::inplace::SectionView>>,
+    l0: bool,
+    _whole: Option<ID3D12Resource>,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -210,10 +213,16 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
         }
     };
     let region = &regions[i];
-    let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
+    let offset = at - region.start;
+    let buffer = if region.l0 {
+        place_l0(device, &region.heap, offset, end - at)
+    } else {
+        crate::inplace::place(device, &region.heap, offset, end - at)
+    }
+    .map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, keep: Some(region.view.clone()) })
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, keep: region.view.clone() })
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
@@ -259,7 +268,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
                 view = format_args!("{:#x}", view.base()),
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
-            Ok(Region { start: first, end: first + bytes, section, heap, view })
+            Ok(Region { start: first, end: first + bytes, section, heap, view: Some(view), l0: false, _whole: None })
         }
         Err(e) => Err((5, format!("refused by the host: {e}"))),
     }
@@ -272,6 +281,441 @@ fn bounds(regions: &[Region]) {
     BOUNDS[1].store(hi, Ordering::Relaxed);
 }
 
+/// A buffer of `size` bytes at `offset` of a driver L0 heap ([`port_l0_make`]),
+/// which shaders may read and write: as [`crate::inplace::place`], without
+/// the cross-adapter flag (the heap is not shared).
+fn place_l0(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64) -> windows::core::Result<ID3D12Resource> {
+    let mut placed: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation in a live heap.
+    unsafe { device.CreatePlacedResource(heap, offset, &l0_buffer_desc(size), D3D12_RESOURCE_STATE_COMMON, None, &mut placed)? };
+    placed.ok_or_else(windows::core::Error::empty)
+}
+
+fn l0_buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    }
+}
+
+fn l0_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_PORT_CONSTANTS").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_PORT_L0").is_some_and(|v| v == "1")
+    })
+}
+
+/// For `VICTORY_PORT_L0` (xmem asks before it takes its locks): the host
+/// device is made and the maker thread started ([`maker`]), so that
+/// [`port_l0_make`] finds both and starts no thread under those locks.
+pub fn port_l0_ready() -> bool {
+    l0_asked() && crate::host::host().is_some() && !crate::heap_twin::active() && maker().is_some()
+}
+
+/// Reserves every free stretch that `len` bytes fit in, outside `[hole,
+/// hole + len)`, so that the driver's next mapping of `len` bytes can only
+/// go to the hole (XCL's `groom`): stretches of `len.min(1 GiB)` or more,
+/// less room for the driver's own small mappings at the start of each
+/// (`min(256 MiB, len / 2)`), but none in the stretch that holds the hole
+/// (room there, next to the hole, would let the mapping start below it).
+/// Returns the reservations made.
+///
+/// `whole`: false, only what lies below the hole (stretches that start
+/// below it, cut at it): Windows places a mapping with no address asked
+/// at the lowest free stretch it fits in, so that is enough when the
+/// driver maps bottom-up, and it leaves the space above the hole (and the
+/// rest of the 32-bit space) free. True, all of the address space, for a
+/// driver that maps elsewhere ([`port_l0_make`] tries that second).
+/// Either way the reservations stand only while the heap is made, with
+/// the process's other threads held still ([`Still`]): nothing else of
+/// ours or the title's asks for address space meanwhile, but for the
+/// driver's own threads and the case where the driver takes longer than
+/// [`L0_STILL`] (then big allocations of other threads may fail for the
+/// rest of the call).
+///
+/// # Safety
+/// Reserves address space of the process; [`ungroom`] gives it back.
+unsafe fn groom(hole: usize, len: usize, whole: bool) -> Vec<usize> {
+    let (min_region, headroom) = (len.min(1 << 30), (256usize << 20).min(len / 2) & !0xFFFF);
+    let (top, mut a, mut got) = (0x7FFF_FFFE_0000usize, 0x1_0000usize, Vec::new());
+    while a < top {
+        // SAFETY: plain data filled in by the query.
+        let mut m: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { mem::VirtualQuery(a as *const _, &mut m, size_of_val(&m)) } == 0 {
+            break;
+        }
+        let (base, end) = (m.BaseAddress as usize, (m.BaseAddress as usize).saturating_add(m.RegionSize).min(top));
+        if end <= a || (!whole && base >= hole) {
+            break;
+        }
+        a = end;
+        if m.State != mem::MEM_FREE || m.RegionSize < min_region {
+            continue;
+        }
+        let holds = base <= hole && hole + len <= end;
+        let s = ((base + 0xFFFF) & !0xFFFF).saturating_add(if holds { 0 } else { headroom });
+        let above = if whole { (s.max(hole + len), end) } else { (0, 0) };
+        for (s, e) in [(s, end.min(hole)), above] {
+            let mut s = s;
+            while s < e {
+                let n = (e - s).min(1 << 40);
+                // SAFETY: a reservation of free address space.
+                let p = unsafe { mem::VirtualAlloc(s as *const _, n, mem::MEM_RESERVE, mem::PAGE_NOACCESS) };
+                if !p.is_null() {
+                    got.push(p as usize);
+                }
+                s += n;
+            }
+        }
+    }
+    got
+}
+
+/// # Safety
+/// `got` are [`groom`]'s reservations.
+unsafe fn ungroom(got: Vec<usize>) {
+    for p in got {
+        // SAFETY: our own reservation.
+        unsafe { mem::VirtualFree(p as *mut _, 0, mem::MEM_RELEASE) };
+    }
+}
+
+/// A CUSTOM write-back L0 heap of `len` bytes, write-watched, and a buffer
+/// over all of it mapped for the CPU: where the driver mapped it.
+fn l0_heap(device: &ID3D12Device, len: usize) -> Result<(ID3D12Heap, ID3D12Resource, usize), String> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: len as u64,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+        Alignment: K64,
+        // Write-watched, as the title's memory is: what its CPU writes
+        // there is found the way it was.
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    unsafe { device.CreateHeap(&desc, &mut heap) }.map_err(|e| format!("CreateHeap (CUSTOM, write-back, L0, write-watched): {e}"))?;
+    let heap = heap.ok_or("CreateHeap gave no heap")?;
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation in a live heap.
+    unsafe { device.CreatePlacedResource(&heap, 0, &l0_buffer_desc(len as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }
+        .map_err(|e| format!("CreatePlacedResource: {e}"))?;
+    let buffer = buffer.ok_or("CreatePlacedResource gave no buffer")?;
+    let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: a live buffer in a CPU-visible heap; nothing read.
+    unsafe { buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut p)) }.map_err(|e| format!("Map: {e}"))?;
+    Ok((heap, buffer, p as usize))
+}
+
+/// How long [`port_l0_make`] holds the process's other threads still
+/// while the driver makes the heap. Past it they run again (a thread held
+/// still may hold a lock the driver waits for: the process heap's, the
+/// loader's, the driver's own), and are held again only for the filling.
+const L0_STILL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The other threads of the process, held still (`SuspendThread`) while
+/// the title's 32-bit graphics heap is made again: from before the driver
+/// maps the heap (its pages are zeros at the title's addresses from then
+/// on) until the caller has copied the title's bytes in. A thread of the
+/// title (or ours, reading title memory) would otherwise read zeros there,
+/// or write bytes that the copy then puts the old ones over.
+///
+/// All handles are opened (and the list made) before any thread is held:
+/// while they are, the thread that holds them neither allocates nor logs
+/// nor locks anything another thread may hold. Threads started after the
+/// list was made are not held (none is expected: the title is mapping its
+/// memory, under the caller's locks).
+struct Still {
+    /// Handle, and whether it is held now.
+    threads: Vec<(windows_sys::Win32::Foundation::HANDLE, bool)>,
+}
+
+impl Still {
+    /// The process's threads but the caller's and `also`'s, opened.
+    fn open(also: u32) -> Self {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_SUSPEND_RESUME,
+        };
+        let mut threads = Vec::with_capacity(256);
+        // SAFETY: plain queries and a snapshot of this process's threads.
+        let (me, process, snapshot) =
+            unsafe { (GetCurrentThreadId(), GetCurrentProcessId(), CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Self { threads };
+        }
+        // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        // SAFETY: `snapshot` is open; `entry` is sized.
+        let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+        while more {
+            let id = entry.th32ThreadID;
+            if entry.th32OwnerProcessID == process && id != me && id != also {
+                // SAFETY: a thread of our own process.
+                let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, id) };
+                if !handle.is_null() {
+                    threads.push((handle, false));
+                }
+            }
+            // SAFETY: as above.
+            more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+        }
+        // SAFETY: we opened it.
+        unsafe { CloseHandle(snapshot) };
+        Self { threads }
+    }
+
+    /// Holds them still: how many are. Allocates nothing.
+    fn hold(&mut self) -> usize {
+        let mut n = 0;
+        for (handle, held) in &mut self.threads {
+            // SAFETY: an open handle to another thread of this process.
+            if !*held && unsafe { windows_sys::Win32::System::Threading::SuspendThread(*handle) } != u32::MAX {
+                *held = true;
+            }
+            n += usize::from(*held);
+        }
+        n
+    }
+
+    /// Lets them run again. Allocates nothing.
+    fn release(&mut self) {
+        for (handle, held) in &mut self.threads {
+            if std::mem::take(held) {
+                // SAFETY: a thread `hold` suspended.
+                unsafe { windows_sys::Win32::System::Threading::ResumeThread(*handle) };
+            }
+        }
+    }
+}
+
+impl Drop for Still {
+    fn drop(&mut self) {
+        self.release();
+        for (handle, _) in &self.threads {
+            // SAFETY: opened in `Still::open`.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(*handle) };
+        }
+    }
+}
+
+/// What [`port_l0_make`] did, for the caller's log.
+pub struct L0Made {
+    /// The reservations [`groom`] took the last time.
+    pub reservations: usize,
+    /// Whether the first, smaller groom (below the hole only) was not
+    /// enough and all of the address space was reserved.
+    pub whole: bool,
+    /// The other threads of the process held still.
+    pub suspended: usize,
+    /// How long they were held still, in microseconds (both times, when
+    /// `late`).
+    pub held_us: u64,
+    /// The driver took longer than [`L0_STILL`]: the threads ran again
+    /// before the heap was filled, and may have read its zeros or written
+    /// bytes that the filling then put the old ones over.
+    pub late: bool,
+}
+
+/// Heap, buffer, where the driver mapped it, reservations, whether all of
+/// the address space was groomed.
+type L0Parts = (ID3D12Heap, ID3D12Resource, usize, usize, bool);
+
+/// What the maker thread ([`maker`]) is at.
+enum Stage {
+    /// Waiting for [`Stage::Go`].
+    Idle,
+    /// Make the heap at `[base, base + len)` ([`l0_heap_at`]).
+    Go(usize, usize),
+    Done(Result<L0Parts, String>),
+}
+
+/// The job of the maker thread, and its wake-ups (both ways).
+static JOB: (Mutex<Stage>, std::sync::Condvar) = (Mutex::new(Stage::Idle), std::sync::Condvar::new());
+
+/// The maker thread's id (`None`: it could not be started).
+static MAKER: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+
+/// The thread [`port_l0_make`] has the driver make the heap on, started
+/// once by [`port_l0_ready`] and never ending: a thread's start and end
+/// run the DLLs' thread attach and detach, which may come into xmem, so
+/// none starts or ends while xmem holds its locks for the remake. Its id.
+fn maker() -> Option<u32> {
+    *MAKER.get_or_init(|| {
+        use std::sync::PoisonError;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new().name("victory-l0-maker".into()).spawn(move || {
+            // SAFETY: a plain query.
+            let _ = tx.send(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
+            drop(tx);
+            let (lock, wake) = &JOB;
+            loop {
+                let at = wake
+                    .wait_while(lock.lock().unwrap_or_else(PoisonError::into_inner), |at| !matches!(at, Stage::Go(..)))
+                    .unwrap_or_else(PoisonError::into_inner);
+                let Stage::Go(base, len) = *at else { continue };
+                drop(at);
+                let made = std::panic::catch_unwind(|| match crate::host::host_made() {
+                    Some(host) => l0_heap_at(&host.device, base, len),
+                    None => Err("no host device".to_owned()),
+                })
+                .unwrap_or_else(|_| Err("the making of the driver heap panicked".to_owned()));
+                *lock.lock().unwrap_or_else(PoisonError::into_inner) = Stage::Done(made);
+                wake.notify_all();
+            }
+        });
+        match started {
+            Ok(_) => rx.recv().ok(),
+            Err(e) => {
+                tracing::warn!(error = %e, "renderer port 1 (VICTORY_PORT_L0): no thread to make the driver heap on");
+                None
+            }
+        }
+    })
+}
+
+/// The heap made with all of the address space groomed, as in 003875c8a:
+/// the NVIDIA driver maps top-down, so grooming only below `base` first
+/// always lands elsewhere, and the second try then lost the hole to the
+/// driver's own reuse of what the first let go (p78b: 3 of 3 runs fell
+/// back to imported memory). `VICTORY_PORT_L0_BELOW=1` brings back the
+/// below-first try for a bottom-up driver.
+fn l0_heap_at(device: &ID3D12Device, base: usize, len: usize) -> Result<L0Parts, String> {
+    let mut last = Err("no try".to_owned());
+    let below_first = std::env::var("VICTORY_PORT_L0_BELOW").is_ok_and(|v| v == "1");
+    let tries: &[bool] = if below_first { &[false, true] } else { &[true] };
+    for &whole in tries {
+        // SAFETY: reservations of free address space, given back below.
+        let groomed = unsafe { groom(base, len, whole) };
+        let reservations = groomed.len();
+        let made = l0_heap(device, len);
+        // SAFETY: the reservations above.
+        unsafe { ungroom(groomed) };
+        let (heap, buffer, p) = made?;
+        if p == base || whole {
+            return Ok((heap, buffer, p, reservations, whole));
+        }
+        // Elsewhere: let go (the driver's mapping there with it).
+        // SAFETY: the buffer mapped by `l0_heap`.
+        unsafe { buffer.Unmap(0, None) };
+        drop((buffer, heap));
+        last = Err(format!("the driver mapped the heap at {p:#x}, not at {base:#x}"));
+    }
+    last
+}
+
+/// `VICTORY_PORT_L0=1`: `[base, base + len)`, which the caller has just
+/// released (the title's 32-bit graphics heap, its views unmapped), made a
+/// driver CUSTOM write-back L0 heap mapped at the same addresses (XCL's
+/// `remake`: the other free stretches it would fit in reserved meanwhile,
+/// [`groom`]), write-watched, and opened as the region of renderer port 1
+/// there.
+///
+/// The heap is made on the maker thread ([`maker`], started by
+/// [`port_l0_ready`]: none is started here) while all the other threads of
+/// the process are held still ([`Still`]), and `fill` (the caller's copy of
+/// the title's bytes into the heap at `base`) runs before they run again:
+/// no thread sees the heap's zeros or writes where the copy goes. `fill`
+/// runs with the threads held still: it must not allocate, log or lock.
+/// It runs only when the heap is at `base`. If the driver takes longer
+/// than [`L0_STILL`], the threads run again meanwhile (it may wait for one
+/// of them) and are held again for `fill` ([`L0Made::late`]).
+///
+/// `Ok`: what it took. `Err`: the addresses are free again (the heap is let
+/// go, `fill` did not run), and why.
+pub fn port_l0_make(base: usize, len: usize, fill: impl FnOnce()) -> Result<L0Made, String> {
+    use std::sync::PoisonError;
+    if !l0_asked() || crate::heap_twin::active() {
+        return Err("the L0 port is off or a private heap twin is active".to_owned());
+    }
+    let watched = || {
+        let (mut one, mut n, mut page) = ([std::ptr::null_mut::<std::ffi::c_void>(); 1], 1usize, 0u32);
+        // SAFETY: out pointers of the right sizes; asks without resetting.
+        unsafe { mem::GetWriteWatch(0, base as *const _, len, one.as_mut_ptr(), &mut n, &mut page) == 0 }
+    };
+    let id = MAKER.get().copied().flatten().ok_or("the maker thread was not started (port_l0_ready)")?;
+    let (lock, wake) = &JOB;
+    if !matches!(*lock.lock().unwrap_or_else(PoisonError::into_inner), Stage::Idle) {
+        return Err("the maker thread is busy".to_owned());
+    }
+    // Opened (and allocated) before any thread is held.
+    let mut still = Still::open(id);
+    // From here until `release`: nothing allocated, logged or locked but
+    // `JOB` (which the maker holds for a moment only).
+    let held = std::time::Instant::now();
+    let suspended = still.hold();
+    let mut at = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    *at = Stage::Go(base, len);
+    wake.notify_all();
+    let (mut at, waited) = wake
+        .wait_timeout_while(at, L0_STILL, |at| !matches!(at, Stage::Done(_)))
+        .unwrap_or_else(PoisonError::into_inner);
+    let late = waited.timed_out() && !matches!(*at, Stage::Done(_));
+    let mut held_us = 0;
+    if late {
+        // The driver may wait for a thread held still: let them run.
+        still.release();
+        held_us += held.elapsed().as_micros() as u64;
+        at = wake.wait_while(at, |at| !matches!(at, Stage::Done(_))).unwrap_or_else(PoisonError::into_inner);
+    }
+    let Stage::Done(made) = std::mem::replace(&mut *at, Stage::Idle) else {
+        unreachable!("the maker is done")
+    };
+    drop(at);
+    let again = std::time::Instant::now();
+    let at_base = matches!(&made, Ok((_, _, p, _, _)) if *p == base);
+    if at_base && late {
+        still.hold();
+    }
+    let ready = at_base && watched();
+    if ready {
+        fill();
+    }
+    still.release();
+    held_us += (if late { again } else { held }).elapsed().as_micros() as u64;
+    // The handles, closed now that the threads run again.
+    drop(still);
+    let (heap, buffer, p, reservations, whole) = made?;
+    if !ready {
+        // SAFETY: the buffer mapped above.
+        unsafe { buffer.Unmap(0, None) };
+        drop((buffer, heap));
+        return Err(if p == base {
+            "GetWriteWatch cannot read the heap's mapping".to_owned()
+        } else {
+            format!("the driver mapped the heap at {p:#x}, not at {base:#x} ({reservations} reservations, all of the address space groomed)")
+        });
+    }
+    // New memory at the addresses, before it is a region (whatever was in
+    // place there is let go, and the region stays).
+    crate::watch::title_memory_remapped(base, len);
+    crate::watch::title_memory_allocated(base, len);
+    let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    regions.retain(|r| r.end <= base as u64 || r.start >= (base + len) as u64);
+    regions.push(Region { start: base as u64, end: (base + len) as u64, section: 0, heap, view: None, l0: true, _whole: Some(buffer) });
+    STATS[0].fetch_add(1, Ordering::Relaxed);
+    STATS[1].fetch_add(len as u64, Ordering::Relaxed);
+    bounds(&regions);
+    Ok(L0Made { reservations, whole, suspended, held_us, late })
+}
+
 /// The title maps other pages at `[at, at + len)`: the regions over it are
 /// forgotten (what is placed in them is let go by the caller).
 pub(crate) fn forget(at: usize, len: usize) {
@@ -281,7 +725,7 @@ pub(crate) fn forget(at: usize, len: usize) {
     }
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let before = regions.len();
-    regions.retain(|r| r.end <= at || r.start >= end);
+    regions.retain(|r| r.l0 || r.end <= at || r.start >= end);
     STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
     bounds(&regions);
 }

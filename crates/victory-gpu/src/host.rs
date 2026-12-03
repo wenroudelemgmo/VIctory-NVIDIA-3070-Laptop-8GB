@@ -2417,8 +2417,6 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// Identity of this recording, stable across resource state changes.
     use_id: std::sync::atomic::AtomicU64,
-    /// Texture, aliasing and depth-twin state generation for this recording.
-    state_epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
     /// When the title last submitted the list, as `crate::heap_twin` counts (0 without).
@@ -3835,31 +3833,6 @@ fn take_upload(shared: bool, class: u64) -> Option<Chunk> {
     UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).take_if(class, |c| !c.wb)
 }
 
-/// Drops retired GPU/CPU buffers on a single background thread so periodic
-/// pressure sweeps do not stall the submitting thread on `Release` / `VirtualFree`.
-pub(crate) fn drop_aside<T: Send + 'static>(value: T) {
-    static REAPER: OnceLock<Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = OnceLock::new();
-    let tx = REAPER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
-        std::thread::Builder::new()
-            .name("victory-reaper".into())
-            .spawn(move || {
-                for job in rx {
-                    job();
-                }
-            })
-            .ok()
-            .map(|_| tx)
-    });
-    if let Some(tx) = tx {
-        if let Err(std::sync::mpsc::SendError(job)) = tx.send(Box::new(move || drop(value))) {
-            job();
-        }
-    } else {
-        drop(value);
-    }
-}
-
 /// The copy sources of a list whose submissions have run.
 fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
     if pooled.is_empty() {
@@ -3874,7 +3847,7 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
     }
     // Freed off-thread outside the lock.
     if !freed.is_empty() {
-        drop_aside(freed);
+        sweep_free::hand_off(freed);
     }
 }
 
@@ -3886,9 +3859,7 @@ fn trim_spare_uploads() {
     let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
     for spare in &UPLOAD_SPARE {
         let freed = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to(most);
-        if !freed.is_empty() {
-            drop_aside(freed); // Release D3D12 objects off-thread outside the lock.
-        }
+        sweep_free::drop_aside_all(freed);
     }
 }
 
@@ -3965,7 +3936,7 @@ pub fn trim_spare_chunks() -> u64 {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop_aside(freed);
+    sweep_free::drop_aside_all(freed);
     bytes
 }
 
@@ -7724,6 +7695,8 @@ fn recycled(
 mod send;
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 mod sweep;
+pub(crate) mod sweep_free;
+mod title_spans;
 pub(crate) use sweep::bury_lag;
 use sweep::{landed_lag, sweep_async_on, trigger_sweep};
 #[cfg(feature = "diagnostics")]
@@ -8237,7 +8210,6 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 use_id: std::sync::atomic::AtomicU64::new(next_epoch()),
-                state_epoch: std::sync::atomic::AtomicU64::new(next_state_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 twin_seq: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
@@ -11680,7 +11652,6 @@ impl HostList {
             );
         }
         self.discard_coming();
-        self.bump_state_epoch();
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -11893,7 +11864,6 @@ impl HostList {
         let left_open = self.still_left_open();
         self.changed_something();
         self.use_id.store(self.epoch(), Ordering::Relaxed);
-        self.bump_state_epoch();
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -12014,16 +11984,6 @@ impl HostList {
         self.use_id.load(Ordering::Relaxed)
     }
 
-    /// Unique texture/twin and aliasing state generation for this list, bumped on reset and
-    /// on any state transition or depth-twin mutation.
-    pub(crate) fn state_epoch(&self) -> u64 {
-        self.state_epoch.load(Ordering::Relaxed)
-    }
-
-    fn bump_state_epoch(&self) {
-        self.state_epoch.store(next_state_epoch(), Ordering::Relaxed);
-    }
-
     /// A title call that may record into the list (all but indirect
     /// executions and calls that only change what the next draw or dispatch
     /// binds, `crate::list`): the indirect execution held back, if one is,
@@ -12124,16 +12084,14 @@ impl HostList {
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
-    /// list: returns `None` when the resource has no host copy yet, or
-    /// `Some(barrier)` where `barrier` is `Some((texture, before))` if a
-    /// transition barrier is needed.
+    /// list: the host texture and the state it leaves, if that is a change.
     /// The list's first use of a texture records nothing: its prelude brings
     /// the texture there at submission.
-    pub(crate) fn transition_checked(
+    pub(crate) fn transition(
         &self,
         resource: crate::object::This,
         wanted: u32,
-    ) -> Option<Option<(&'static ID3D12Resource, u32)>> {
+    ) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
@@ -12145,14 +12103,12 @@ impl HostList {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
-                self.bump_state_epoch();
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
-                    self.bump_state_epoch();
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -12163,30 +12119,17 @@ impl HostList {
         // pages previously touched by a different aliased resource in this list.
         if let Some(copy) = aliased
             && let Some(ref fp) = copy.aliased_rt
-        {
-            let needs_barrier = self
+            && self
                 .alias_tracker
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record_touch(copy.serial, &copy, fp, wanted);
-            self.bump_state_epoch();
-            if needs_barrier {
-                let barrier = crate::alias_rt::aliasing_barrier(texture);
-                // SAFETY: open command list and live aliased reserved texture.
-                unsafe { self.list.ResourceBarrier(&[barrier]) };
-            }
+                .record_touch(copy.serial, &copy, fp, wanted)
+        {
+            let barrier = crate::alias_rt::aliasing_barrier(texture);
+            // SAFETY: open command list and live aliased reserved texture.
+            unsafe { self.list.ResourceBarrier(&[barrier]) };
         }
-        Some(out)
-    }
-
-    /// Moves a title texture's host copy to `wanted` (a host state) in this
-    /// list: the host texture and the state it leaves, if that is a change.
-    pub(crate) fn transition(
-        &self,
-        resource: crate::object::This,
-        wanted: u32,
-    ) -> Option<(&'static ID3D12Resource, u32)> {
-        self.transition_checked(resource, wanted).flatten()
+        out
     }
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
@@ -12196,7 +12139,6 @@ impl HostList {
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
-        self.bump_state_epoch();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -12284,7 +12226,6 @@ impl HostList {
         }
         if was != (u.needs, u.behind, u.writing) || copy || colour {
             self.changed_something();
-            self.bump_state_epoch();
         }
         // shortcut: the depth plane's twin is not drawn into the plane
         // here: the pass sets a pipeline and a target of ours, which a list
@@ -12431,7 +12372,6 @@ impl HostList {
                 u.behind[0] = Some(true);
                 depth_planes |= u.twin.plane.is_some();
                 self.changed_something();
-                self.bump_state_epoch();
             }
         }
         if depth_planes {
@@ -13729,12 +13669,6 @@ fn next_epoch() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The numbers of [`HostList::state_epoch`].
-fn next_state_epoch() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
 /// A table by a copy's address.
 pub(crate) type ByCopy<T> = std::collections::HashMap<usize, T, std::hash::BuildHasherDefault<AddressHash>>;
 
@@ -14149,8 +14083,10 @@ struct Batch {
     forwards: Vec<place::Forward>,
     kept: Vec<((usize, usize), Vec<u8>)>,
     /// Copies (by address) brought up to date ahead of the steps, and the
-    /// range (from, to) ([`Batch::refresh_ahead`]).
-    ahead: ByCopy<(usize, usize)>,
+    /// range (from, to) and cursor into the title writes already checked.
+    ahead: ByCopy<(usize, usize, usize)>,
+    title_spans: bool,
+    title_writes: Vec<(usize, usize)>,
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
     ahead_snap: Vec<(usize, usize)>,
     /// `ahead` holds everything the submission refreshes
@@ -14482,7 +14418,9 @@ fn wide_textures() -> bool {
 impl Batch {
     /// This thread's last one, emptied ([`SPARE_BATCH`]), or a new one.
     fn reused() -> Batch {
-        SPARE_BATCH.take().unwrap_or_default()
+        let mut batch: Batch = SPARE_BATCH.take().unwrap_or_default();
+        batch.title_spans = title_spans::on();
+        batch
     }
 
     /// Emptied (the room kept) for the thread's next submission.
@@ -14499,6 +14437,7 @@ impl Batch {
         self.forwards.clear();
         self.kept.clear();
         self.ahead.clear();
+        self.title_writes.clear();
         self.front = false;
         self.spans.clear();
         self.spans_at.clear();
@@ -14576,10 +14515,15 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
-        let end = address + len;
+        let (mut address, mut end) = (address, address + len);
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
-            return;
+        if let Some((from, to, seen)) = self.ahead.get_mut(&key)
+            && *from <= address && end <= *to
+        {
+            let dirty = title_spans::hull(*from, *to, &self.title_writes[*seen..]);
+            *seen = self.title_writes.len();
+            let Some(dirty) = dirty else { return };
+            (address, end) = dirty;
         }
         match self.index.get(&key) {
             Some(&at) => {
@@ -14658,37 +14602,47 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.title_writes.clear();
         self.textures.clear();
     }
 
-    /// Before a step that writes title memory in `[dst, dst + len)`: only
-    /// pending fills, due textures, or buffer refreshes that read
-    /// `[dst, dst + len)` need to flush beforehand, and only `ahead` or
-    /// `textures` spans overlapping `[dst, dst + len)` are invalidated.
+    /// Flushes pending reads before a title write. Front refreshes are
+    /// repeated only for the bytes the write meets, including its aliases.
     fn title_written_at(&mut self, dst: usize, len: usize) {
         let end = dst.saturating_add(len);
-        if self
-            .fills
-            .iter()
-            .any(|&(_, src, f_len)| src < end && dst < src.saturating_add(f_len))
-        {
+        let mut aliases = Vec::new();
+        if self.title_spans {
+            if len == 0 {
+                return;
+            }
+            let Some(shown) = crate::watch::shown_beside(dst, len) else {
+                self.title_written();
+                return;
+            };
+            aliases = shown;
+        }
+        let touches = |from: usize, to: usize| {
+            from < end && dst < to || aliases.iter().any(|&at| from < at + crate::watch::PAGE && at < to)
+        };
+        if self.fills.iter().any(|&(_, src, len)| touches(src, src.saturating_add(len))) {
             self.fill();
         }
         if self.due.iter().any(|staging| {
             let (at, bytes) = staging.memory();
-            at < end && dst < at.saturating_add(bytes)
+            touches(at, at.saturating_add(bytes))
         }) {
             self.refresh_textures();
         }
-        let touches_refresh = self
-            .refreshes
-            .iter()
-            .any(|&(_, from, to)| from < end && dst < to);
-        if touches_refresh {
+        if self.refreshes.iter().any(|&(_, from, to)| touches(from, to)) {
             self.flush();
         }
-        self.ahead.retain(|_, &mut (from, to)| to <= dst || end <= from);
-        self.textures.retain(|_, &mut (from, to)| to <= dst || end <= from);
+        self.textures.retain(|_, &mut (from, to)| !touches(from, to));
+        if self.title_spans {
+            self.title_writes.push((dst, end));
+            self.title_writes.extend(aliases.into_iter().map(|at| (at, at + crate::watch::PAGE)));
+        } else {
+            self.ahead.retain(|_, &mut (from, to, _)| !touches(from, to));
+        }
     }
 
     /// Filters provably unchanged spans out of `spans` using a lock-free
@@ -14797,7 +14751,7 @@ impl Batch {
             if span_idx >= self.spans.len() {
                 continue;
             }
-            self.ahead.insert(key, (from, to));
+            self.ahead.insert(key, (from, to, self.title_writes.len()));
             self.front_dirty.push((span_idx, from, to));
         }
         let all = self.front_dirty.len();
@@ -14921,7 +14875,7 @@ impl Batch {
             .collect();
         KEPT_TOUCHES.set(touches);
         for (shadow, from, to) in &due {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to, self.title_writes.len()));
         }
         let started = std::time::Instant::now();
         if crate::watch::light() {

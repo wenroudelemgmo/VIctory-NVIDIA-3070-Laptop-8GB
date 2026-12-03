@@ -2429,7 +2429,7 @@ pub(crate) fn trim_snapshot_pool(pressured: bool) {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let gone = pool.sweep(crate::host::coarse_ms(), pressured, critical);
     drop(pool);
-    drop(gone);
+    crate::host::sweep_free::drop_aside_all(gone);
 }
 
 #[cfg(test)]
@@ -3932,7 +3932,7 @@ fn back_piece(
     host: &mut [u8],
     old: &[u8],
     title: &mut Vec<u8>,
-    _mask: &mut Vec<u8>,
+    was: &mut Vec<u8>,
     runs: &mut Vec<(usize, usize)>,
     read: impl FnOnce(usize, &mut [u8]) -> bool,
 ) -> Option<(usize, usize)> {
@@ -3949,6 +3949,8 @@ fn back_piece(
     if !read(first, title) {
         return None;
     }
+    was.clear();
+    was.extend_from_slice(title);
     // Where the shader and the title both changed a byte while the GPU ran,
     // the title's stays: the shader computed its byte from the copy's older
     // data (one cleared a bit of a record the title had already replaced,
@@ -5202,6 +5204,9 @@ fn merge_page_fused(
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    if title.len() != merged.len() {
+        return 0;
+    }
     // A size answered at the builder's call stays: the builder's own store
     // lands frames later (`crate::dxr`).
     let kept = crate::dxr::keep_answers(at, title, merged);
@@ -5275,6 +5280,31 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 #[cfg(test)]
 mod merge_tests {
     use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs};
+
+    #[test]
+    fn back_piece_keeps_the_original_title_stretch_for_writeback() {
+        for n in [5, 64] {
+            let old = vec![0; n + 2];
+            let mut host = old.clone();
+            host[1] = 3;
+            host[n] = 4;
+            let mut memory = old.clone();
+            memory[2] = 9;
+            let (mut title, mut was, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+            let read = |first: usize, into: &mut [u8]| {
+                into.copy_from_slice(&memory[first..first + into.len()]);
+                true
+            };
+            let (first, len) = back_piece(&mut host, &old, &mut title, &mut was, &mut runs, read).unwrap();
+            assert_eq!((first, len), (1, n));
+            assert_eq!(was, memory[first..first + len]);
+            assert_eq!(title, host[first..first + len]);
+            assert_eq!(put_changed(0, &was[..len - 1], &title), 0);
+            assert_eq!(put_changed(0, &was, &title[..len - 1]), 0);
+            put_changed(memory.as_mut_ptr() as usize + first, &was[..len], &title[..len]);
+            assert_eq!(memory, host);
+        }
+    }
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -7235,26 +7265,23 @@ impl Shadow {
             // Sized to each stretch read (`back_piece`): a zeroed 64 KiB per
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
-            let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut title, mut was, mut runs) = (Vec::new(), Vec::new(), Vec::new());
             for (at, n) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
-                let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
+                let Some((first, n)) = back_piece(host, old, &mut title, &mut was, &mut runs, read) else {
                     continue;
                 };
                 // Title memory as read, beside it with the card's bytes put
                 // in: only the dwords that differ are written.
-                let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
-                if !runs.is_empty() {
-                    let put = put_changed(start + at + first, &was[..n], &title[..n]);
-                    if put > 0 {
-                        self.check_gpu_ro_merge(start + at + first, n, "copy_back");
-                    }
-                    written += put;
+                let put = put_changed(start + at + first, &was[..n], &title[..n]);
+                if put > 0 {
+                    self.check_gpu_ro_merge(start + at + first, n, "copy_back");
                 }
+                written += put;
             }
             // Our write shows as a title write at the copy's next refresh,
             // which copies those pages once more (some dozens of MB a

@@ -160,6 +160,8 @@ mod inplace;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
+pub use port::{L0Made, port_l0_make, port_l0_ready};
+#[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
 mod heap_twin;
@@ -371,7 +373,7 @@ pub use watch::{
     title_memory_by_range, title_memory_notes_gathered, title_memory_reading, title_memory_reading_of, title_memory_reading_of_now,
     title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_splitting, title_memory_unmapping,
     title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views,
-    stream_written as stream_memory_written, writing as kernel_will_write, Remapping,
+    stream_written as stream_memory_written, writing as kernel_will_write, Reading, Remapping,
 };
 
 pub use ds_hold::{enabled as ds_hold_enabled, register as title_memory_write_pending};

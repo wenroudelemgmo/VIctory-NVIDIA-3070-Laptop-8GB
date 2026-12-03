@@ -776,8 +776,26 @@ fn anti_flicker() -> bool {
     crate::toggled!("VICTORY_ANTI_FLICKER")
 }
 
-fn neutral_row(opaque: bool) -> [u8; 256] {
-    std::array::from_fn(|i| if opaque && i % 4 == 3 { 0xff } else { 0x80 })
+/// Show the neutral texture when a texture slot is let go or still waiting
+/// (`VICTORY_GRAY_WAITING=0` restores null/black views).
+fn gray_waiting() -> bool {
+    crate::toggled!("VICTORY_GRAY_WAITING")
+}
+
+/// The stand-in's alpha, in 0..=255. A value of 127 lets a half-alpha
+/// cutout discard the stand-in while its real texture streams in.
+fn neutral_alpha() -> u8 {
+    static ALPHA: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ALPHA.get_or_init(|| {
+        std::env::var("VICTORY_NEUTRAL_ALPHA")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(128)
+    })
+}
+
+fn neutral_row(alpha: u8) -> [u8; 256] {
+    std::array::from_fn(|i| if i % 4 == 3 { alpha } else { 0x80 })
 }
 
 /// The gray stand-in texture of `kind`, made once.
@@ -786,8 +804,7 @@ fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
     TEXTURES[kind as usize].get_or_init(|| make_neutral(kind)).as_ref()
 }
 
-/// Makes the gray stand-in of `kind` ([`neutral_of`]). Alpha stays opaque
-/// with anti-flicker so foliage whose texture is pending survives alpha test.
+/// Makes the gray stand-in of `kind` ([`neutral_of`]).
 fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     let (dimension, depth_or_array) = match kind {
         Neutral::Flat => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u16),
@@ -798,7 +815,7 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     let host = host()?;
     let device = &host.device;
     let (from, data) = host.upload_buffer(256)?;
-    let row = neutral_row(anti_flicker());
+    let row = neutral_row(neutral_alpha());
     // SAFETY: the buffer's mapping; plain creation and recording,
     // waited for before what it names goes.
     unsafe {
@@ -5358,7 +5375,11 @@ impl HostHeap {
             return;
         }
         let kept = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => neutral_for(&view, self.at(index)),
+            Some(view) if gray_waiting() => neutral_for(&view, self.at(index)),
+            Some(view) => {
+                null_for(&view, self.at(index));
+                None
+            }
             None => {
                 null_view(self.at(index));
                 None
@@ -6059,6 +6080,17 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
+            if let Some(made) = views.made.get(&words)
+                && made.twin && twins && !made.twin_made
+            {
+                pending.flush();
+                let at = made.at;
+                let main_slot = views.slot(at);
+                let twin_slot = views.slot(at + 1);
+                let made = views.made.get_mut(&words)?;
+                made.kept = make_twinned(&made.view, main_slot, Some(twin_slot))?;
+                made.twin_made = true;
+            }
             let mut emit = |made: &ListView, views: &ListViews| -> Listed {
                 self.copy_from(index, views.slot(made.at), pending);
                 if made.twin && twins {
@@ -6085,10 +6117,8 @@ impl HostHeap {
             {
                 return None;
             }
-            // List views can be reused across heaps. Only make a twin when
-            // the shader translator can address the host's twin region.
-            let twin_slot = (victory_shader::emit::raw_views() != 0).then(|| views.slot(at + 1));
-            let twin = twin_slot.is_some() && twinned(&view);
+            let twin = twinned(&view);
+            let twin_slot = listed_twin_slot(twin, twins, || views.slot(at + 1));
             let kept = make_twinned(&view, views.slot(at), twin_slot)?;
             let stride_word = view_stride_word(&view);
             let listed = Listed {
@@ -6097,7 +6127,7 @@ impl HostHeap {
                 ready: (0, 0, false),
                 tabled: None,
             };
-            let entry = ListView { view, at, twin, stride_word, kept, listed };
+            let entry = ListView { view, at, twin, twin_made: twin_slot.is_some(), stride_word, kept, listed };
             let result = emit(&entry, views);
             views.made.insert(words, entry);
             Some(result)
@@ -6886,7 +6916,12 @@ impl HostHeap {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
             let stand_in = if kept.is_none() && !self.sampler {
-                neutral_for(&view, self.at(index))
+                if gray_waiting() {
+                    neutral_for(&view, self.at(index))
+                } else {
+                    null_for(&view, self.at(index));
+                    None
+                }
             } else {
                 None
             };
@@ -9052,15 +9087,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn anti_flicker_defaults_on_and_makes_neutral_alpha_opaque() {
+    fn listed_views_skip_raw_twin_when_heap_has_no_twins() {
+        let slot = || D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x1234 };
+        assert!(listed_twin_slot(true, false, slot).is_none());
+        assert!(listed_twin_slot(false, false, slot).is_none());
+        assert!(listed_twin_slot(false, true, slot).is_none());
+        assert_eq!(listed_twin_slot(true, true, slot).map(|h| h.ptr), Some(0x1234));
+    }
+
+    #[test]
+    fn anti_flicker_defaults_on_and_neutral_row_uses_configured_alpha() {
         use crate::switch::value_is_default_on;
         use std::ffi::OsStr;
 
         assert!(value_is_default_on(None));
         assert!(value_is_default_on(Some(OsStr::new("1"))));
         assert!(!value_is_default_on(Some(OsStr::new("0"))));
-        assert!(neutral_row(true).chunks_exact(4).all(|p| p == [0x80, 0x80, 0x80, 0xff]));
-        assert_eq!(neutral_row(false), [0x80; 256]);
+        for alpha in [0, 127, 128, 255] {
+            assert!(neutral_row(alpha).chunks_exact(4).all(|p| p == [0x80, 0x80, 0x80, alpha]));
+        }
     }
 
     #[test]
@@ -12673,11 +12718,21 @@ impl Drop for PendingCopies {
     }
 }
 
+/// Allocate a descriptor for the raw twin only when this heap can use it.
+fn listed_twin_slot(
+    twin: bool,
+    twins: bool,
+    slot: impl FnOnce() -> D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    (twin && twins).then(slot)
+}
+
 struct ListView {
     view: View,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
     twin: bool,
+    twin_made: bool,
     stride_word: u32,
     kept: Kept,
     listed: Listed,

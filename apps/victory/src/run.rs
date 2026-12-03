@@ -612,6 +612,8 @@ pub fn run(
     // whole run (two blocks of 114.7 MB each for the title, in
     // physical memory: run 65's memory map).
     let image_name = prepared.file_name();
+    #[cfg(windows)]
+    let original_hash = prepared.original_hash;
     drop(prepared);
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
@@ -777,6 +779,13 @@ pub fn run(
         let builtin = build.map_or(&[][..], |b| b.write_sites);
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size, builtin) };
+        #[cfg(windows)]
+        // SAFETY: the mapped image is live and no title thread has started.
+        if let Some((preset, [series_s, series_x])) =
+            unsafe { victory_loader::rt_preset::apply_asked(image.base(), size, &original_hash) }
+        {
+            println!("rt preset {} (Series S {series_s:?}, Series X {series_x:?})", preset.name());
+        }
     }
     // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its

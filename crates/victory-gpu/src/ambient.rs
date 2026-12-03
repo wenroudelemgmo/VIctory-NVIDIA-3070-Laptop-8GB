@@ -462,22 +462,25 @@ fn reflect_most() -> f32 {
 }
 
 /// Maximum transparent/particle volume brightness as a multiple of room light
-/// (`VICTORY_AMBIENT_ALPHA=<multiple>`; unset or 0: off). From ProjectLeonida/mandy 915f7654.
+/// (`VICTORY_AMBIENT_ALPHA`; defaults to 1.0; 0 or off disables).
 fn alpha() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
-        let set = std::env::var("VICTORY_AMBIENT_ALPHA")
-            .unwrap_or_default()
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(0.0);
+        let set = alpha_from(std::env::var("VICTORY_AMBIENT_ALPHA").ok().as_deref());
         if set > 0.0 {
             tracing::info!(most = set, "transparent/particle light volume bounded by room light (VICTORY_AMBIENT_ALPHA)");
         }
         set
     })
+}
+
+fn alpha_from(set: Option<&str>) -> f32 {
+    set.unwrap_or("1")
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
 }
 
 /// Directional camera-frame light memory (`VICTORY_AMBIENT_MEMORY=<share>[,<seconds>]`;
@@ -925,6 +928,114 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef ALPHA
+RWTexture3D<float3> alpha_light : register(u0);
+groupshared uint gs_sky_cells[64];
+groupshared float gs_alpha_sky;
+
+// Effective brightness matching `LUMA` on neutral/warm hues while avoiding
+// under-counting saturated blue/violet sky misses.
+float energy(float3 c) {
+    return max(dot(c, LUMA), 0.65 * max(c.r, max(c.g, c.b)));
+}
+
+// Bound transparent surfaces and particles in their 32x16x64 volume
+// (`CS_SpatialFilterAlpha`): without RT structures, missed rays fill indoor
+// dust/smoke/glass with bright blue sky radiance (`VICTORY_AMBIENT_ALPHA`).
+// Ported from `lobomfz/VIctory-xmem` PR #186 + `ReTerryDavis/ReVIctory`
+// `40b5f9c` (GPL-3.0).
+[RootSignature(RS)]
+[numthreads(8, 4, 2)]
+void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    uint sky_cnt = 0u;
+    for (uint i = gi; i < CELLS; i += 64u) {
+        if (cells[CELLS + 1 + i].z > 900.0) {
+            sky_cnt += 1u;
+        }
+    }
+    gs_sky_cells[gi] = sky_cnt;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (gi < s) {
+            gs_sky_cells[gi] += gs_sky_cells[gi + s];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0u) {
+        gs_alpha_sky = smoothstep(0.03, 0.15, float(gs_sky_cells[0]) / float(CELLS));
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint w, h, d;
+    alpha_light.GetDimensions(w, h, d);
+    if (at.x >= w || at.y >= h || at.z >= d) return;
+    float3 c = alpha_light[at];
+    if (any(isnan(c)) || any(isinf(c))) {
+        alpha_light[at] = 0.0;
+        return;
+    }
+    c = max(c, 0.0);
+    float has = energy(c);
+    if (has <= 0.0) return;
+
+    float2 g = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float3 seen_there = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 pt = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float bw = (k & 1 ? f.x : 1.0 - f.x) * (k >> 1 ? f.y : 1.0 - f.y);
+        uint at0 = uint(pt.y * PX + pt.x) * 3u;
+        seen_there += bw * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    }
+
+    // Out of doors (open sky seen in the frame), any froxel column that sees
+    // sky behind trees/foliage is open air, not a dark indoor room: do not let
+    // shadowed tree silhouettes clamp sky froxels into 32x16 rectangular blocks.
+    float2 cg = (float2(at.xy) + 0.5) / float2(w, h) * float2(CX, CY) - 0.5;
+    int2 c0 = int2(round(cg));
+    float sky_w = 0.0, tot_w = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            int2 cell = clamp(c0 + int2(dx, dy), int2(0, 0), int2(CX, CY) - 1);
+            float wt = (dx == 0 && dy == 0) ? 2.0 : ((dx == 0 || dy == 0) ? 1.0 : 0.5);
+            if (cells[CELLS + 1 + uint(cell.y * CX + cell.x)].z > 900.0) {
+                sky_w += wt;
+            }
+            tot_w += wt;
+        }
+    }
+    float local_sky = sky_w / max(tot_w, 1.0);
+
+    float far = (float(at.z) + 0.5) / float(d);
+    float3 slow = max(cells[CELLS].rgb, 0.0);
+    float3 near_room = dot(slow, LUMA) > dot(seen_there, LUMA) ? seen_there : slow;
+    float3 est = lerp(near_room, seen_there, far);
+    float est_luma = max(dot(est, LUMA), 0.0);
+    float cap = air * est_luma;
+
+    float sky_open = local_sky * max(far, gs_alpha_sky);
+    float tree_open = (local_sky > 0.0 && gs_alpha_sky > 0.0)
+        ? smoothstep(0.02, 0.12, local_sky) * gs_alpha_sky
+        : 0.0;
+    float open = max(sky_open, tree_open);
+    float top = lerp(cap, max(has, cap), open);
+    if (has > top) {
+        float scale = top / max(has, 1e-6);
+        float3 clamped = c * scale;
+        // When heavily clamped (sky miss indoors), shift the sky's blue/red
+        // tint toward the room's own ambient hue without ever brightening past
+        // the clamped luminance (`energy(c)` exceeds `LUMA` on saturated sky).
+        if (est_luma > 1e-5) {
+            float target_luma = min(top, dot(clamped, LUMA));
+            float3 room_tint = est * (target_luma / est_luma);
+            clamped = lerp(clamped, room_tint, saturate(1.0 - scale));
+        }
+        alpha_light[at] = clamped;
+    }
+}
+#endif
+
 #ifdef REFLECT
 RWTexture2D<float3> reflected : register(u0);
 // Each texel of the reflections' image (half the picture's size): the light
@@ -1021,10 +1132,11 @@ void guard_reflect(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
     float3 c = finite_nonneg3(unpack(kept_refl[at.xy]));
     float y = dot(c, LUMA);
+    float cap = air * max(dot(finite_nonneg3(cells[CELLS].rgb), LUMA), 0.05);
+    if (y <= cap) return;
     float peak = max(c.r, max(c.g, c.b));
     c = lerp(c, y.xxx, saturate((peak / max(y, 1e-6) - 2.0) * 0.5));
-    float cap = air * max(dot(finite_nonneg3(cells[CELLS].rgb), LUMA), 0.05);
-    if (y > cap) c *= cap / y;
+    c *= cap / y;
     kept_refl[at.xy] = pack(c);
 }
 #endif
@@ -1079,8 +1191,20 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
     float2 size = float2(width, height);
     if (!in_bounds) return;
     float3 c = seen(p, size);
-    // Sky pixels do not use diffuse screen probes; skip neighbor reads and AO.
-    if (c.z >= 999.0) return;
+    // Skip distant sky pixels (>900 m) to avoid unnecessary neighbor depth/gather
+    // work and leave sky diffuse output untouched (ReVIctory 40b5f9c, GPL-3.0).
+    if (c.z > 900.0) {
+        if (once > 0.0) {
+            float2 gc = (float2(p) + 0.5) / size * float2(CX, CY);
+            uint2 cell = min(uint2(gc), uint2(CX - 1, CY - 1));
+            uint2 k = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
+            uint2 q = uint2((float2(cell) + (float2(k) + 0.5) / 5.0) * size / float2(CX, CY));
+            if (q.x == uint(p.x) && q.y == uint(p.y)) {
+                cells[SHARES + (cell.y * CX + cell.x) * 25 + k.y * 5 + k.x] = float4(1.0, 0.0, 0.0, 0.0);
+            }
+        }
+        return;
+    }
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
@@ -1230,6 +1354,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     keep_depth: ID3D12PipelineState,
     air: ID3D12PipelineState,
+    alpha: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     guard_reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
@@ -1290,6 +1415,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let keep_depth = pipeline("RAISE", s!("keep_depth"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
+    let alpha = pipeline("ALPHA", s!("bound_alpha"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let guard_reflect = pipeline("GUARD_REFLECT", s!("guard_reflect"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
@@ -1306,6 +1432,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         keep_depth,
         air,
+        alpha,
         reflect,
         guard_reflect,
         bound,
@@ -1939,7 +2066,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     floor_line(data);
                 }
             }
-            Role::Air | Role::Alpha => {
+            Role::Alpha => {
+                run_global(&pass.alpha, views.size[0].div_ceil(8), views.size[1].div_ceil(4), views.slices.div_ceil(2));
+            }
+            Role::Air => {
                 run_global(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
             }
             Role::Reflect => {
@@ -1980,6 +2110,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambient_alpha_defaults_on_and_respects_explicit_values() {
+        assert_eq!(alpha_from(None), 1.0);
+        assert_eq!(alpha_from(Some("1")), 1.0);
+        assert_eq!(alpha_from(Some("12")), 12.0);
+        for off in ["0", "off", "inf", "-1"] {
+            assert_eq!(alpha_from(Some(off)), 0.0);
+        }
+    }
 
     #[test]
     fn despike_is_opt_in() {

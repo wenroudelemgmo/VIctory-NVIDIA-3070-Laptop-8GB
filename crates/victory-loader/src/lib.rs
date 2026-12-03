@@ -37,6 +37,7 @@ pub mod descriptor_sites;
 pub mod heap_sites;
 pub mod frame_rate;
 pub mod prepare;
+pub mod rt_preset;
 #[cfg(any(windows, test))]
 pub(crate) mod publish;
 pub mod resolve;

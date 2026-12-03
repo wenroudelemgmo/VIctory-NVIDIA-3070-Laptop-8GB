@@ -242,7 +242,7 @@ fn give_read_back(raw: RawReadBack) {
 /// Frees all idle read-back buffers when host memory is pressured.
 pub(crate) fn trim_read_backs() {
     let freed = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    drop(freed);
+    crate::host::sweep_free::drop_aside_all(freed);
 }
 
 /// 1 Hz sweep trim of idle read-back buffers under host memory pressure:
@@ -254,7 +254,7 @@ pub(crate) fn sweep_read_backs() {
         trim_read_backs();
     } else {
         let freed = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_window();
-        drop(freed);
+        crate::host::sweep_free::drop_aside_all(freed);
     }
 }
 

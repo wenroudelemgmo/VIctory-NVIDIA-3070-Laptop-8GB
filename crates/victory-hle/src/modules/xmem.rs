@@ -504,6 +504,10 @@ pub extern "system" fn XMemVirtualAlloc(
         }
         return base;
     }
+    if l0_hit(base as usize, size) {
+        l0_refused(base as usize, size);
+        return std::ptr::null_mut();
+    }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
@@ -1394,6 +1398,18 @@ impl Shown {
         }
     }
 
+    /// Whether any of the pages is shown at a second address.
+    fn shown_elsewhere(&self, section: &Arc<Section>, index: usize, n: usize, first: usize) -> bool {
+        let section = Arc::as_ptr(section) as usize;
+        let elsewhere = |at: usize, page: usize| at != first + (page - index) * PAGE;
+        let long = self.long.iter().any(|&(base, len, of, from)| {
+            let page = from.max(index);
+            of == section && from < index + n && index < from + len / PAGE && elsewhere(base + (page - from) * PAGE, page)
+        });
+        long || (index..index + n)
+            .any(|page| self.pages.get(&(section, page)).is_some_and(|at| at.iter().any(|&at| elsewhere(at, page))))
+    }
+
     /// Where the title sees the page at `slice`: addresses and bytes.
     fn at(&self, slice: &Slice) -> Vec<(usize, usize)> {
         let section = Arc::as_ptr(&slice.section) as usize;
@@ -1746,7 +1762,8 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
         match runs.last_mut() {
             Some((first, n))
                 if Arc::ptr_eq(&first.section, &slice.section)
-                    && slice.index == first.index + *n =>
+                    && slice.index == first.index + *n
+                    && l0_address(first, 1).is_some() == l0_address(slice, 1).is_some() =>
             {
                 *n += 1;
             }
@@ -1785,13 +1802,14 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    let _reading = l0_before_remake();
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
     };
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
-        if let Some(at) = slice.section.window(slice.index, *n) {
+        if let Some(at) = l0_address(slice, *n).or_else(|| slice.section.window(slice.index, *n)) {
             // SAFETY: committed bytes of the section's view, which `runs`
             // holds; the title's other uses of them race as on the console.
             unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
@@ -1813,6 +1831,7 @@ pub(crate) struct PageWindow {
     view: Window,
     within: usize,
     len: usize,
+    _reading: Option<victory_gpu::Reading>,
 }
 
 enum Window {
@@ -1840,11 +1859,12 @@ impl PageWindow {
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
+    let reading = l0_before_remake();
     let runs = runs(pages, offset, len)?;
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
-    let view = match slice.section.window(slice.index, *n) {
+    let view = match l0_address(slice, *n).or_else(|| slice.section.window(slice.index, *n)) {
         Some(at) => Window::Kept(at, slice.section.clone()),
         None => Window::Own(View::map(slice, *n)?),
     };
@@ -1852,6 +1872,7 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
         view,
         within: offset % PAGE,
         len,
+        _reading: reading,
     })
 }
 
@@ -2069,6 +2090,296 @@ fn port_on() -> bool {
     *ON
 }
 
+/// `VICTORY_PORT_L0=1`, with `VICTORY_PORT_CONSTANTS=1` only (off by
+/// default): once the title has mapped all of its 32-bit graphics heap
+/// ([`LOW_RESERVATIONS`], one stretch of one section), the heap is made a
+/// driver CUSTOM write-back L0 heap mapped at the same addresses
+/// ([`l0_remake`], the GPU side's `port_l0_make`), in place of the
+/// section's views: the card reads and writes it as memory of its own
+/// kind, not as imported memory (which NVIDIA's driver makes 8-22x slower
+/// for the GPU).
+fn port_l0_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        port_on()
+            && std::env::var_os("VICTORY_PORT_CONSTANTS").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_PORT_L0").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
+/// The title's 32-bit graphics heap as a driver heap ([`port_l0_on`]):
+/// where, and the section pages it shows (from `first` on, `len / PAGE` of
+/// them), which writes by page number go to through it
+/// ([`l0_address`]). The section stays: the title's page numbers name it.
+struct L0Heap {
+    base: usize,
+    len: usize,
+    section: Arc<Section>,
+    first: usize,
+}
+
+static L0: std::sync::OnceLock<L0Heap> = std::sync::OnceLock::new();
+
+/// Tried once (or found not to be possible): never again.
+static L0_TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `[at, at + len)` touches the driver L0 heap.
+fn l0_hit(at: usize, len: usize) -> bool {
+    L0.get().is_some_and(|l| at < l.base + l.len && l.base < at.saturating_add(len.max(1)))
+}
+
+/// Where `n` section pages from `slice` on are in the driver L0 heap, if
+/// all of them are.
+fn l0_address(slice: &Slice, n: usize) -> Option<usize> {
+    let l = L0.get()?;
+    (Arc::ptr_eq(&slice.section, &l.section) && slice.index >= l.first && slice.index + n <= l.first + l.len / PAGE)
+        .then(|| l.base + (slice.index - l.first) * PAGE)
+}
+
+/// The 32-bit graphics reservation `base` is in: start and bytes.
+fn low_reservation(base: usize) -> Option<(usize, usize)> {
+    LOW_RESERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .find(|&(at, len)| at <= base && base < at + len)
+}
+
+/// After a mapping in a 32-bit graphics reservation ([`port_l0_on`]): if
+/// the views now cover all of it, one stretch of one section, it is made a
+/// driver L0 heap at its own addresses, once. `ready`: the GPU side's host
+/// device was there (asked before the locks). The caller holds the views
+/// and the change of mapping, as for any unmapping.
+///
+/// Steps: the pages that are not all zeros are kept; the views are
+/// unmapped to placeholders (the title still sees the pages there: what
+/// shows them stays noted, [`SHOWN`]), joined and released; the GPU side
+/// makes the heap where they were. If it cannot, the addresses are
+/// reserved as one placeholder again and the same views mapped there (the
+/// section held all the bytes meanwhile): nothing is lost. If the
+/// addresses cannot be had back, the process stops: the title's memory
+/// would be gone.
+fn l0_remake(physical: &mut Physical, base: usize, ready: bool) {
+    let Some((first, bytes)) = low_reservation(base) else {
+        return;
+    };
+    if L0_TRIED.load(Ordering::Acquire) {
+        return;
+    }
+    let end = first + bytes;
+    let refuse = |why: &str| {
+        L0_TRIED.store(true, Ordering::Release);
+        tracing::warn!(
+            at = format_args!("{first:#x}"),
+            bytes,
+            why,
+            "renderer port 1 (VICTORY_PORT_L0): the 32-bit graphics heap stays imported memory as before"
+        );
+        tracing::info!(at = format_args!("{first:#x}"), bytes, "renderer port 1: path imported (the section's views, as before)");
+    };
+    if physical.views.range(..first).next_back().is_some_and(|(at, (size, _))| at + size > first) {
+        refuse("a view reaches into the reservation from below it");
+        return;
+    }
+    // All of it mapped, in order: views side by side, one section, its
+    // pages one after another.
+    let mut views: Vec<(usize, usize, Slice)> = Vec::new();
+    let mut at = first;
+    for (&v, (size, slice)) in physical.views.range(first..end) {
+        if v != at {
+            return; // not all mapped yet
+        }
+        if let Some((_, n, last)) = views.last()
+            && (!Arc::ptr_eq(&last.section, &slice.section) || slice.index != last.index + n / PAGE)
+        {
+            refuse("its views are not one stretch of one section");
+            return;
+        }
+        views.push((v, *size, slice.clone()));
+        at = v + size;
+    }
+    if at < end {
+        return; // not all mapped yet
+    }
+    if at > end {
+        refuse("a view reaches past its end");
+        return;
+    }
+    L0_TRIED.store(true, Ordering::Release);
+    if lazy_views() || soft_views() & SOFT_POOL != 0 {
+        refuse("views are mapped lazily (VICTORY_LAZY_VIEWS / VICTORY_SOFT_VIEWS)");
+        return;
+    }
+    if on_wine() {
+        refuse("not under Wine");
+        return;
+    }
+    if !ready {
+        refuse("no host device");
+        return;
+    }
+    let started = std::time::Instant::now();
+    let (section, index) = (views[0].2.section.clone(), views[0].2.index);
+    // Its pages shown at other addresses too (by the title, or by us):
+    // those would keep showing the section's pages, which the title no
+    // longer writes once its bytes are in the driver heap.
+    if SHOWN.read().unwrap_or_else(|e| e.into_inner()).shown_elsewhere(&section, index, bytes / PAGE, first) {
+        refuse("its pages are shown at other addresses too (aliases)");
+        return;
+    }
+    // The bytes, read through a view of the section of ours (the title's
+    // views may be guarded): the pages that are not all zeros.
+    let mut own = None;
+    let Some(read) = section.window(index, bytes / PAGE).or_else(|| {
+        own = View::map(&views[0].2, bytes / PAGE);
+        own.as_ref().map(|v| v.at.Value as usize)
+    }) else {
+        refuse("its pages could not be read");
+        return;
+    };
+    // Back to the views: those in `views[..n]` are placeholders now.
+    let remap = |physical: &mut Physical, n: usize| {
+        for (at, size, slice) in &views[..n] {
+            // Noted still (kept below): noted again by `map`.
+            shown_mut().forget(*at, *size, slice);
+            if !map(physical, *at, *size, slice.clone()) {
+                let message = format!("renderer port 1 (VICTORY_PORT_L0): could not restore {size} bytes at {at:#x}");
+                tracing::error!("{message}");
+                victory_loader::log_crash(&message);
+                std::process::abort();
+            }
+        }
+    };
+    for (i, (at, size, _)) in views.iter().enumerate() {
+        physical.views.remove(at);
+        victory_gpu::title_memory_unmapping(*at, *size);
+        // SAFETY: a view we mapped; it becomes a placeholder again.
+        let gone = counted(Call::Unmap, || unsafe {
+            UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS { Value: *at as *mut c_void },
+                MEM_PRESERVE_PLACEHOLDER,
+            )
+        });
+        if gone == 0 {
+            let error = std::io::Error::last_os_error();
+            // Still mapped: back in the books as it was.
+            let (_, size, slice) = &views[i];
+            physical.views.insert(*at, (*size, slice.clone()));
+            victory_gpu::title_memory_remapped(*at, *size);
+            victory_gpu::title_memory_view(*at, *size, slice.section.handle as usize, (slice.index * PAGE) as u64);
+            remap(physical, i);
+            refuse(&format!("a view would not unmap: {error}"));
+            return;
+        }
+    }
+    physical.holes.retain(|&at, _| at < first || at >= end);
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+    // SAFETY: placeholders of one reservation, joined, then let go.
+    let released = unsafe {
+        VirtualFree(first as *mut c_void, bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0
+            || views.len() == 1
+    } && unsafe { VirtualFree(first as *mut c_void, 0, MEM_RELEASE) } != 0;
+    if !released {
+        let error = std::io::Error::last_os_error();
+        remap(physical, views.len());
+        refuse(&format!("its placeholders would not be released: {error}"));
+        return;
+    }
+    // The bytes, from the section (which held them all along; the title's
+    // views are gone, its faults held meanwhile): the pages that are not
+    // all zeros (the heap is zeros). Run by `port_l0_make` with the
+    // process's other threads held still: nothing allocated, logged or
+    // locked here.
+    let mut kept = 0usize;
+    let fill = || {
+        for k in (0..bytes).step_by(PAGE) {
+            // SAFETY: committed bytes of a view of the section, held,
+            // 8-byte aligned.
+            let words = unsafe { std::slice::from_raw_parts((read + k) as *const u64, PAGE / 8) };
+            if words.iter().any(|&w| w != 0) {
+                // SAFETY: the driver heap's mapping, read-write, at the
+                // title's addresses; not the section's view.
+                unsafe { std::ptr::copy_nonoverlapping((read + k) as *const u8, (first + k) as *mut u8, PAGE) };
+                kept += 1;
+            }
+        }
+    };
+    match victory_gpu::port_l0_make(first, bytes, fill) {
+        Ok(made) => {
+            drop(own);
+            let _ = L0.set(L0Heap { base: first, len: bytes, section, first: index });
+            tracing::info!(
+                at = format_args!("{first:#x}"),
+                bytes,
+                mb = bytes >> 20,
+                views = views.len(),
+                pages_kept = kept,
+                reservations = made.reservations,
+                groomed_whole = made.whole,
+                threads_suspended = made.suspended,
+                suspended_ms = made.held_us as f64 / 1000.0,
+                late = made.late,
+                ms = started.elapsed().as_millis() as u64,
+                "renderer port 1: path driver L0 (VICTORY_PORT_L0=1): the 32-bit graphics heap is a CUSTOM write-back L0 heap of the driver mapped at its own addresses, write-watched"
+            );
+            if made.late {
+                tracing::warn!(
+                    at = format_args!("{first:#x}"),
+                    threads = made.suspended,
+                    "renderer port 1 (VICTORY_PORT_L0): the driver took over 2 s to make the heap: the other threads ran again meanwhile and may have seen its zeros before it was filled"
+                );
+            }
+        }
+        Err(why) => {
+            // SAFETY: the addresses just released, one placeholder again.
+            let reserve = || unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    first as *const c_void,
+                    bytes,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            // A few tries: what took the addresses meanwhile may let go.
+            let mut again = reserve();
+            for _ in 0..20 {
+                if again as usize == first {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                again = reserve();
+            }
+            if again as usize != first {
+                let message = format!(
+                    "VIctory: renderer port 1 (VICTORY_PORT_L0=1): the 32-bit graphics heap at {first:#x} ({bytes} bytes) could not be reserved again \
+                     (got {again:p}: {}) after the driver heap failed ({why}); stopping before the title uses memory that is gone \
+                     (exit code 0x7C10003; {} ms into the remake). Run without VICTORY_PORT_L0 to keep the imported heap.\n",
+                    std::io::Error::last_os_error(),
+                    started.elapsed().as_millis()
+                );
+                tracing::error!("{message}");
+                victory_loader::log_crash(&message);
+                // SAFETY: ends this process.
+                unsafe { windows_sys::Win32::System::Threading::TerminateProcess(GetCurrentProcess(), 0x7C1_0003) };
+                std::process::abort();
+            }
+            remap(physical, views.len());
+            refuse(&format!("the driver heap: {why}"));
+        }
+    }
+}
+
+/// A page-number write started on the old backing has to finish before the
+/// conversion copies it. Reuse the mapping guard that the remake holds.
+fn l0_before_remake() -> Option<victory_gpu::Reading> {
+    (port_l0_on() && L0.get().is_none()).then(victory_gpu::title_memory_reading)
+}
+
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:
 /// base and bytes (one, of 185 MB, in the game).
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
@@ -2245,11 +2556,16 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
-    if port_on()
+    if port_on() && !l0_hit(base, n * PAGE)
         && let Some(pages) = &pages
     {
         arrange(base, pages);
     }
+    // Start the D3D12 maker before taking the mapping locks. The remake
+    // replaces the entire reservation, not just the last mapped range.
+    let l0 = (port_l0_on() && pages.is_some() && !L0_TRIED.load(Ordering::Acquire))
+        .then(|| low_reservation(base)).flatten()
+        .map(|range| (range, victory_gpu::port_l0_ready()));
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
@@ -2259,7 +2575,7 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     // into that gap (`victory_gpu::title_memory_remapping`). Taken before
     // the views, as everywhere: a reader that holds it may fault into a
     // lazy view and need the views to make it real ([`materialize`]).
-    let (_changing, mut physical) = remapping_and_views(&[(base, n * PAGE)]);
+    let (_changing, mut physical) = remapping_and_views(&[l0.map_or((base, n * PAGE), |(range, _)| range)]);
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
@@ -2276,6 +2592,10 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         remap_saved(n);
         return address;
     }
+    if l0_hit(base, n * PAGE) {
+        l0_refused(base, n * PAGE);
+        return if pages.is_none() { address } else { std::ptr::null_mut() };
+    }
     let Some(pages) = pages else {
         unmap(&mut physical, base, n * PAGE);
         return address;
@@ -2291,6 +2611,10 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     };
     if let Some(i) = (0..n).find(|&i| slices[i].is_none()) {
         tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page, nothing changed");
+        return std::ptr::null_mut();
+    }
+    if L0.get().is_some() && slices.iter().flatten().any(|s| l0_address(s, 1).is_some()) {
+        l0_refused(base, n * PAGE);
         return std::ptr::null_mut();
     }
     unmap(&mut physical, base, n * PAGE);
@@ -2315,7 +2639,25 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         }
         i += run;
     }
+    if let Some((_, ready)) = l0 {
+        l0_remake(&mut physical, base, ready);
+    }
     address
+}
+
+/// A mapping change over the driver L0 heap ([`port_l0_on`]), refused: its
+/// memory is the driver's, not views of ours.
+fn l0_refused(at: usize, len: usize) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            len,
+            n,
+            "renderer port 1 (VICTORY_PORT_L0): a change of mapping over the driver L0 heap refused"
+        );
+    }
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -2342,7 +2684,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
             .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
             .collect();
-        if wanted.iter().all(|w| w.0 % PAGE == 0) {
+        if wanted.iter().all(|w| w.0 % PAGE == 0 && !l0_hit(w.0, PAGE)) {
             return scatter(&wanted).into();
         }
     }
@@ -2412,6 +2754,10 @@ fn alias_held(physical: &mut Physical, to: usize, from: usize, len: usize, runs_
     // destination lost its pages with it, and a source page that is not
     // mapped physical memory left the destination a hole. The slices keep
     // their sections alive meanwhile.
+    if l0_hit(to, len) || (from != 0 && l0_hit(from, len)) {
+        l0_refused(to, len);
+        return false;
+    }
     let mut slices = Vec::with_capacity(len / PAGE);
     if from != 0 {
         for k in (0..len).step_by(PAGE) {
@@ -2726,6 +3072,10 @@ fn alias_all(ranges: &[(u64, u64, u64)], runs_in_one: bool, lazy: bool) -> bool 
 /// call fails either way.)
 fn alias_constant(physical: &mut Physical, to: usize, from: usize, n: usize, lazy: Option<Soft>) -> bool {
     let len = n * PAGE;
+    if l0_hit(to, len) || l0_hit(from, PAGE) {
+        l0_refused(to, len);
+        return false;
+    }
     // The page among the destinations: a page after the other, as they came.
     if from < to + len && to < from + PAGE {
         return (0..n).all(|k| alias_held(physical, to + k * PAGE, from, PAGE, false, lazy));
@@ -3027,6 +3377,14 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    if L0.get().is_some()
+        && let Some(op) = ops.iter().find(|op| {
+            l0_hit(op.at, PAGE) || op.slice.as_ref().is_some_and(|s| l0_address(s, 1).is_some())
+        })
+    {
+        l0_refused(op.at, PAGE);
+        return false;
+    }
     for op in &mut ops {
         let there = physical
             .views
@@ -4241,6 +4599,10 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    if l0_hit(address as usize, size) {
+        l0_refused(address as usize, size);
+        return 0;
+    }
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);
@@ -4280,12 +4642,20 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 /// let go first, through the same path a mapping change uses.
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
-    victory_gpu::title_memory_freeing(address as usize, size.max(1));
+    let cpu = protect & HOST_PROTECTION;
+    if l0_hit(address as usize, size) {
+        if cpu != 0 {
+            l0_refused(address as usize, size);
+            note_gpu_protection(address as usize, size, protect);
+            return 0;
+        }
+    } else {
+        victory_gpu::title_memory_freeing(address as usize, size.max(1));
+    }
     materialize_for(address as usize, size, Touch::TitleCall);
     // The console's GPU bits are no host CPU protection: forward the CPU part
     // only (Windows refuses a value with them, and then the GPU change was
     // never noted). A change with GPU bits alone leaves the CPU's as it is.
-    let cpu = protect & HOST_PROTECTION;
     let ok = if cpu != 0 {
         // SAFETY: the title's own arguments, without the console's bits.
         unsafe { VirtualProtect(address, size, cpu, old) }
@@ -5017,6 +5387,7 @@ mod tests {
             view: Window::Kept(base, section.clone()),
             within: PAGE - 4,
             len: 8,
+            _reading: None,
         };
         let mut alias = View::map(&slice, 2).unwrap();
         drop(slice);

@@ -44,6 +44,12 @@
 //!   of the module can change (through a shader resource view, or any read in
 //!   a module that writes no memory at all) counts as a value of its operands
 //!   for [`REUSE`] and is hoisted out of loops alongside [`LICM`].
+//! - [`DOM_LOADS`]: extends CSE to `RawBuffer` SRV loads across dominated
+//!   blocks and loops when every path from the dominating load is free of
+//!   global buffer writes, atomics, and global/group UAV barriers (proving
+//!   non-aliasing against LDS/private/output/texture writes and
+//!   thread-group-only barriers). Adapted from GPL-3.0 `lobomfz/VIctory-xmem`
+//!   (`fd19a20`) and `ReTerryDavis/ReVIctory` (`40b5f9c`).
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -86,12 +92,17 @@ pub const BARRIERS: u32 = 256;
 /// Reads reused across blocks and loop-invariant reads hoisted before loops
 /// in modules that write no memory (`VICTORY_HOIST_LOADS=1`, not in [`DEFAULT`]).
 pub const HOIST: u32 = 512;
+/// Global-buffer-aware CSE for `RawBuffer` SRV loads across dominated blocks
+/// and loops, while every path preserves global buffer memory.
+/// Adapted from GPL-3.0 `lobomfz/VIctory-xmem` (`fd19a20`) and
+/// `ReTerryDavis/ReVIctory` (`40b5f9c`).
+pub const DOM_LOADS: u32 = 1024;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | HOIST;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | HOIST | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one except [`WIDE`] and
-/// [`HOIST`] (`447`; `VICTORY_SHADER_OPT=1023` asks for every pass).
+/// [`HOIST`] (`1471`; `VICTORY_SHADER_OPT=2047` asks for every pass).
 pub const DEFAULT: u32 = ALL & !WIDE & !HOIST;
 
 /// [`HOIST`]: read instructions hoisted out of loops since the start.
@@ -124,6 +135,7 @@ pub(crate) struct Usage {
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
+    BufferRead(usize, u32, Vec<V>),
     Bin(u8, u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
@@ -469,7 +481,7 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         let hoist_quiet = (passes & HOIST != 0).then(|| !self.writes_memory());
-        if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | HOIST) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | HOIST | DOM_LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), a branch
             // that goes one way leaves blocks with one way in, and LICM
@@ -479,7 +491,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.promote_float_phis();
                 }
-                if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS | HOIST) != 0 {
+                if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS | HOIST | DOM_LOADS) != 0 {
                     changed |= self.merge(passes, hoist_quiet);
                 }
                 if passes & FOLD != 0 {
@@ -1962,7 +1974,13 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, _) => {
+                if self.pure_loads.contains(&i) {
+                    Effect::Pure
+                } else {
+                    effects[*f as usize]
+                }
+            }
         }
     }
 
@@ -1996,7 +2014,158 @@ impl Module {
         })
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`BARRIERS`] and [`HOIST`]:
+    /// Whether instruction `i` can modify or synchronize global buffer memory
+    /// (potentially aliasing a `RawBuffer` SRV): only buffer UAV stores,
+    /// buffer atomics, and global/group UAV barriers (`dx.op.barrier` with bit
+    /// value 2 or 4). LDS / private `Op::Store`, `Op::AtomicRmw`,
+    /// `Op::CmpXchg`, stage outputs (`storeOutput`, `emitIndices`, etc.),
+    /// `textureStore`, and group/LDS-only barriers cannot modify a `RawBuffer` SRV.
+    ///
+    /// Adapted from GPL-3.0 `ReTerryDavis/ReVIctory` commit `40b5f9c`.
+    fn is_global_buffer_write(&self, effects: &[Effect], i: u32) -> bool {
+        if self.class(effects, i) != Effect::Writes {
+            return false;
+        }
+        match &self.insts[i as usize].op {
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                if short.starts_with("storeOutput")
+                    || short.starts_with("storePatchConstant")
+                    || short.starts_with("storeVertexOutput")
+                    || short.starts_with("storePrimitiveOutput")
+                    || short.starts_with("setMeshOutputCounts")
+                    || short.starts_with("emitIndices")
+                    || short.starts_with("emitStream")
+                    || short.starts_with("cutStream")
+                    || short.starts_with("discard")
+                    || short.starts_with("textureStore")
+                {
+                    return false;
+                }
+                if short == "barrier" {
+                    // DXIL barrier mode bits: 1 = SYNC_THREAD_GROUP,
+                    // 2 = UAV_FENCE_GLOBAL, 4 = UAV_FENCE_THREAD_GROUP,
+                    // 8 = TGSM_FENCE.
+                    return args
+                        .get(1)
+                        .and_then(|v| self.int_k(*v))
+                        .is_none_or(|(_, m)| m & 6 != 0);
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Global-buffer-only memory regions for read-only `RawBuffer` SRVs (`kind 11`).
+    /// If no reachable block performs a global buffer write or UAV barrier,
+    /// returns all zeros (enabling full cross-block and cross-loop CSE).
+    /// Otherwise, computes a dataflow fixpoint over reachable blocks in RPO: a
+    /// block inherits its predecessors' last global-buffer region when all known
+    /// predecessors agree, or pins a fresh region (`b`) whenever predecessors
+    /// (including loop back-edges carrying writes) disagree. Loops that contain
+    /// no global writes on their back-edges therefore still allow CSE across
+    /// the loop even when global stores exist after the loop.
+    ///
+    /// Adapted from GPL-3.0 `lobomfz/VIctory-xmem` (`fd19a20`) and
+    /// `ReTerryDavis/ReVIctory` (`40b5f9c`).
+    fn srv_memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let block_write: Vec<Option<usize>> = (0..n)
+            .map(|b| {
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .rev()
+                    .find(|&&i| self.is_global_buffer_write(effects, i))
+                    .map(|&i| n + i as usize)
+            })
+            .collect();
+        if !tree.order.iter().any(|&b| block_write[b].is_some()) {
+            return vec![0; n];
+        }
+        let mut entry = vec![0usize; n];
+        let mut exit = vec![None; n];
+        let mut pinned = vec![false; n];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &tree.order {
+                let new_entry = if b == 0 || pinned[b] {
+                    entry[b]
+                } else {
+                    let mut agreed = None;
+                    let mut conflict = false;
+                    for &p in &tree.preds[b] {
+                        let Some(r) = exit[p] else {
+                            continue;
+                        };
+                        match agreed {
+                            None => agreed = Some(r),
+                            Some(prev) if prev == r => {}
+                            Some(_) => {
+                                conflict = true;
+                                break;
+                            }
+                        }
+                    }
+                    if conflict {
+                        pinned[b] = true;
+                        b
+                    } else {
+                        agreed.unwrap_or(b)
+                    }
+                };
+                if new_entry != entry[b] {
+                    entry[b] = new_entry;
+                    changed = true;
+                }
+                let new_exit = Some(block_write[b].unwrap_or(entry[b]));
+                if new_exit != exit[b] {
+                    exit[b] = new_exit;
+                    changed = true;
+                }
+            }
+        }
+        entry
+    }
+
+    /// Returns a CSE key for read-only `RawBuffer` SRV loads (`kind == 11`, no
+    /// UAV/coherent/ROV flags) scoped by the current global-buffer `region`.
+    ///
+    /// Adapted from GPL-3.0 `lobomfz/VIctory-xmem` (`fd19a20`) and
+    /// `ReTerryDavis/ReVIctory` (`40b5f9c`).
+    fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") {
+            return None;
+        }
+        let V::Inst(handle) = *args.get(1)? else {
+            return None;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return None;
+        };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *a.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        // RawBuffer SRV (kind 11), no UAV/coherent/ROV flags. Handle, offset,
+        // mask and alignment must all be identical to the dominating operation.
+        (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
+            .then(|| Key::BufferRead(region, *f, args.clone()))
+    }
+
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`BARRIERS`], [`HOIST`] and [`DOM_LOADS`]:
     /// one walk over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32, hoist_quiet: Option<bool>) -> bool {
         if self.blocks.is_empty() {
@@ -2005,6 +2174,7 @@ impl Module {
         let effects = self.effects();
         let tree = self.dominator_tree();
         let escaped = self.escaped_globals(&tree.order);
+        let regions = (passes & DOM_LOADS != 0).then(|| self.srv_memory_regions(&tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -2170,6 +2340,7 @@ impl Module {
                 Some(false) => no,
                 None => v,
             };
+            let mut region = regions.as_ref().map_or(0, |r| r[b]);
             read_lanes.clear();
             if passes & LOADS != 0
                 && b != 0
@@ -2301,10 +2472,14 @@ impl Module {
                 let class = self.class(&effects, i);
                 let hoist_pure = hoist_quiet
                     .is_some_and(|quiet| class == Effect::Reads && self.hoistable_read(i, quiet));
-                if passes & REUSE != 0
-                    && (class == Effect::Pure || hoist_pure)
-                    && let Some(key) = self.key(i)
-                {
+                let across = if passes & REUSE != 0 && (class == Effect::Pure || hoist_pure) {
+                    self.key(i)
+                } else if regions.is_some() && class == Effect::Reads {
+                    self.raw_srv_key(i, region)
+                } else {
+                    None
+                };
+                if let Some(key) = across {
                     if let Some(&first) = known.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
@@ -2720,6 +2895,9 @@ impl Module {
                     },
                     Op::Phi(_) => barriers.reset(),
                     _ => {}
+                }
+                if regions.is_some() && self.is_global_buffer_write(&effects, i) {
+                    region = self.blocks.len() + i as usize;
                 }
                 kept.push(i);
             }
@@ -4057,7 +4235,7 @@ impl Module {
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-            Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
+            Op::Call(f, _) => effects[*f as usize] == Effect::Writes && !self.pure_loads.contains(&i),
             _ => false,
         }
     }
@@ -7056,6 +7234,503 @@ mod tests {
                 "provably in-bounds ConstGlobal GEP load must hoist"
             );
             k.m.write();
+        }
+    }
+
+    #[test]
+    fn a_read_marked_pure_is_reused_past_a_store_on_a_branch() {
+        for marked in [true, false] {
+            let Diamond {
+                k:
+                    Kit {
+                        mut m,
+                        b,
+                        reads,
+                        writes,
+                        ..
+                    },
+                other,
+                join,
+                x,
+                y,
+                ..
+            } = diamond();
+            let first = m.call(b, reads, vec![x, y]);
+            m.call(other, writes, vec![x, y]);
+            let second = m.call(join, reads, vec![x, y]);
+            let elsewhere = m.call(join, reads, vec![y, x]);
+            if marked {
+                for v in [first, second, elsewhere] {
+                    m.mark_pure(v);
+                }
+            }
+            m.call(join, writes, vec![first, second]);
+            m.call(join, writes, vec![first, elsewhere]);
+            m.optimise(REUSE | LOADS | DOM_LOADS);
+            assert_eq!(
+                stores(&m, join),
+                [
+                    vec![first, if marked { first } else { second }],
+                    vec![first, elsewhere]
+                ]
+            );
+            m.write();
+        }
+    }
+
+    #[test]
+    fn raw_srv_reuse_requires_dominance_and_an_unbroken_memory_region() {
+        for (uav, write, back_edge, different_offset, same) in [
+            (false, false, false, false, true),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (true, false, false, false, false),
+            (false, false, false, true, false),
+        ] {
+            let Diamond {
+                k: Kit { mut m, b, writes, .. },
+                then,
+                other,
+                join,
+                x,
+                y,
+                c,
+            } = diamond();
+            let i32t = m.int(32);
+            let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, props]);
+            let annotate = m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let load = m.function("dx.op.rawBufferLoad.i32", ty, Some(Attr::ReadOnly), false);
+            let (op, zero) = (m.i32(216), m.i32(0));
+            let kind = m.i32(if uav { 0x100b } else { 11 });
+            let desc = m.aggregate(props, &[kind, zero]);
+            let h = m.call(b, annotate, vec![op, x, desc]);
+            let op = m.i32(139);
+            let first = m.call(b, load, vec![op, h, x]);
+            if write {
+                m.call(other, writes, vec![x, y]);
+            }
+            if back_edge {
+                let tail = m.new_block();
+                m.terminate(join, Term::CondBr(c, then, tail));
+                m.terminate(tail, Term::Ret);
+                // The next iteration observes this store before reaching join.
+                m.call(then, writes, vec![y, x]);
+            }
+            let second = m.call(join, load, vec![op, h, if different_offset { y } else { x }]);
+            m.call(join, writes, vec![first, second]);
+            m.optimise(DOM_LOADS);
+            assert_eq!(stores(&m, join), [vec![first, if same { first } else { second }]]);
+        }
+    }
+
+    /// Helper that builds a RawBuffer SRV handle + `rawBufferLoad.i32` setup on `m`.
+    fn raw_srv_setup(m: &mut Module, b: usize, x: V) -> (V, V) {
+        let i32t = m.int(32);
+        let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props]);
+        let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let load_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let load = m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+        let (ann_op, eleven, zero) = (m.i32(216), m.i32(11), m.i32(0));
+        let desc = m.aggregate(props, &[eleven, zero]);
+        let h = m.call(b, annotate, vec![ann_op, x, desc]);
+        (h, load)
+    }
+
+    #[test]
+    fn raw_srv_reuse_across_non_aliasing_writes_and_group_barriers() {
+        #[derive(Clone, Copy)]
+        enum NonAliasWrite {
+            LdsStore,
+            LdsAtomic,
+            LdsCmpXchg,
+            PrivateStore,
+            StoreOutput,
+            EmitIndices,
+            TextureStore,
+            BarrierSyncOnly,
+            BarrierTgsmFence,
+            BarrierGroupAndTgsm,
+        }
+        for kind in [
+            NonAliasWrite::LdsStore,
+            NonAliasWrite::LdsAtomic,
+            NonAliasWrite::LdsCmpXchg,
+            NonAliasWrite::PrivateStore,
+            NonAliasWrite::StoreOutput,
+            NonAliasWrite::EmitIndices,
+            NonAliasWrite::TextureStore,
+            NonAliasWrite::BarrierSyncOnly,
+            NonAliasWrite::BarrierTgsmFence,
+            NonAliasWrite::BarrierGroupAndTgsm,
+        ] {
+            let mut k = kit();
+            let b0 = k.b;
+            let i32t = k.m.int(32);
+            let void = k.m.void();
+            let one = k.m.i32(1);
+            let zero = k.m.i32(0);
+            let x = k.m.call(b0, k.reads, vec![one, one]);
+            let c = k.m.cmp(b0, pred::NE, x, zero);
+            let (h, load) = raw_srv_setup(&mut k.m, b0, x);
+            let load_op = k.m.i32(139);
+            let first = k.m.call(b0, load, vec![load_op, h, x]);
+
+            // Build a loop preceded by a diamond branch; place the non-aliasing
+            // write inside both the diamond arm and the loop body so cross-block
+            // and cross-loop SRV CSE are both exercised.
+            let (arm_t, arm_f, pre_loop, lp_hdr, lp_body, exit) = (
+                k.m.new_block(),
+                k.m.new_block(),
+                k.m.new_block(),
+                k.m.new_block(),
+                k.m.new_block(),
+                k.m.new_block(),
+            );
+            k.m.terminate(b0, Term::CondBr(c, arm_t, arm_f));
+            k.m.terminate(arm_t, Term::Br(pre_loop));
+            k.m.terminate(arm_f, Term::Br(pre_loop));
+            k.m.terminate(pre_loop, Term::Br(lp_hdr));
+            k.m.terminate(lp_hdr, Term::CondBr(c, lp_body, exit));
+            k.m.terminate(lp_body, Term::Br(lp_hdr));
+            k.m.terminate(exit, Term::Ret);
+
+            let arr_ty = k.m.array(4, i32t);
+            let lds = k.m.global("lds", arr_ty, 3);
+            let priv_arr = k.m.global("priv", arr_ty, 0);
+            let void_i32_2 = k.m.func_ty(void, vec![i32t, i32t]);
+            let store_out = k.m.function("dx.op.storeOutput.i32", void_i32_2, Some(Attr::NoUnwind), false);
+            let emit_idx = k.m.function("dx.op.emitIndices", void_i32_2, Some(Attr::NoUnwind), false);
+            let tex_store = k.m.function("dx.op.textureStore.f32", void_i32_2, Some(Attr::NoUnwind), false);
+            let barrier = k.m.function("dx.op.barrier", void_i32_2, Some(Attr::NoDuplicate), false);
+            let (op_out, op_idx, op_tex, op_bar, m8, m9) = (
+                k.m.i32(5),
+                k.m.i32(169),
+                k.m.i32(67),
+                k.m.i32(80),
+                k.m.i32(8),
+                k.m.i32(9),
+            );
+            let emit_write = |m: &mut Module, blk: usize| match kind {
+                NonAliasWrite::LdsStore => {
+                    let p = m.element(blk, lds, zero);
+                    m.store(blk, p, one);
+                }
+                NonAliasWrite::LdsAtomic => {
+                    let p = m.element(blk, lds, zero);
+                    m.atomic(blk, super::super::Rmw::Add, p, one);
+                }
+                NonAliasWrite::LdsCmpXchg => {
+                    let p = m.element(blk, lds, zero);
+                    m.cmpxchg(blk, p, zero, one);
+                }
+                NonAliasWrite::PrivateStore => {
+                    let p = m.element(blk, priv_arr, zero);
+                    m.store(blk, p, one);
+                }
+                NonAliasWrite::StoreOutput => {
+                    m.call(blk, store_out, vec![op_out, zero]);
+                }
+                NonAliasWrite::EmitIndices => {
+                    m.call(blk, emit_idx, vec![op_idx, zero]);
+                }
+                NonAliasWrite::TextureStore => {
+                    m.call(blk, tex_store, vec![op_tex, zero]);
+                }
+                NonAliasWrite::BarrierSyncOnly => {
+                    m.call(blk, barrier, vec![op_bar, one]);
+                }
+                NonAliasWrite::BarrierTgsmFence => {
+                    m.call(blk, barrier, vec![op_bar, m8]);
+                }
+                NonAliasWrite::BarrierGroupAndTgsm => {
+                    m.call(blk, barrier, vec![op_bar, m9]);
+                }
+            };
+
+            emit_write(&mut k.m, arm_t);
+            let same_in_pre = k.m.call(pre_loop, load, vec![load_op, h, x]);
+            emit_write(&mut k.m, lp_body);
+            let in_loop = k.m.call(lp_body, load, vec![load_op, h, x]);
+            let after_loop = k.m.call(exit, load, vec![load_op, h, x]);
+            k.m.call(exit, k.writes, vec![first, same_in_pre]);
+            k.m.call(exit, k.writes, vec![in_loop, after_loop]);
+
+            k.m.optimise(REUSE | LOADS | DOM_LOADS);
+            assert_eq!(
+                stores(&k.m, exit),
+                [vec![first, first], vec![first, first]],
+                "non-aliasing write should preserve cross-block and cross-loop SRV CSE"
+            );
+            k.m.write();
+        }
+    }
+
+    #[test]
+    fn raw_srv_reuse_invalidated_by_uav_writes_atomics_and_device_barriers() {
+        #[derive(Clone, Copy)]
+        enum AliasWrite {
+            RawBufferStore,
+            BufferStore,
+            AtomicBinOp,
+            AtomicCmpXchg,
+            BarrierUavGlobal,
+            BarrierUavGroup,
+            BarrierUavGlobalAndSync,
+            BarrierDynamicMode,
+        }
+        let emit_alias = |m: &mut Module, blk: usize, kind: AliasWrite, arg: V| {
+            let i32t = m.int(32);
+            let void = m.void();
+            let void_i32_2 = m.func_ty(void, vec![i32t, i32t]);
+            let i32_i32_2 = m.func_ty(i32t, vec![i32t, i32t]);
+            let (f, op, param) = match kind {
+                AliasWrite::RawBufferStore => (
+                    m.function("dx.op.rawBufferStore.i32", void_i32_2, Some(Attr::NoUnwind), false),
+                    m.i32(140),
+                    arg,
+                ),
+                AliasWrite::BufferStore => (
+                    m.function("dx.op.bufferStore.f32", void_i32_2, Some(Attr::NoUnwind), false),
+                    m.i32(69),
+                    arg,
+                ),
+                AliasWrite::AtomicBinOp => (
+                    m.function("dx.op.atomicBinOp.i32", i32_i32_2, Some(Attr::NoUnwind), false),
+                    m.i32(78),
+                    arg,
+                ),
+                AliasWrite::AtomicCmpXchg => (
+                    m.function("dx.op.atomicCompareExchange.i32", i32_i32_2, Some(Attr::NoUnwind), false),
+                    m.i32(79),
+                    arg,
+                ),
+                AliasWrite::BarrierUavGlobal => (
+                    m.function("dx.op.barrier", void_i32_2, Some(Attr::NoDuplicate), false),
+                    m.i32(80),
+                    m.i32(2),
+                ),
+                AliasWrite::BarrierUavGroup => (
+                    m.function("dx.op.barrier", void_i32_2, Some(Attr::NoDuplicate), false),
+                    m.i32(80),
+                    m.i32(4),
+                ),
+                AliasWrite::BarrierUavGlobalAndSync => (
+                    m.function("dx.op.barrier", void_i32_2, Some(Attr::NoDuplicate), false),
+                    m.i32(80),
+                    m.i32(11),
+                ),
+                AliasWrite::BarrierDynamicMode => (
+                    m.function("dx.op.barrier", void_i32_2, Some(Attr::NoDuplicate), false),
+                    m.i32(80),
+                    arg,
+                ),
+            };
+            m.call(blk, f, vec![op, param]);
+        };
+        for kind in [
+            AliasWrite::RawBufferStore,
+            AliasWrite::BufferStore,
+            AliasWrite::AtomicBinOp,
+            AliasWrite::AtomicCmpXchg,
+            AliasWrite::BarrierUavGlobal,
+            AliasWrite::BarrierUavGroup,
+            AliasWrite::BarrierUavGlobalAndSync,
+            AliasWrite::BarrierDynamicMode,
+        ] {
+            // 1. Intra-block and sibling-branch invalidation at join.
+            let Diamond {
+                k: Kit { mut m, b, writes, .. },
+                other,
+                join,
+                x,
+                ..
+            } = diamond();
+            let (h, load) = raw_srv_setup(&mut m, b, x);
+            let load_op = m.i32(139);
+            let first = m.call(b, load, vec![load_op, h, x]);
+            emit_alias(&mut m, other, kind, x);
+            let at_join = m.call(join, load, vec![load_op, h, x]);
+            emit_alias(&mut m, join, kind, x);
+            let after_write = m.call(join, load, vec![load_op, h, x]);
+            m.call(join, writes, vec![first, at_join]);
+            m.call(join, writes, vec![at_join, after_write]);
+            m.optimise(REUSE | LOADS | DOM_LOADS);
+            let kept: Vec<_> = stores(&m, join)
+                .into_iter()
+                .filter(|args| args.len() == 2 && (args[0] == first || args[0] == at_join))
+                .collect();
+            assert_eq!(
+                kept,
+                [vec![first, at_join], vec![at_join, after_write]],
+                "aliasing write/barrier must strictly invalidate both branch-join and intra-block SRV CSE"
+            );
+
+            // 2. Loop back-edge invalidation across iterations.
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let void = m.void();
+            let fty = m.func_ty(i32t, vec![i32t, i32t]);
+            let reads = m.function("dx.op.bufferLoad.i32", fty, Some(Attr::ReadOnly), false);
+            let writes = m.function("dx.op.bufferStore.i32", fty, Some(Attr::NoUnwind), false);
+            let main_ty = m.func_ty(void, vec![]);
+            m.function("main", main_ty, None, true);
+            let b0 = m.new_block();
+            let hdr = m.new_block();
+            let latch = m.new_block();
+            let exit = m.new_block();
+            let (zero, one) = (m.i32(0), m.i32(1));
+            let x = m.call(b0, reads, vec![one, one]);
+            let c = m.cmp(b0, pred::NE, x, zero);
+            let (h, load) = raw_srv_setup(&mut m, b0, x);
+            let load_op = m.i32(139);
+            let before_loop = m.call(b0, load, vec![load_op, h, x]);
+            m.terminate(b0, Term::Br(hdr));
+            let in_loop = m.call(hdr, load, vec![load_op, h, x]);
+            m.terminate(hdr, Term::CondBr(c, latch, exit));
+            emit_alias(&mut m, latch, kind, x);
+            m.terminate(latch, Term::Br(hdr));
+            m.call(exit, writes, vec![before_loop, in_loop]);
+            m.terminate(exit, Term::Ret);
+            m.optimise(REUSE | LOADS | DOM_LOADS);
+            assert_eq!(
+                stores(&m, exit),
+                [vec![before_loop, in_loop]],
+                "aliasing write/barrier on loop back-edge must prevent hoisting loop SRV load"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pure_slot_memory_and_srv_cse_emit_valid_dxil_containers() {
+        use crate::emit::census;
+        use crate::emit::shader::{SLOT_FAULTS, SLOT_MEMORY, Shader};
+        use crate::emit::validator::Validator;
+
+        // 1. Pure SLOT_MEMORY lookup across conditional SLOT_FAULTS store +
+        //    RawBuffer SRV load across thread-group-only barrier(9) and LDS store.
+        let build_shader = |barrier_mode: u32, pure_dir: bool| -> (Vec<u8>, census::Census) {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            s.lds_dwords = 4;
+            let b0 = s.entry;
+            let dir = s.root_srv_handle(SLOT_MEMORY);
+            let faults = s.root_uav_handle(SLOT_FAULTS);
+            let srv = s.root_srv_handle(0);
+            let out_uav = s.root_uav_handle(1);
+            let lds = s.lds();
+            let (i32t, void) = (s.t.i32, s.t.void);
+            let (iu, mask3, mask1, align4) = (s.m.undef(i32t), s.m.i8(3), s.m.i8(1), s.m.i32(4));
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+
+            let entry1 = s.op(
+                b0,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[dir, zero, iu, mask3, align4],
+            );
+            if pure_dir {
+                s.m.mark_pure(entry1);
+            }
+            let c0 = s.m.extract(b0, entry1, 0);
+            let ci0 = s.m.cast(b0, Cast::Bitcast, c0, i32t);
+            let miss = s.m.cmp(b0, pred::EQ, ci0, zero);
+            let fault_blk = s.m.new_block();
+            let cont = s.m.new_block();
+            s.m.terminate(b0, Term::CondBr(miss, fault_blk, cont));
+            s.op(
+                fault_blk,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[faults, align4, iu, one, iu, iu, iu, mask1, align4],
+            );
+            s.m.terminate(fault_blk, Term::Br(cont));
+
+            let srv1 = s.op(
+                cont,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[srv, zero, iu, mask1, align4],
+            );
+            let srv1_f = s.m.extract(cont, srv1, 0);
+            let srv1_i = s.m.cast(cont, Cast::Bitcast, srv1_f, i32t);
+
+            // Second lookup of same SLOT_MEMORY page + LDS store + barrier.
+            let entry2 = s.op(
+                cont,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[dir, zero, iu, mask3, align4],
+            );
+            if pure_dir {
+                s.m.mark_pure(entry2);
+            }
+            let c1_f = s.m.extract(cont, entry2, 0);
+            let c1 = s.m.cast(cont, Cast::Bitcast, c1_f, i32t);
+            let lds_ptr = s.m.element(cont, lds, zero);
+            s.m.store(cont, lds_ptr, c1);
+            let mode = s.m.i32(barrier_mode);
+            s.op(cont, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+
+            let srv2 = s.op(
+                cont,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[srv, zero, iu, mask1, align4],
+            );
+            let srv2_f = s.m.extract(cont, srv2, 0);
+            let srv2_i = s.m.cast(cont, Cast::Bitcast, srv2_f, i32t);
+            let sum = s.m.bin(cont, Bin::Add, srv1_i, srv2_i);
+            let total = s.m.bin(cont, Bin::Add, sum, c1);
+            s.op(
+                cont,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[out_uav, zero, iu, total, iu, iu, iu, mask1, align4],
+            );
+            s.m.terminate(cont, Term::Ret);
+            let dxil = census::counting(|| s.finish());
+            let c = census::take(&dxil).expect("census recorded");
+            (dxil, c)
+        };
+
+        let load_idx = census::KINDS.iter().position(|&k| k == "buffer_load").unwrap();
+        let (mut dxil_tgsm, c_tgsm) = build_shader(9, true);
+        // 1 SLOT_MEMORY load (entry2 reused!) + 1 RawBuffer SRV load (srv2 reused!) = 2.
+        assert_eq!(c_tgsm.counts[load_idx], 2, "expected 2 buffer loads with pure + TGSM barrier");
+
+        let (mut dxil_uav_fence, c_uav_fence) = build_shader(11, true);
+        // 1 SLOT_MEMORY load (entry2 STILL reused!) + 2 RawBuffer SRV loads (barrier(11) invalidates!) = 3.
+        assert_eq!(
+            c_uav_fence.counts[load_idx], 3,
+            "expected 3 buffer loads when UAV_FENCE_GLOBAL barrier invalidates SRV CSE"
+        );
+
+        let (_, c_unmarked) = build_shader(9, false);
+        // Without mark_pure, SLOT_FAULTS store breaks CSE for entry2 (2 SLOT_MEMORY + 1 SRV = 3).
+        assert_eq!(c_unmarked.counts[load_idx], 3);
+
+        if let Ok(mut val) = Validator::load(Validator::default_path().as_deref()) {
+            val.validate(&mut dxil_tgsm)
+                .expect("dxil.dll validates pure SLOT_MEMORY + TGSM-barrier SRV CSE shader");
+            val.validate(&mut dxil_uav_fence)
+                .expect("dxil.dll validates pure SLOT_MEMORY + global-barrier shader");
         }
     }
 

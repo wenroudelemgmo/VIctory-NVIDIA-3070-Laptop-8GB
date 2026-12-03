@@ -106,6 +106,7 @@ pub(super) fn trigger_sweep() {
 }
 
 fn sweep_once(now: u64) {
+    let _aside = sweep_free::During::begin();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();

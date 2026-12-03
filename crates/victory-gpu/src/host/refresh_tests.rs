@@ -9,6 +9,58 @@ use windows_sys::Win32::System::Memory::{
 const PAGE: usize = 64 << 10;
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
+#[test]
+fn title_spans_refresh_only_the_intersection_and_keep_other_prepared_ranges() {
+    let at = title(2 * PAGE, false);
+    let shadow = Shadow::unbacked(at as u64, memory(PAGE), PAGE as u64, false);
+    let other = Shadow::unbacked((at + PAGE) as u64, memory(PAGE), PAGE as u64, false);
+    let mut batch = Batch::reused();
+    batch.title_spans = true;
+    for (copy, from) in [(&shadow, at), (&other, at + PAGE)] {
+        batch.ahead.insert(Arc::as_ptr(copy) as usize, (from, from + PAGE, 0));
+    }
+
+    batch.title_written_at(at + 16, 8);
+    batch.add(&other, at + PAGE, PAGE);
+    assert!(batch.refreshes.is_empty());
+    batch.add(&shadow, at, PAGE);
+    assert_eq!((batch.refreshes[0].1, batch.refreshes[0].2), (at + 16, at + 24));
+    batch.add(&shadow, at, PAGE);
+    assert_eq!(batch.refreshes.len(), 1);
+    batch.title_written();
+    assert!(batch.ahead.is_empty());
+
+    batch.title_spans = false;
+    batch.ahead.insert(Arc::as_ptr(&shadow) as usize, (at, at + PAGE, 0));
+    batch.title_written_at(at + 16, 8);
+    batch.add(&shadow, at, PAGE);
+    assert_eq!((batch.refreshes[0].1, batch.refreshes[0].2), (at, at + PAGE));
+}
+
+#[test]
+fn title_spans_follow_the_same_page_through_another_view() {
+    // SAFETY: two views of one test section, kept for the life of the test process.
+    let views = unsafe {
+        let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, PAGE as u32, std::ptr::null());
+        let views = [0; 2].map(|_| MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE).Value as usize);
+        crate::title_memory_section(section as usize, PAGE as u64, true);
+        for at in views {
+            assert_ne!(at, 0);
+            crate::title_memory_remapped(at, PAGE);
+            crate::title_memory_view(at, PAGE, section as usize, 0);
+        }
+        views
+    };
+    let [at, alias] = views;
+    let shadow = Shadow::unbacked(at as u64, memory(PAGE), PAGE as u64, false);
+    let mut batch = Batch::reused();
+    batch.title_spans = true;
+    batch.ahead.insert(Arc::as_ptr(&shadow) as usize, (at, at + PAGE, 0));
+    batch.title_written_at(alias + 16, 8);
+    batch.add(&shadow, at, PAGE);
+    assert_eq!((batch.refreshes[0].1, batch.refreshes[0].2), (at, at + PAGE));
+}
+
 /// Title memory for the tests (never given back: copies of it stay in
 /// the guards): write-watched, or a view of a section.
 fn title(len: usize, view: bool) -> usize {

@@ -146,7 +146,7 @@ pub(crate) fn trim_spare_linear() {
     let spare = std::mem::take(&mut all.0);
     all.1 = 0;
     drop(all);
-    drop(spare); // The D3D12 objects go outside the lock.
+    crate::host::sweep_free::drop_aside(spare); // The D3D12 objects go outside the lock.
 }
 
 /// A device-local buffer of `total` bytes shaders may write, in the common
@@ -3409,8 +3409,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         );
         return None;
     };
-    if layout.desc.swizzle.xor() {
-        once!(?desc, "texture contents in an XOR mode not uploaded");
+    if !layout.addressable() {
+        once!(?desc, "texture contents in an unaddressable layout not uploaded");
         return None;
     }
     let host = host()?;
