@@ -1254,7 +1254,7 @@ fn scheduler() -> Option<&'static Scheduler> {
     let workers = match number("VICTORY_DSTORAGE_WORKERS") {
         Some(n) if n > 0 => n as usize,
         _ => victory_gpu::off_the_frames_cores(),
-    };
+    }.clamp(1, 64);
     let scheduler = SCHEDULER.get_or_init(|| Scheduler {
         lanes: Mutex::new(Lanes {
             lanes: HashMap::new(),

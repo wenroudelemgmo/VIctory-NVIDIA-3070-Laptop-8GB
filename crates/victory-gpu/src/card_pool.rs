@@ -75,11 +75,11 @@ impl Pool {
 
     /// A block and its first slot of `n` free ones in a row.
     fn room(&self, n: u32) -> Option<(usize, u32)> {
-        self.blocks.iter().enumerate().find_map(|(b, block)| {
+        self.blocks.iter().enumerate().filter_map(|(b, block)| {
             (0..=SLOTS - n)
                 .find(|&first| block.used & mask(first, n) == 0)
-                .map(|first| (b, first))
-        })
+                .map(|first| (block.used.count_ones(), std::cmp::Reverse(b), first))
+        }).max().map(|(_, std::cmp::Reverse(block), first)| (block, first))
     }
 
     /// Room for `n` slots: in a block there, else after a reclaim, else in a
@@ -128,6 +128,30 @@ impl Pool {
         }
         Some((self.blocks.len() - 1, 0))
     }
+}
+
+/// Drop empty device-local heaps under pressure after their last buffer dies.
+pub(crate) fn trim_empty() {
+    let freed = {
+        let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pool) = guard.as_mut() else { return };
+        pool.reclaim();
+        let mut freed = Vec::new();
+        let mut moved = Vec::with_capacity(pool.blocks.len());
+        for block in std::mem::take(&mut pool.blocks) {
+            moved.push(pool.blocks.len());
+            if block.used == 0 {
+                freed.push(block);
+            } else {
+                pool.blocks.push(block);
+            }
+        }
+        for (_, index, ..) in pool.live.values_mut() {
+            *index = moved[*index];
+        }
+        freed
+    };
+    drop(freed);
 }
 
 /// A buffer of `size` bytes in the card's own memory that shaders may write

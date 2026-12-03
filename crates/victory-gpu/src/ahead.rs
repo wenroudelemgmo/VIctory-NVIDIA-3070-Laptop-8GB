@@ -152,6 +152,20 @@ fn trim_idle<T>(pool: &Mutex<Vec<T>>, keep: usize) {
     drop(gone);
 }
 
+/// Release unissued buffers where their memory is needed by the texture pool.
+pub(crate) fn trim_buffer_pools(host_pressure: bool, video: Option<[u64; 4]>) {
+    let small_card_pressure = video.is_some_and(|[budget, used, ..]| {
+        budget > 0 && budget <= (7500 << 20) && used.saturating_mul(100) >= budget.saturating_mul(82)
+    });
+    if host_pressure {
+        trim_idle(&SHARED, 0);
+    }
+    if host_pressure || small_card_pressure {
+        trim_idle(&CARD, 0);
+        crate::card_pool::trim_empty();
+    }
+}
+
 /// A buffer of [`SIZE`] in the card's memory, if [`CARD_WANTED`] is already set and one is
 /// in store. Never starts [`fill`], so tools like `victory warm` do not spawn it.
 pub(crate) fn card_if_ready() -> Option<ID3D12Resource> {
@@ -241,8 +255,8 @@ fn fill() {
         let card_room = card_wanted
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
         let (more_shared, more_card) = (
-            shared < want && !ram_high,
-            card < want && card_room && !ram_high && !card_high,
+            shared < want && !ram_high && !crate::residency::pressured(),
+            card < want && card_room && !ram_high && !card_high && !crate::residency::pressured(),
         );
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {

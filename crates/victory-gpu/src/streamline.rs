@@ -79,9 +79,10 @@ pub struct Asked {
     /// without the interface is copied or tagged where the title draws its
     /// interface into the frame (Series X).
     pub hudless: bool,
-    /// `VICTORY_STREAMLINE_PRESENT=1`: with DLSS and no frame generation,
-    /// our swap chain is Streamline's proxy of it, so that Streamline sees
-    /// the presents (its bookkeeping per frame).
+    /// `VICTORY_STREAMLINE_PRESENT=0`: disables wrapping the swap chain with
+    /// Streamline's proxy when DLSS runs without frame generation (default: on
+    /// so Streamline observes every present, updates its VRAM budget, and frees
+    /// retired resources instead of logging `presentCommon() was not observed`).
     pub present_hook: bool,
     /// `VICTORY_FSR_FRAMEGEN=1`: AMD FSR 3 frame generation where DLSS Frame
     /// Generation does not run ([`fsr`]), from `fidelityfx_dir`
@@ -127,7 +128,7 @@ impl Asked {
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
-            present_hook: on("VICTORY_STREAMLINE_PRESENT"),
+            present_hook: parse_present_hook(var("VICTORY_STREAMLINE_PRESENT").as_deref()),
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
             series_s: var("VICTORY_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
@@ -155,6 +156,10 @@ impl Asked {
         self.mode = mode;
         true
     }
+}
+
+fn parse_present_hook(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
 }
 
 /// What [`init`] made available: the upscaling (the title's renderer may be
@@ -305,6 +310,9 @@ struct Calls {
     optimal: Vec<([u32; 2], u32, Option<[[u32; 2]; 3]>)>,
     /// The mode, sizes and preset the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
+    /// Last render frame that evaluated DLSS SR (used to detect skipped-frame
+    /// discontinuities such as pause menu / loading transitions).
+    last_eval_frame: Option<u64>,
     /// Frame generation: on, the frames for each rendered one last asked of it (0 off), and
     /// the frame whose simulation began.
     framegen_on: bool,
@@ -317,6 +325,7 @@ struct Calls {
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
     optimal: Vec::new(),
     last: None,
+    last_eval_frame: None,
     framegen_on: false,
     framegen_times: 0,
     simulating: None,
@@ -1410,13 +1419,10 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     }
 }
 
-/// `VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame generation: Streamline's
-/// proxy of `swap_chain`, whose Present, ResizeBuffers and GetBuffer run
-/// Streamline's hooks first (its common plugin frees what it retired and
-/// keeps its video memory budget at each present; without it, it logs
-/// "presentCommon() was not observed" after 60 upscalings and frees nothing
-/// it retired). `swap_chain` itself if the switch is off, frame generation
-/// owns the swap chain, or the upgrade fails.
+/// With DLSS and no frame generation, wraps `swap_chain` in Streamline's
+/// proxy. Its present hook updates the VRAM budget and frees retired objects.
+/// The original chain is returned when disabled (`VICTORY_STREAMLINE_PRESENT=0`),
+/// when frame generation owns it, or when the upgrade fails.
 pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     let (Some(plan), Some(sl)) = (PLAN.get(), SL.get()) else { return swap_chain };
     if !plan.asked.present_hook || !plan.dlss || !DLSS_READY.load(Acquire) || SWAP_CHAIN_PROXIED.load(Acquire) {
@@ -1433,7 +1439,7 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
         );
         return swap_chain;
     }
-    tracing::info!("Streamline: our swap chain is Streamline's proxy of it (VICTORY_STREAMLINE_PRESENT=1): it sees every present");
+    tracing::info!("Streamline: our swap chain is Streamline's proxy of it (VICTORY_STREAMLINE_PRESENT!=0): it sees every present");
     PRESENT_HOOKED.store(true, Release);
     // SAFETY: the proxy's one reference, now ours; it implements the swap
     // chain interfaces up to IDXGISwapChain4 and holds the swap chain.
@@ -2106,8 +2112,8 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             display_motion_vectors = camera.display_motion_vectors(),
             jitter = ?recorded.jitter,
             mvec_scale = ?recorded.mvec_scale,
-            near = camera.near,
-            far = camera.far,
+            near = recorded.near,
+            far = recorded.far,
             fov = camera.fov_y,
             formats = ?formats(&textures),
             evaluations = all,
@@ -2140,6 +2146,8 @@ struct Recorded {
     changed: bool,
     jitter: [f32; 2],
     mvec_scale: [f32; 2],
+    near: f32,
+    far: f32,
     /// Recorded with the card's memory past its budget ([`evaluated`]).
     over_budget: bool,
 }
@@ -2181,6 +2189,10 @@ fn state_read(code: i32) -> bool {
 /// or one where it read nothing ([`state_read`]).
 fn most_generated(code: i32, max: u32) -> u32 {
     if state_read(code) { max.max(1) } else { 1 }
+}
+
+fn should_reset_dlss(raw_reset: bool, changed: bool, last_frame: Option<u64>, cur_frame: u64) -> bool {
+    raw_reset || changed || last_frame.is_some_and(|prev| cur_frame.saturating_sub(prev) > 2)
 }
 
 /// The DLSS evaluation of `textures` recorded into the open command list
@@ -2258,7 +2270,13 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         Some(opt)
     };
     let modes = selected.as_ref().map_or(plan::MODES.as_slice(), std::slice::from_ref);
-    let sizes: Vec<(u32, Option<[u32; 2]>)> = modes.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
+    // Streamline 2.x NGX rejects Ultra Quality before returning valid sizes.
+    let sizes: Vec<(u32, Option<[u32; 2]>)> = modes
+        .iter()
+        .copied()
+        .filter(|&m| m != abi::DLSS_ULTRA_QUALITY)
+        .map(|m| (m, optimal(&mut calls, m)))
+        .collect();
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
     let Some(mode) = plan::pick_mode(camera.render, output, optimal_of_mode) else {
         // Said once, with what would work: the line below repeats every frame and names
@@ -2289,9 +2307,11 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
     }
     let changed = calls.last != Some((mode, camera.render, output));
-    calls.last = Some((mode, camera.render, output));
-    *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
+    let cur_frame = crate::frame::current();
+    let reset = should_reset_dlss(camera.reset, changed, calls.last_eval_frame, cur_frame);
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
+    let mut camera = camera.planes_in_order();
+    camera.reset = reset;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
@@ -2326,12 +2346,17 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     if let Some(began) = began {
         spent(T_UPSCALE, began);
     }
+    calls.last = Some((mode, camera.render, output));
+    calls.last_eval_frame = Some(cur_frame);
+    *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
     Ok(Recorded {
         mode,
         optimal: optimal_of_mode(mode),
         changed,
         jitter: constants.jitter_offset,
         mvec_scale: constants.mvec_scale,
+        near: constants.camera_near,
+        far: constants.camera_far,
         over_budget,
     })
 }
@@ -2347,6 +2372,7 @@ pub fn upscaler_destroyed(context: usize) {
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
     calls.last = None;
+    calls.last_eval_frame = None;
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
 }
 
@@ -3161,8 +3187,8 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     };
     asked.dlss = true;
     let check_fsr_framegen = present && asked.fsr_framegen;
-    // (`VICTORY_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
-    asked.framegen = !asked.present_hook && !check_fsr_framegen;
+    let explicit_present_only = std::env::var_os("VICTORY_STREAMLINE_PRESENT").is_some_and(|v| v == "1");
+    asked.framegen = !explicit_present_only && !check_fsr_framegen;
     let outcome = match load_and_init(&asked, false, mfg_loaded()) {
         Ok(outcome) => outcome,
         Err(why) => return vec![format!("Streamline did not load from {}: {why}", asked.dir.display())],
@@ -3995,5 +4021,39 @@ mod framegen_tests {
         assert_eq!(resolve_generated(3, -1, 0), 3, "Query failure preserves asked multiplier");
         assert_eq!(resolve_generated(4, 1, 1), 4, "Non-zero error code preserves asked multiplier");
         assert_eq!(resolve_generated(5, 0, 0), 5, "Zero max from driver falls back to asked multiplier");
+    }
+
+    #[test]
+    fn present_hook_defaults_on_and_disables_only_when_zero() {
+        assert!(parse_present_hook(None));
+        assert!(parse_present_hook(Some("1")));
+        assert!(!parse_present_hook(Some("0")));
+    }
+
+    #[test]
+    fn should_reset_dlss_detects_cuts_and_menu_gaps_and_orders_planes() {
+        assert!(!should_reset_dlss(false, false, None, 0));
+        assert!(!should_reset_dlss(false, false, Some(10), 11));
+        assert!(!should_reset_dlss(false, false, Some(10), 12));
+        assert!(should_reset_dlss(false, false, Some(10), 13));
+        assert!(should_reset_dlss(true, false, Some(10), 11));
+        assert!(should_reset_dlss(false, true, Some(10), 11));
+
+        let camera = plan::Camera {
+            jitter: [0.25, -0.25],
+            motion_scale: [1664.0, 936.0],
+            render: [1664, 936],
+            output: [2560, 1440],
+            near: 10_000.0,
+            far: 0.15,
+            fov_y: 0.47,
+            reset: false,
+            flags: plan::FFX_DEPTH_INVERTED | plan::FFX_HIGH_DYNAMIC_RANGE,
+        };
+        let ordered = camera.planes_in_order().constants([1.0, 1.0], [1.0, 1.0]);
+        assert_eq!(ordered.camera_near, 0.15);
+        assert_eq!(ordered.camera_far, 10_000.0);
+        // Must produce a finite reverse-Z projection row `[2][2] != 0`, not the infinite fallback.
+        assert!(ordered.camera_view_to_clip[2][2].abs() > 1e-6);
     }
 }

@@ -26,11 +26,11 @@
 //! With the builder running the title's rays find something and its traced
 //! diffuse light is its own; but while the structures its rays walk are
 //! partly wrong, that light flickers and goes black indoors (walls and
-//! ceilings under lit lamps). `VICTORY_AMBIENT_RT=<least>,<most>` (off by
+//! ceilings under lit lamps). `VICTORY_AMBIENT_RT=<least>[,<most>[,<level>]]` (off by
 //! default, [`rt_band`]) keeps the diffuse stand-in on with rays too, and
 //! keeps what the resolve left between `least` and `most` times the
-//! estimate (`VICTORY_AMBIENT`'s share: without one, or with a constant,
-//! the band does nothing); reflections and the air stay the title's then,
+//! estimate (at the supplied level, the configured estimate's share, or
+//! 0.8). Reflections and the air stay the title's then,
 //! and `VICTORY_PROBE_NEUTRAL` does not replace the traced light.
 //! From avatarmanz/VIctory-7900XTX 77137b9 and 126acb3 (GPL-3.0-or-later),
 //! which ships it at 0.7,1.5.
@@ -169,72 +169,68 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
-/// Whether the stand-in runs after the title's program of `role`: set, and
-/// the title's rays find nothing; or, with them, the band asked for, the
-/// estimate on and the program one of the diffuse light's ([`runs`]). With
-/// no stand-in set the builder is not asked (asking it can make its
-/// pipelines).
+/// Without rays the configured stand-ins run normally. With software rays
+/// the opt-in band applies to the diffuse passes alone.
 pub(crate) fn on(role: Role) -> bool {
-    let set = set();
-    if set == Set::Off && specular().is_none() {
+    let any = set() != Set::Off || specular().is_some();
+    let band = band_now().is_some();
+    if !any && !band {
         return false;
     }
-    let builder = crate::pipeline::rays_found();
-    runs(role, true, matches!(set, Set::Estimate(_)), builder, builder && band_now().is_some())
+    if crate::hwrt::active() {
+        return false;
+    }
+    runs(role, any, crate::pipeline::builder_runs(), band)
 }
 
-/// [`on`] from what it depends on: `any` stand-in set, the diffuse one an
-/// `estimate`, the `builder` running, the `band` asked for. Frames where the
-/// builder rests count as frames without rays, as for `VICTORY_AMBIENT`.
-fn runs(role: Role, any: bool, estimate: bool, builder: bool, band: bool) -> bool {
+fn runs(role: Role, any: bool, builder: bool, band: bool) -> bool {
     if builder {
-        band && estimate && matches!(role, Role::Resolve | Role::Radiance)
+        band && matches!(role, Role::Resolve | Role::Radiance)
     } else {
         any
     }
 }
 
-/// With ray tracing (`VICTORY_AMBIENT_RT=<least>,<most>`; unset: off, the
+/// With ray tracing (`VICTORY_AMBIENT_RT=<least>[,<most>[,<level>]]`; unset: off, the
 /// title's own light whenever the builder runs): the diffuse light the
 /// title's resolve leaves is kept between `least` and `most` times the
 /// estimate, its detail inside the band, its swings and black rooms not.
-/// The estimate is `VICTORY_AMBIENT`'s share (`victory play` sets 0.8): with
-/// it unset or a constant, the band does nothing, and says so once.
-/// (77137b9's third field, a share of its own, is not taken.)
+/// An explicit level controls the estimate. The two-field configuration
+/// takes the level from `VICTORY_AMBIENT` when it is an estimate.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Band {
     least: f32,
     most: f32,
+    level: Option<f32>,
 }
 
 /// What `VICTORY_AMBIENT_RT` is when only `VICTORY_AB` names it.
 #[cfg(feature = "diagnostics")]
-const BAND: Band = Band { least: 0.7, most: 1.5 };
+const BAND: Band = Band { least: 0.7, most: 1.5, level: None };
 
 fn parse_band(set: &str) -> Option<Band> {
+    if set.trim() == "0" {
+        return None;
+    }
     let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
     let least = parts.next().flatten()?;
     // The top is never under the floor; a missing top is four times, as without rays.
     let most = parts.next().flatten().unwrap_or(4.0).max(least).max(1e-3);
-    Some(Band { least, most })
+    let level = parts.next().flatten().filter(|v| *v > 0.0);
+    Some(Band { least, most, level })
 }
 
 fn rt_band() -> Option<Band> {
     static SET: OnceLock<Option<Band>> = OnceLock::new();
     *SET.get_or_init(|| {
         let text = std::env::var("VICTORY_AMBIENT_RT").ok()?;
-        let Some(band) = parse_band(&text) else {
-            tracing::warn!(set = %text, "VICTORY_AMBIENT_RT is not <least>,<most>: no band");
-            return None;
-        };
-        if !matches!(set(), Set::Estimate(_)) {
-            tracing::warn!("VICTORY_AMBIENT_RT needs VICTORY_AMBIENT=<share> (the estimate): no band");
-            return None;
-        }
-        if text.split(',').count() > 2 {
-            tracing::warn!(set = %text, "VICTORY_AMBIENT_RT: only <least>,<most> are taken");
-        }
-        tracing::info!(least = band.least, most = band.most, "the stand-in keeps the traced indirect light in a band (VICTORY_AMBIENT_RT)");
+        let band = parse_band(&text)?;
+        tracing::info!(
+            least = band.least,
+            most = band.most,
+            level = band.level.unwrap_or_else(|| band_level(set())),
+            "the stand-in keeps the traced indirect light in a band (VICTORY_AMBIENT_RT)"
+        );
         Some(band)
     })
 }
@@ -249,12 +245,10 @@ fn band_now() -> Option<Band> {
     rt_band()
 }
 
-/// The multiples of the estimate the title's leftover light is kept
-/// between ([`bounds_of`]).
-fn bounds() -> (f32, f32) {
-    match band_now() {
-        Some(band) => bounds_of(Some(band), crate::pipeline::rays_found()),
-        None => bounds_of(None, false),
+fn band_level(set: Set) -> f32 {
+    match set {
+        Set::Estimate(level) => level,
+        _ => 0.8,
     }
 }
 
@@ -325,22 +319,28 @@ fn garbage() -> u32 {
     })
 }
 
-/// Close-up room light floor (`VICTORY_AMBIENT_FLOOR=<share>[,<least>]`, e.g.
-/// `0.6` or `0.6,0.2`; off by default). Prevents close views of indoor walls
+/// Close-up room light floor (`VICTORY_AMBIENT_FLOOR=<share>[,<least>[,<max_dist_m>]]`,
+/// e.g. `0.6,0.2,8`; off by default, 3 m when no distance is supplied). Prevents close views of indoor walls
 /// and characters from darkening to grainy blue when a wall fills the screen
 /// (ported from readmet3xt-lab/foxhound).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Floor {
     share: f32,
     least: f32,
+    max_dist_m: f32,
 }
 
 fn parse_floor(v: Option<&str>) -> Floor {
     let number = |s: Option<&str>| s.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0);
     let mut parts = v.unwrap_or("").split(',');
     let share = number(parts.next()).map_or(0.0, |v| v.min(1.0));
-    let least = if share > 0.0 { number(parts.next()).map_or(0.0, |v| v.min(4.0)) } else { 0.0 };
-    Floor { share, least }
+    let least = number(parts.next()).filter(|_| share > 0.0).map_or(0.0, |v| v.min(4.0));
+    let max_dist_m = parts
+        .next()
+        .and_then(|p| p.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(3.0, |v| v.clamp(2.0, 16.0));
+    Floor { share, least, max_dist_m }
 }
 
 fn floor_set() -> Floor {
@@ -368,14 +368,15 @@ fn floor_line(stats: usize) {
         p.add(4).write_volatile(0);
     }
     if frames > 0 {
-        let Floor { share, least } = floor_set();
+        let Floor { share, least, max_dist_m } = floor_set();
         tracing::info!(
             frames,
             rose,
             held,
             level = f32::from_bits(level),
             distance_m = f32::from_bits(dist),
-            "ambient floor (VICTORY_AMBIENT_FLOOR={share},{least}), last 5 s: in {rose} of {frames} frames it lit a close view; \
+            max_dist_m,
+            "ambient floor (VICTORY_AMBIENT_FLOOR={share},{least},{max_dist_m}), last 5 s: in {rose} of {frames} frames it lit a close view; \
              in {held} the view had too little depth to tell (floor held); its level {:.3}, view {:.1} m deep",
             f32::from_bits(level),
             f32::from_bits(dist)
@@ -738,8 +739,9 @@ void mean(uint gi : SV_GroupIndex) {
             float now_luma = dot(capped_now, LUMA);
             if (now_luma > 1.0) capped_now *= (1.0 / now_luma);
             bool unknown = there < 36 && fl.a >= 0.0 && any(fl.rgb != 0.0);
-            float3 f = unknown ? fl.rgb : fl.a < 0.0 || dist >= 3.0 || all(fl.rgb == 0.0) ? capped_now : max(lerp(fl.rgb, capped_now, 0.02), capped_now);
-            float close = unknown ? fl.a : saturate((3.0 - dist) / 2.0);
+            float max_dist_m = air;
+            float3 f = unknown ? fl.rgb : fl.a < 0.0 || dist >= max_dist_m || all(fl.rgb == 0.0) ? capped_now : max(lerp(fl.rgb, capped_now, 0.02), capped_now);
+            float close = unknown ? fl.a : saturate((max_dist_m - dist) / max(2.0, max_dist_m * 0.5));
             cells[FLOOR] = float4(f, close);
             InterlockedAdd(stats[0], 1);
             if (unknown) InterlockedAdd(stats[4], 1);
@@ -1335,6 +1337,8 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
 /// places in them of the band's top and floor (`most`, `least`).
 const WORDS: usize = 34;
 const MOST: usize = 9;
+/// Air, alpha, or reflection parameter, or the distance knee for `mean`.
+const ROLE_PARAMETER: usize = 10;
 const LEAST: usize = 13;
 
 /// Bytes of the cells' buffer, points' buffer, and kept-depth buffer.
@@ -1627,9 +1631,6 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the points have been gathered once (by either stand-in): what
-/// [`without_depth`] may read of them.
-static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Frame number, packed depth dimensions, and depth descriptor handle for which
 /// `place`+`gather` already ran, so two passes reading the EXACT same depth view
 /// in one frame share one `points` pass without cross-contaminating distinct
@@ -1853,7 +1854,11 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     list.keep(&pass.points);
     list.keep(&pass.depths);
     list.keep(&pass.stats.0);
-    let gathered = if GATHERED.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
+    let gathered = if gathered_points_fresh(GATHERED_FRAME.load(Ordering::Acquire), crate::frame::current()) {
+        1.0f32
+    } else {
+        0.0
+    };
     let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
         *to = v.to_bits();
@@ -1880,6 +1885,12 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     true
 }
 
+/// The depthless reflection pass may use this or the previous frame's
+/// points; when older it uses the current room mean.
+fn gathered_points_fresh(gathered: u64, frame: u64) -> bool {
+    gathered != u64::MAX && frame.checked_sub(gathered).is_some_and(|age| age <= 1)
+}
+
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
@@ -1890,7 +1901,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
-    let (level, constant) = match (role, set(), specular()) {
+    let set = set();
+    let rt_band = band_now().filter(|_| !crate::hwrt::active() && crate::pipeline::builder_runs());
+    let diffuse = matches!(role, Role::Radiance | Role::Resolve);
+    let set = match rt_band {
+        Some(band) if diffuse => Set::Estimate(band.level.unwrap_or_else(|| band_level(set))),
+        Some(_) => return false,
+        None => set,
+    };
+    let (level, constant) = match (role, set, specular()) {
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
@@ -1957,17 +1976,19 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
-    let (least, most) = bounds();
-    let Floor { share: floor_share, least: floor_least } = if pass.stats.1.is_some() {
+    let (least, most) = bounds_of(rt_band, rt_band.is_some());
+    let Floor { share: floor_share, least: floor_least, max_dist_m } = if pass.stats.1.is_some() {
         floor_set()
     } else {
-        Floor { share: 0.0, least: 0.0 }
+        Floor { share: 0.0, least: 0.0, max_dist_m: 3.0 }
     };
     words[6] = depth_w;
     words[7] = depth_h;
     words[8] = 0.04f32.to_bits();
     words[MOST] = most.to_bits();
-    words[10] = match role {
+    words[ROLE_PARAMETER] = match role {
+        // mean runs only in Radiance, where the air/alpha/reflect passes do not.
+        Role::Radiance => max_dist_m,
         Role::Alpha => alpha(),
         Role::Reflect => reflect_most(),
         _ => air(),
@@ -2038,19 +2059,19 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             uav_barrier(l);
         };
         let depth_key = views.depth.ptr ^ (u64::from(kept) << 63);
-        let need_gather = |frame: u64, depth_size: [u32; 2], depth_key: u64| -> bool {
-            let packed = (u64::from(depth_size[0]) << 32) | u64::from(depth_size[1]);
-            if GATHERED.load(Ordering::Relaxed)
-                && GATHERED_FRAME.load(Ordering::Relaxed) == frame
-                && GATHERED_DEPTH_SIZE.load(Ordering::Relaxed) == packed
-                && GATHERED_DEPTH_PTR.load(Ordering::Relaxed) == depth_key
-            {
-                return false;
-            }
-            GATHERED_FRAME.store(frame, Ordering::Relaxed);
-            GATHERED_DEPTH_SIZE.store(packed, Ordering::Relaxed);
+        let need_gather = || {
+            let gathered = GATHERED_FRAME.load(Ordering::Acquire);
+            gathered == u64::MAX
+                || gathered != frame
+                || GATHERED_DEPTH_SIZE.load(Ordering::Relaxed) != size_word
+                || GATHERED_DEPTH_PTR.load(Ordering::Relaxed) != depth_key
+        };
+        let gather = || {
+            run_scoped(&pass.place, 8, 9, 1, &pass.cells);
+            run_scoped(&pass.gather, 10, 12, 1, &pass.points);
+            GATHERED_DEPTH_SIZE.store(size_word, Ordering::Relaxed);
             GATHERED_DEPTH_PTR.store(depth_key, Ordering::Relaxed);
-            true
+            GATHERED_FRAME.store(frame, Ordering::Release);
         };
         match role {
             Role::Radiance => {
@@ -2076,10 +2097,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run_global(&pass.guard_reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Resolve => {
-                if constant == 0.0 && need_gather(frame, views.depth_size, depth_key) {
-                    run_scoped(&pass.place, 8, 9, 1, &pass.cells);
-                    run_scoped(&pass.gather, 10, 12, 1, &pass.points);
-                    GATHERED.store(true, Ordering::Relaxed);
+                if constant == 0.0 && need_gather() {
+                    gather();
                 }
                 run_global(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 if u64::from(views.depth_size[0]) * u64::from(views.depth_size[1]) * 4 <= DEPTH_BYTES {
@@ -2095,10 +2114,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
             }
             Role::Miss => {
-                if need_gather(frame, views.depth_size, depth_key) {
-                    run_scoped(&pass.place, 8, 9, 1, &pass.cells);
-                    run_scoped(&pass.gather, 10, 12, 1, &pass.points);
-                    GATHERED.store(true, Ordering::Relaxed);
+                if need_gather() {
+                    gather();
                 }
                 run_global(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -2340,7 +2357,7 @@ mod tests {
 
     #[test]
     fn the_floor_switch_is_a_share_or_off() {
-        let f = |share, least| Floor { share, least };
+        let f = |share, least| Floor { share, least, max_dist_m: 3.0 };
         assert_eq!(parse_floor(None), f(0.0, 0.0));
         assert_eq!(parse_floor(Some("0.6")), f(0.6, 0.0));
         assert_eq!(parse_floor(Some(" 0 ")), f(0.0, 0.0));
@@ -2354,12 +2371,14 @@ mod tests {
 
     #[test]
     fn the_band_with_rays() {
-        assert_eq!(parse_band("0.7,1.5"), Some(Band { least: 0.7, most: 1.5 }));
-        assert_eq!(parse_band(" 1 , 1 "), Some(Band { least: 1.0, most: 1.0 }));
+        assert_eq!(parse_band("0.7,1.5"), Some(Band { least: 0.7, most: 1.5, level: None }));
+        assert_eq!(parse_band(" 1 , 1 "), Some(Band { least: 1.0, most: 1.0, level: None }));
         // The top is never under the floor; a missing top is four times.
-        assert_eq!(parse_band("2,1"), Some(Band { least: 2.0, most: 2.0 }));
-        assert_eq!(parse_band("0.7"), Some(Band { least: 0.7, most: 4.0 }));
-        assert_eq!(parse_band("0,0"), Some(Band { least: 0.0, most: 1e-3 }));
+        assert_eq!(parse_band("2,1"), Some(Band { least: 2.0, most: 2.0, level: None }));
+        assert_eq!(parse_band("0.7"), Some(Band { least: 0.7, most: 4.0, level: None }));
+        assert_eq!(parse_band("0,0"), Some(Band { least: 0.0, most: 1e-3, level: None }));
+        assert_eq!(parse_band("0"), None);
+        assert_eq!(parse_band("0.5,2.0,0.7"), Some(Band { least: 0.5, most: 2.0, level: Some(0.7) }));
         assert_eq!(parse_band(""), None);
         assert_eq!(parse_band("x,1"), None);
         assert_eq!(parse_band("-1,1"), None);
@@ -2371,25 +2390,33 @@ mod tests {
         assert_eq!(bounds_of(None, false), (1.0, 4.0));
     }
 
-    /// Without rays every role as before; with them only the diffuse
-    /// light's keep and raise, and only with the band and the estimate on:
-    /// the title's reflections and air stay its own.
     #[test]
-    fn what_runs_with_rays() {
-        let all = [Role::Resolve, Role::Radiance, Role::Air, Role::Miss];
+    fn only_diffuse_is_bounded_with_software_rays() {
+        let all = [Role::Resolve, Role::Radiance, Role::Air, Role::Miss, Role::Reflect, Role::Alpha];
         for role in all {
-            for estimate in [false, true] {
-                assert!(runs(role, true, estimate, false, false), "{role:?} without rays");
-                assert!(!runs(role, false, estimate, false, false), "{role:?} not set");
-                assert!(!runs(role, true, estimate, true, false), "{role:?} with rays, no band");
-            }
-            // A constant or the reflections' stand-in alone: no band with rays.
-            assert!(!runs(role, true, false, true, true), "{role:?} with rays and band, no estimate");
+            assert!(runs(role, true, false, false));
+            assert!(!runs(role, false, false, true));
+            assert!(!runs(role, true, true, false));
+            assert_eq!(runs(role, false, true, true), matches!(role, Role::Resolve | Role::Radiance));
         }
-        assert!(runs(Role::Resolve, true, true, true, true));
-        assert!(runs(Role::Radiance, true, true, true, true));
-        assert!(!runs(Role::Air, true, true, true, true));
-        assert!(!runs(Role::Miss, true, true, true, true));
+    }
+
+    #[test]
+    fn depthless_reflections_accept_only_recent_gathered_points() {
+        assert!(!gathered_points_fresh(u64::MAX, 42));
+        assert!(gathered_points_fresh(42, 42));
+        assert!(gathered_points_fresh(41, 42));
+        assert!(!gathered_points_fresh(40, 42));
+        assert!(!gathered_points_fresh(43, 42));
+    }
+
+    #[test]
+    fn floor_defaults_to_three_metres_and_accepts_a_clamped_knee() {
+        assert_eq!(parse_floor(Some("0.6,0.25")), Floor { share: 0.6, least: 0.25, max_dist_m: 3.0 });
+        assert_eq!(parse_floor(Some("0.6,0.25,8")), Floor { share: 0.6, least: 0.25, max_dist_m: 8.0 });
+        assert_eq!(parse_floor(Some("0.6,,1")).max_dist_m, 2.0);
+        assert_eq!(parse_floor(Some("0.6,,20")).max_dist_m, 16.0);
+        assert_eq!(parse_floor(Some("0.6,,NaN")).max_dist_m, 3.0);
     }
 
     /// The root signature, the cbuffer and the words written agree, and the
@@ -2403,7 +2430,7 @@ mod tests {
         let names: Vec<&str> =
             block.split(';').map(str::trim).filter(|d| !d.is_empty()).map(|d| d.rsplit(' ').next().unwrap_or(d)).collect();
         assert_eq!(names.len(), WORDS, "{names:?}");
-        assert_eq!((names[MOST], names[LEAST]), ("most", "least"), "{names:?}");
+        assert_eq!((names[MOST], names[ROLE_PARAMETER], names[LEAST]), ("most", "air", "least"), "{names:?}");
     }
 
     #[test]
@@ -2805,7 +2832,7 @@ mod tests {
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     )]);
 
-                    // RS: RootConstants(18, b0), SRV(t0)=depth, UAV(u0)=light, UAV(u1)=cells, UAV(u2)=points, UAV(u3)=depths, UAV(u4)=stats.
+                    // RS: SRV(t0)=depth, UAV(u0)=light, UAV(u1)=cells, UAV(u2)=points, UAV(u3)=depths, UAV(u4)=stats.
                     let mut words = [0u32; WORDS];
                     words[0] = 1.0f32.to_bits(); // level
                     words[1] = 0.0f32.to_bits(); // constant

@@ -354,14 +354,21 @@ pub(crate) fn jobs(
     Some(out)
 }
 
-/// Records the detiling of `raw` (a staging buffer on the card's way, in
-/// an upload heap) into `linear` (a buffer shaders may write, in the
+/// Records the detiling of `raw` (a staging slice in an upload heap,
+/// beginning at `raw_base`) into `linear` (a buffer shaders may write, in the
 /// common state): `linear` goes to unordered access, the dispatches run,
 /// and it goes back to the common state, from which the copies into the
 /// texture take it (a buffer is promoted to the copy source state by the
 /// copy itself). Leaves the list's compute root signature and pipeline
 /// set to the detiler's.
-pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12Resource, linear: &ID3D12Resource, jobs: &[Job]) {
+pub(crate) fn record(
+    list: &ID3D12GraphicsCommandList,
+    d: &Detiler,
+    raw: &ID3D12Resource,
+    raw_base: u64,
+    linear: &ID3D12Resource,
+    jobs: &[Job],
+) {
     use crate::host::transition;
     // SAFETY: an open list; live buffers the caller keeps until the list
     // has run; the detiler's own root signature.
@@ -369,7 +376,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12
         crate::barstat::rb(list, &[transition(linear, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         list.SetComputeRootSignature(&d.root);
         list.SetPipelineState(&d.pso);
-        list.SetComputeRootShaderResourceView(1, raw.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(1, raw.GetGPUVirtualAddress() + raw_base);
         list.SetComputeRootUnorderedAccessView(2, linear.GetGPUVirtualAddress());
         for job in jobs {
             list.SetComputeRoot32BitConstants(0, CONSTANTS as u32, job.constants.as_ptr().cast(), 0);
@@ -553,12 +560,14 @@ mod tests {
             layout.detile(&tiled, mip, slice, linear, pitch, pitch * r as usize).unwrap();
         }
         // The card's way.
+        const RAW_BASE: u64 = 512;
         let raw = raw_layout(&layout);
         let jobs = jobs(&layout, &footprints, &rows, case.mips, &raw).expect("detilable on the card");
-        let upload = rig.buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, raw.bytes);
+        let upload = rig.buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, RAW_BASE + raw.bytes);
         let data = map(&upload);
-        // SAFETY: the mapping holds `raw.bytes`.
+        // SAFETY: the mapping holds the prefix and raw bytes.
         unsafe {
+            let data = data.add(RAW_BASE as usize);
             std::ptr::copy_nonoverlapping(tiled.as_ptr(), data, tiled.len());
             write_tables(&layout, &raw, data);
             write_mask(&raw, data, held);
@@ -566,7 +575,7 @@ mod tests {
         let linear = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, total);
         let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, total);
         rig.run(|list| {
-            record(list, d, &upload, &linear, &jobs);
+            record(list, d, &upload, RAW_BASE, &linear, &jobs);
             // SAFETY: an open list; the buffers outlive the run. The linear
             // buffer is promoted to the copy source state by the copy.
             unsafe { list.CopyBufferRegion(&back, 0, &linear, 0, total) };

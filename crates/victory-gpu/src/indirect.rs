@@ -133,8 +133,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         groups = g;
     } else if (active) {
         // The console supplies only X for mesh dispatches. Unfilled slots can have X above 65535.
+#if ONE_DIM
         uint x = src_args.Load(src_at);
+#else
+        uint3 counts = src_args.Load3(src_at);
+        uint x = counts.x;
+#endif
         if (x <= 65535u) {
+#if !ONE_DIM
+            x *= min(counts.y, 1u) * min(counts.z, 1u);
+#endif
             asked = x;
             cost = x * 128u;
             groups = uint3(x, 1u, 1u);
@@ -328,7 +336,15 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_card(device)), rest());
+    // Mesh records from terrain tessellation carry X followed by two reserved
+    // zero words. The old Y/Z multiplication dropped those draws.
+    let one_dim = crate::toggled!("VICTORY_MESH_ONE_DIM");
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n{source}",
+        widest(wide_card(device)),
+        rest(),
+        u8::from(one_dim),
+    );
     // The system's compiler, else DXC (`crate::hlsl`): Wine's builtin
     // d3dcompiler_47 refuses this shader's raw buffer loads, and without it
     // every indirect draw and dispatch is dropped (kc/nvidia).

@@ -411,28 +411,59 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Whether title texture `this` already has a lazily allocated colour twin.
+/// Shared between a depth+UAV resource and lists that wrote it before the
+/// colour twin existed. The slot holds only a weak link to the live twin.
 #[cfg(windows)]
-pub(crate) fn has_twin(this: This) -> bool {
-    if this.is_null() {
-        return false;
-    }
-    if !lazy_twins() {
-        // Made at the first question, so no sync into the twin is skipped
-        // (a twin made later started from stale content: block artifacts).
-        return ensure_twin(this).is_some();
-    }
-    let r = resource(this);
-    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    made.as_ref().is_some_and(|(_, twin)| twin.is_some())
+#[derive(Default)]
+pub(crate) struct TwinSlot {
+    state: std::sync::Mutex<(bool, std::sync::Weak<Twin>)>,
 }
 
-/// `VICTORY_LAZY_TWINS=1`: a depth texture's colour twin is made only when a
-/// view first needs it, and syncs into it are skipped until then.
 #[cfg(windows)]
-fn lazy_twins() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TWINS").is_some_and(|v| v == "1"))
+impl TwinSlot {
+    pub(crate) fn existing_twin(&self) -> Option<std::sync::Arc<Twin>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).1.upgrade()
+    }
+
+    pub(crate) fn submitted_depth_write(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = true;
+        if let Some(twin) = state.1.upgrade() {
+            twin.behind.fetch_or(2, Relaxed);
+        }
+    }
+
+    fn made(&self, twin: &std::sync::Arc<Twin>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 {
+            twin.behind.store(2, std::sync::atomic::Ordering::Relaxed);
+        }
+        state.1 = std::sync::Arc::downgrade(twin);
+    }
+
+    fn clear(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn twin_slot(this: This) -> Option<std::sync::Arc<TwinSlot>> {
+    if this.is_null() {
+        return None;
+    }
+    resource(this).host.twin_slot.clone()
+}
+
+/// The UAV barrier only names a twin that already exists.
+#[cfg(windows)]
+pub(crate) fn existing_twin_resource<'a>(
+    this: This,
+) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    let twin = twin_slot(this)?.existing_twin()?;
+    // SAFETY: as in `twin_resource`, the resource's host state or a retiring
+    // list holds the twin through use of the barrier.
+    Some(unsafe { &*std::ptr::from_ref(&twin.colour.texture) })
 }
 
 /// Ensures title texture `this`'s depth-UAV colour twin is allocated if eligible.
@@ -442,6 +473,7 @@ fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
     if this.is_null() {
         return None;
     }
+    let slot = twin_slot(this)?;
     // Ensure the primary host texture exists first.
     let _ = hosted(this, true)?;
     let r = resource(this);
@@ -461,6 +493,9 @@ fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
             twin = created.is_some(),
             "depth texture with unordered access (lazy twin)"
         );
+    }
+    if let Some(twin) = &created {
+        slot.made(twin);
     }
     *twin = created.clone();
     created
@@ -1702,6 +1737,7 @@ struct Hosted {
     slot_returned: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
+    twin_slot: Option<std::sync::Arc<TwinSlot>>,
     /// For want of the card's room its host copy is made from this level on
     /// ([`make_small`]; 0: none): the texture shows its small levels, not a
     /// stand-in or another texture, until [`grow_small`] lets it have the
@@ -2428,6 +2464,36 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// The console `(format, srv_dimension)` when a title shader resource view was
+/// created with a null description (`View::Shader(resource, None)`).
+#[cfg(windows)]
+pub(crate) fn default_view_kind(this: This) -> Option<(u32, u32)> {
+    const TEXTURE_1D: u32 = 2;
+    const TEXTURE_2D: u32 = 3;
+    const SRV_TEXTURE1D: u32 = 2;
+    const SRV_TEXTURE1D_ARRAY: u32 = 3;
+    const SRV_TEXTURE2D: u32 = 4;
+    const SRV_TEXTURE2D_ARRAY: u32 = 5;
+    const SRV_TEXTURE2DMS: u32 = 6;
+    const SRV_TEXTURE2DMS_ARRAY: u32 = 7;
+    const SRV_TEXTURE3D: u32 = 8;
+    if this.is_null() {
+        return None;
+    }
+    let desc = resource(this).desc;
+    let array = desc.depth_or_array_size > 1;
+    let dim = match desc.dimension {
+        TEXTURE_1D => if array { SRV_TEXTURE1D_ARRAY } else { SRV_TEXTURE1D },
+        TEXTURE_2D if desc.sample_count > 1 => {
+            if array { SRV_TEXTURE2DMS_ARRAY } else { SRV_TEXTURE2DMS }
+        }
+        TEXTURE_2D => if array { SRV_TEXTURE2D_ARRAY } else { SRV_TEXTURE2D },
+        TEXTURE_3D => SRV_TEXTURE3D,
+        _ => return None,
+    };
+    Some((desc.format, dim))
+}
+
 /// Whether a texture described by `desc` gets its host copy when a view of
 /// it is written into a view heap, instead of on its first use: one the
 /// host writes through unordered access alone (no target or depth flag)
@@ -2977,43 +3043,31 @@ fn first_upload_allowance_mb() -> u64 {
 /// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512) sets it; 0 keeps
 /// the old strict line.
 #[cfg(windows)]
-pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> bool {
-    let mb = first_upload_allowance_mb();
-    let filled = KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total();
-    // `VICTORY_TEXTURE_BUDGET_MB` was checked only once the normal room line
-    // had refused, so a card with room took textures past it. An explicit
-    // budget is a hard limit: no first upload may take the host copies past
-    // it, whatever the card still has free.
-    if let Some(limit) = texture_budget_limit() {
-        // Every host texture, not only the copies the title fills: the memory
-        // line's `host textures` bytes are what the card and the PC pay for.
-        let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
-        if total.saturating_add(reserve) > limit {
-            FIRST_UPLOAD_REASONS[FirstUpload::ExplicitBudget as usize]
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return false;
-        }
+pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> FirstUploadRoom {
+    use std::sync::atomic::Ordering::Relaxed;
+    let report = |why: FirstUpload, room| {
+        FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, Relaxed);
+        room
+    };
+    let total = HOST_TEXTURES[1].load(Relaxed);
+    let after = total.saturating_add(reserve);
+    let hard = texture_budget_limit();
+    if hard.is_some_and(|limit| after > limit) {
+        return report(FirstUpload::ExplicitBudget, FirstUploadRoom::Refused);
     }
-    // A card that runs out of its budget mid-frame has the driver refuse a
-    // command list and the run ends there (2026-11-30: 8 GiB card, texture
-    // copies 5.1 GiB of 7.4 GiB, "a host command list did not reset
-    // (0x8007000E)"). Keep `VICTORY_TEXTURE_KEEP_FREE_MB` (1 GiB by
-    // default, 0: off as before) of the card's budget free: the cap for the
-    // host copies is what the budget leaves after the other card bytes
-    // (render targets, buffers, scratch) and that reserve, so it moves with
-    // the scene instead of a fixed byte count.
-    if let Some(cap) = dynamic_texture_cap(memory) {
-        let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
-        if total.saturating_add(reserve) > cap {
-            FIRST_UPLOAD_REASONS[FirstUpload::ExplicitBudget as usize]
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return false;
-        }
-    }
-    // One look at the free part of the texture heaps: the same bytes are
-    // subtracted from `used` below, and are what a placed texture takes before
-    // a new block is asked for (pool.rs `texture_room`).
     let free_blocks = crate::pool::texture_room();
+    if dynamic_texture_cap_for(memory, total, free_blocks, keep_free_bytes()).is_some_and(|cap| after > cap) {
+        // A hole already accounts for its local heap bytes in DXGI usage.
+        // The caller holds a no-growth guard through the actual allocation.
+        let fits = first_upload_fits_pool(memory, reserve, free_blocks, crate::pool::texture_widest_free());
+        return if fits {
+            report(FirstUpload::Allow, FirstUploadRoom::Existing)
+        } else {
+            report(FirstUpload::ExplicitBudget, FirstUploadRoom::Refused)
+        };
+    }
+    let mb = first_upload_allowance_mb();
+    let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
     let counted = memory.map_or(0, |[_, used, ..]| {
         used.saturating_sub(free_blocks) + crate::shadow::card_room_kept() + targets_room_kept(memory)
     });
@@ -3032,8 +3086,28 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
         // pool.rs if it shows in a profile.
         if memory.is_some_and(|[budget, used, ..]| used >= budget) { crate::pool::texture_widest_free() } else { 0 },
     );
-    FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    why == FirstUpload::Allow
+    let room = if why == FirstUpload::Allow { FirstUploadRoom::Allowed } else { FirstUploadRoom::Refused };
+    report(why, room)
+}
+
+#[cfg(windows)]
+pub(crate) enum FirstUploadRoom {
+    Refused,
+    Existing,
+    Allowed,
+}
+
+#[cfg(any(windows, test))]
+fn first_upload_fits_pool(memory: Option<[u64; 4]>, reserve: u64, free: u64, widest: u64) -> bool {
+    reserve > 0 && reserve <= free && reserve <= widest
+        && memory.is_some_and(|[budget, used, ..]| used < budget)
+}
+
+#[cfg(windows)]
+pub(crate) fn within_texture_budget(reserve: u64) -> bool {
+    texture_budget_limit().is_none_or(|limit| {
+        HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed).saturating_add(reserve) <= limit
+    })
 }
 
 /// Why a slot that has never had a host texture was refused or admitted just
@@ -3863,7 +3937,7 @@ pub(crate) fn let_go_idle() {
                 used,
                 used != 0 && crate::host::long_ago(used, STREAMED_OUT_IDLE_MS, IDLE_FRAMES),
                 crate::texture::host_wrote(at),
-            ) || crate::texture::committed(r.data().cast_const(), 1)
+            ) || !fully_unmapped(r)
             {
                 continue;
             }
@@ -3873,6 +3947,7 @@ pub(crate) fn let_go_idle() {
                     crate::host::long_ago(r.host.used.load(Relaxed), STREAMED_OUT_IDLE_MS, IDLE_FRAMES)
                         && std::sync::Arc::strong_count(host) == 1
                         && crate::host::references(&host.texture) == 1
+                        && fully_unmapped(r)
                 });
                 if free {
                     let Some(copy) = r.take_unmapped_host(&mut made) else { continue };
@@ -4715,6 +4790,7 @@ fn reclaim_dead_render_targets_with(
                     if copy.is_some() {
                         r.host.used.store(0, Relaxed);
                         r.host.twin_tried.store(false, Relaxed);
+                        if let Some(slot) = &r.host.twin_slot { slot.clear(); }
                     }
                     (copy, None)
                 } else {
@@ -4778,6 +4854,7 @@ fn reclaim_dead_render_targets_with(
                         if idle {
                             r.host.used.store(0, Relaxed);
                             r.host.twin_tried.store(false, Relaxed);
+                            if let Some(slot) = &r.host.twin_slot { slot.clear(); }
                             (made.take(), true)
                         } else {
                             (None, true)
@@ -4934,6 +5011,14 @@ struct SlotVictim {
 
 /// [`slot_evict`]'s look at title texture `at`; the caller holds the table.
 #[cfg(windows)]
+fn fully_unmapped(r: &Resource) -> bool {
+    r.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+        && !crate::texture::committed(r.data().cast_const(), 1)
+        && footprint(&r.desc).is_some_and(|f| f.size > 0
+            && crate::texture::mapped_bytes(r.data().cast_const(), f.size as usize) == 0)
+}
+
+#[cfg(windows)]
 fn slot_look(at: usize, job: &SlotJob, look: &mut SlotLook) {
     use std::sync::atomic::Ordering::Relaxed;
     // SAFETY: as in `let_go_idle` (the caller holds the table).
@@ -4946,7 +5031,7 @@ fn slot_look(at: usize, job: &SlotJob, look: &mut SlotLook) {
         return;
     }
     let stamp = r.host.used.load(Relaxed);
-    if stamp == 0 || !crate::host::long_ago(stamp, job.evict_idle_ms, job.frames) {
+    if stamp == 0 || !crate::host::long_ago(stamp, job.evict_idle_ms, job.frames) || !fully_unmapped(r) {
         return;
     }
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -4968,7 +5053,7 @@ fn slot_choose(look: SlotLook, job: &SlotJob) -> Vec<SlotVictim> {
     if copies.is_empty() {
         return Vec::new();
     }
-    let (mut slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, job.frame, job.cutoff);
+    let (mut slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, job.frame, job.cutoff, true);
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);
@@ -5144,7 +5229,7 @@ fn slot_still_victim(victim: &SlotVictim, job: &SlotJob) -> bool {
         }
     };
     // (The slots after the table, as in the look.)
-    same && crate::descriptor::slots_still_evictable(victim.raw, &victim.slots, crate::frame::current(), job.cutoff)
+    same && crate::descriptor::slots_still_evictable(victim.raw, &victim.slots, crate::frame::current(), job.cutoff, true)
 }
 
 /// Lets go of the host copies of `victims` with their slots; how many and
@@ -5175,7 +5260,7 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
                 let r = unsafe { &*(at as *const Resource) };
                 let gone = {
                     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                    let idle = !changed && made.as_ref().is_some_and(|(host, _)| {
+                    let idle = !changed && fully_unmapped(r) && made.as_ref().is_some_and(|(host, _)| {
                         crate::host::long_ago(r.host.used.load(Relaxed), evict_idle_ms, frames)
                             && std::sync::Arc::strong_count(host) == 1
                             && windows::core::Interface::as_raw(&host.texture) as usize == raw
@@ -5212,6 +5297,8 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
                 // Used meanwhile: its slots are made again before the next
                 // submission.
                 SLOT_EVICT[6].fetch_add(1, Relaxed);
+                let slots: Vec<_> = slots.iter().map(|slot| (slot.heap, slot.index)).collect();
+                crate::descriptor::requeue_slots(at, &slots);
                 crate::descriptor::texture_made(at);
             }
             None => {}
@@ -6260,6 +6347,8 @@ fn hand_out_resource(
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
+            twin_slot: (desc.dimension != BUFFER && desc.flags & 6 == 6)
+                .then(|| std::sync::Arc::new(TwinSlot::default())),
             small: std::sync::atomic::AtomicU32::new(0),
         },
     });
@@ -6287,6 +6376,52 @@ fn hand_out_resource(
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_committed_texture(
+    width: u64,
+    height: u32,
+    format: u32,
+    flags: u32,
+    state: u32,
+) -> This {
+    let props = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
+    };
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags,
+    };
+    let mut out = std::ptr::null();
+    assert_eq!(
+        create_committed(
+            std::ptr::null(),
+            &props,
+            0,
+            &desc,
+            state,
+            std::ptr::null(),
+            &RESOURCE_IIDS[0],
+            &mut out,
+        ),
+        S_OK
+    );
+    out
+}
+
 
 #[cfg(windows)]
 impl Drop for Resource {
@@ -10239,6 +10374,17 @@ float4 lit() : SV_Target { return 1.0; }
             assert_eq!((footprint.Footprint.Width, footprint.Footprint.Height), (16, 16));
         }
         assert!(host_target(texture.0, 4).is_none(), "beyond both planes");
+    }
+
+    #[test]
+    fn first_upload_can_use_a_pool_hole_under_the_dynamic_cap() {
+        let under = Some([1024, 960, 0, 0]);
+        assert!(first_upload_fits_pool(under, 64, 128, 64));
+        assert!(!first_upload_fits_pool(under, 65, 128, 64));
+        assert!(!first_upload_fits_pool(under, 64, 63, 64));
+        assert!(!first_upload_fits_pool(under, 0, 128, 64));
+        assert!(!first_upload_fits_pool(Some([1024, 1024, 0, 0]), 64, 128, 64));
+        assert!(!first_upload_fits_pool(Some([1024, 1025, 0, 0]), 64, 128, 64));
     }
 
     #[test]

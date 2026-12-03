@@ -1045,7 +1045,6 @@ fn prewarm_once() {
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
     prewarm_once();
     let began = std::time::Instant::now();
-    pass(host)?;
     let mut scratch = TakeScratchGuard::take();
     let mut plan = PlanBuffers::take();
     // Runs of whole words of the copy: only those are pairs. (A byte beside
@@ -1053,6 +1052,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
     let summary = plan_dirty_ranges(dirty.iter().map(|(_, ranges)| ranges.as_slice()), &mut plan, &mut scratch.0.chunk_plans);
     if summary.used == 0 {
         return None;
+    }
+    if plan.copies.iter().any(|copy| copy.pairs.1 != 0) {
+        pass(host)?;
     }
     let memory = memory(host, summary.used)?;
     scratch.0.moves.reserve(plan.runs.len());

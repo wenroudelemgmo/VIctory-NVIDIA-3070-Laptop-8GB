@@ -1334,7 +1334,13 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
     let max = l.s.m.f32(super::HDR_MAX.to_bits());
 
     let preds_before = l.s.m.cmp_preds().len();
-    let scrubbed = l.scrub_nan_value(sample);
+    let prev_mode = super::hdr::TEST_NAN_SCRUB.replace(Some(1));
+    let prev_inf = super::hdr::TEST_NAN_SCRUB_INF.replace(Some(false));
+    let prev_exact = super::hdr::TEST_NAN_EXACT.replace(Some(true));
+    let scrubbed = l.scrub_nan(sample);
+    super::hdr::TEST_NAN_SCRUB.set(prev_mode);
+    super::hdr::TEST_NAN_SCRUB_INF.set(prev_inf);
+    super::hdr::TEST_NAN_EXACT.set(prev_exact);
     let scrub_preds = &l.s.m.cmp_preds()[preds_before..];
     assert!(
         !scrub_preds.contains(&pred::UGE),
@@ -1360,6 +1366,40 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         matches!(l.s.m.select_operands(clamped), Some((_, t, _)) if t == zero && t != max),
         "clamp_hdr must replace NaN with 0.0, not +65024.0"
     );
+
+    // Check the emitted bit tests without a device that supports Shader Model 6.6.
+    use super::hdr::{TEST_NAN_EXACT, TEST_NAN_SCRUB, TEST_NAN_SCRUB_INF, TEST_NAN_SCRUB_STORE_INF};
+    let prev_exact = TEST_NAN_EXACT.replace(Some(true));
+    let prev_inf = TEST_NAN_SCRUB_INF.replace(Some(true));
+    let prev_store_inf = TEST_NAN_SCRUB_STORE_INF.get();
+    let prev_mode = TEST_NAN_SCRUB.get();
+    let mut args = Vec::new();
+    let mut expected = Vec::new();
+    for (mode, keep_inf, bits, want) in [
+        (0, true, 0x7FC0_0000, 0x7FC0_0000),
+        (1, true, 0xFFFF_FFFF, 0xFFFF_FFFF),
+        (1, true, 0xFFC0_0000, 0),
+        (1, true, 0x7FFF_FFFF, 0),
+        (1, true, 0xFF80_0000, 0xFF80_0000),
+        (1, false, 0xFF80_0000, (-65504.0f32).to_bits()),
+        (2, true, 0xFFFF_FFFF, 0),
+    ] {
+        TEST_NAN_SCRUB.set(Some(mode));
+        TEST_NAN_SCRUB_STORE_INF.set(Some(keep_inf));
+        let value = l.s.m.f32(bits);
+        args.push(l.scrub_nan_bits(value));
+        expected.push(l.s.m.f32(want));
+    }
+    TEST_NAN_EXACT.set(prev_exact);
+    TEST_NAN_SCRUB_INF.set(prev_inf);
+    TEST_NAN_SCRUB_STORE_INF.set(prev_store_inf);
+    TEST_NAN_SCRUB.set(prev_mode);
+    let ft = l.s.m.func_ty(l.s.t.void, vec![l.s.t.f32; args.len()]);
+    let sink = l.s.m.function("check_scrub", ft, None, false);
+    l.s.m.call(l.cur, sink, args);
+    l.s.m.terminate(l.cur, super::Term::Ret);
+    l.s.m.optimise(super::super::bitcode::opt::FOLD);
+    assert_eq!(l.s.m.call_args("check_scrub").next(), Some(expected.as_slice()));
 }
 
 #[test]

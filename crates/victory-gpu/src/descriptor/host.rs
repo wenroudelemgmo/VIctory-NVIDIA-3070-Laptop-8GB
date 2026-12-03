@@ -559,10 +559,11 @@ const UPLOAD_GIVE_UP: u32 = 600;
 const UPLOAD_WAITS_MOST: usize = 20_000;
 
 /// Promotes held `VICTORY_SHOW_UPLOADED` slots to `FLIPS` once their first upload
-/// submission is stamped or the wait budget expires.
-pub(crate) fn check_shown_early(submission: u64) {
+/// submission is stamped. Expired waits leave the slot on its stand-in.
+pub(crate) fn check_shown_early(_submission: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let mut flips = Vec::new();
+    let mut abandoned = Vec::new();
     let (mut known, mut given_up) = (0u64, 0u64);
     {
         let mut waiting = UPLOAD_WAITS.lock().unwrap_or_else(|e| e.into_inner());
@@ -593,10 +594,11 @@ pub(crate) fn check_shown_early(submission: u64) {
                             format = d.Format.0,
                             ahead = copy.ahead.load(Relaxed),
                             slots = slots.len(),
-                            "texture slot held for first upload was shown anyway (VICTORY_SHOW_UPLOADED)"
+                            "first-upload wait expired; the slot kept its stand-in (VICTORY_SHOW_UPLOADED)"
                         );
                     }
-                    submission
+                    abandoned.extend(slots.drain(..).map(|(heap, index, _, key)| (heap, index, key)));
+                    return false;
                 }
             };
             flips.extend(
@@ -609,6 +611,12 @@ pub(crate) fn check_shown_early(submission: u64) {
     }
     if !flips.is_empty() {
         FLIPS.lock().unwrap_or_else(|e| e.into_inner()).extend(flips);
+    }
+    if !abandoned.is_empty() {
+        let mut pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in abandoned {
+            pending.remove(&entry);
+        }
     }
     UPLOAD_HELD[1].fetch_add(known, Relaxed);
     UPLOAD_HELD[2].fetch_add(given_up, Relaxed);
@@ -628,7 +636,7 @@ pub(crate) fn log_shown_early() {
         tracing::info!(
             held,
             shown_after_upload = known,
-            shown_anyway = given_up,
+            left_waiting = given_up,
             textures_waiting = waiting,
             since_the_start = since,
             "slots held until texture first upload had run (VICTORY_SHOW_UPLOADED)"
@@ -782,6 +790,13 @@ fn gray_waiting() -> bool {
     crate::toggled!("VICTORY_GRAY_WAITING")
 }
 
+/// Keep the previous compatible texture in the indexed host slot while the
+/// new record waits for its upload. V18's shaders already read that same
+/// slot, so there is no separate record-to-slot table to patch.
+fn stand_early() -> bool {
+    crate::toggled!("VICTORY_STAND_EARLY")
+}
+
 /// The stand-in's alpha, in 0..=255. A value of 127 lets a half-alpha
 /// cutout discard the stand-in while its real texture streams in.
 fn neutral_alpha() -> u8 {
@@ -790,8 +805,26 @@ fn neutral_alpha() -> u8 {
         std::env::var("VICTORY_NEUTRAL_ALPHA")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(128)
+            .unwrap_or_else(|| if crate::asked_for!("VICTORY_STANDIN_OPAQUE") { 255 } else { 128 })
     })
+}
+
+/// The waiting stand-in applies only to streamed shader texture views.
+fn waits_gray(view: &View) -> bool {
+    gray_waiting() && match view {
+        View::Placed(false, resource, desc) => resource[0] != 1 && (desc[10] != 0 || desc[11] != 0),
+        View::Shader(resource, _) => crate::resource::title_fills(*resource as crate::object::This),
+        _ => false,
+    }
+}
+
+fn waiting_view(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if waits_gray(view) {
+        neutral_for(view, at)
+    } else {
+        null_for(view, at);
+        None
+    }
 }
 
 fn neutral_row(alpha: u8) -> [u8; 256] {
@@ -891,7 +924,8 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
 /// [`neutral_all_kinds`] also a 1D, 3D or cube texture's, of a stand-in of
 /// that kind); else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    if anti_flicker() && is_integer_format(view_dxgi_format(view)) {
+    let format = view_dxgi_format(view);
+    if !gray_fits(format) || is_integer_format(format) {
         null_for(view, at);
         return None;
     }
@@ -904,6 +938,7 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     const TEXTURECUBE_ARRAY: u32 = 10;
     let dimension = match view {
         View::Shader(_, Some(desc)) => desc[1],
+        View::Shader(resource, None) => crate::resource::default_view_kind(*resource as crate::object::This).map_or(0, |(_, dim)| dim),
         View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
         _ => 0,
     };
@@ -5375,11 +5410,7 @@ impl HostHeap {
             return;
         }
         let kept = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) if gray_waiting() => neutral_for(&view, self.at(index)),
-            Some(view) => {
-                null_for(&view, self.at(index));
-                None
-            }
+            Some(view) => waiting_view(&view, self.at(index)),
             None => {
                 null_view(self.at(index));
                 None
@@ -6047,7 +6078,7 @@ impl HostHeap {
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
         let stand_in = if kept.is_none() {
-            neutral_for(view, self.at(index))
+            waiting_view(view, self.at(index))
         } else {
             None
         };
@@ -6762,6 +6793,7 @@ impl HostHeap {
             // read as nothing for as long as it waited in the queue, every
             // time it got sharper.
             if later
+                && stand_early()
                 && keep_views()
                 && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
             {
@@ -6916,12 +6948,7 @@ impl HostHeap {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
             let stand_in = if kept.is_none() && !self.sampler {
-                if gray_waiting() {
-                    neutral_for(&view, self.at(index))
-                } else {
-                    null_for(&view, self.at(index));
-                    None
-                }
+                waiting_view(&view, self.at(index))
             } else {
                 None
             };
@@ -8415,12 +8442,53 @@ impl Kin {
 fn view_dxgi_format(view: &View) -> DXGI_FORMAT {
     let format = match view {
         View::Shader(_, Some(desc)) => desc[0],
+        View::Shader(resource, None) => crate::resource::default_view_kind(*resource as crate::object::This).map_or(0, |(fmt, _)| fmt),
         View::Placed(false, resource, desc) if resource[0] != 1 => {
             if desc[0] == 0 { resource[8] } else { desc[0] }
         }
         _ => 0,
     };
     DXGI_FORMAT(crate::resource::pc_format(format) as i32)
+}
+
+/// Whether `0.5` gray is a safe picture stand-in for `format`, excluding linear
+/// depth/distance float/16-bit unorm data, HDR lighting/reflection float/BC6H
+/// maps, single-channel roughness/wetness/mask formats (`R8_UNORM`, `BC4_UNORM`),
+/// depth-stencil, and signed normal formats.
+fn gray_fits(format: DXGI_FORMAT) -> bool {
+    !matches!(
+        format,
+        DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R32G32B32_FLOAT
+            | DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_BC6H_TYPELESS
+            | DXGI_FORMAT_BC6H_UF16
+            | DXGI_FORMAT_BC6H_SF16
+            | DXGI_FORMAT_R16G16_UNORM
+            | DXGI_FORMAT_R16_UNORM
+            | DXGI_FORMAT_R8_UNORM
+            | DXGI_FORMAT_BC4_TYPELESS
+            | DXGI_FORMAT_BC4_UNORM
+            | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+            | DXGI_FORMAT_D32_FLOAT
+            | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            | DXGI_FORMAT_D24_UNORM_S8_UINT
+            | DXGI_FORMAT_D16_UNORM
+            | DXGI_FORMAT_R16G16B16A16_SNORM
+            | DXGI_FORMAT_R16G16_SNORM
+            | DXGI_FORMAT_R16_SNORM
+            | DXGI_FORMAT_R8G8B8A8_SNORM
+            | DXGI_FORMAT_R8G8_SNORM
+            | DXGI_FORMAT_R8_SNORM
+            | DXGI_FORMAT_BC4_SNORM
+            | DXGI_FORMAT_BC5_SNORM
+    )
 }
 
 fn is_integer_format(format: DXGI_FORMAT) -> bool {
@@ -8938,6 +9006,10 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
         View::Shader(_, Some(desc)) => return null_like(desc, at),
+        View::Shader(resource, None) => {
+            let (format, dimension) = crate::resource::default_view_kind(*resource as crate::object::This).unwrap_or((0, 0));
+            return null_like(&[format, dimension, 0, 0, 0, 0, 0, 0, 0, 0], at);
+        }
         View::Placed(false, _, desc) => {
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
@@ -9105,6 +9177,20 @@ mod tests {
         assert!(!value_is_default_on(Some(OsStr::new("0"))));
         for alpha in [0, 127, 128, 255] {
             assert!(neutral_row(alpha).chunks_exact(4).all(|p| p == [0x80, 0x80, 0x80, alpha]));
+        }
+    }
+
+    #[test]
+    fn waiting_masks_and_hdr_textures_use_nulls() {
+        for format in [
+            DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_TYPELESS,
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT,
+            DXGI_FORMAT_BC6H_TYPELESS, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC6H_SF16,
+        ] {
+            assert!(!gray_fits(format), "{format:?}");
+        }
+        for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC7_UNORM] {
+            assert!(gray_fits(format), "{format:?}");
         }
     }
 

@@ -195,6 +195,8 @@ enum Then {
 /// An upload on its way.
 pub(crate) struct Job {
     staging: Arc<Staging>,
+    resource: usize,
+    recorded: std::sync::atomic::AtomicBool,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
     /// What to do when it has run.
@@ -348,6 +350,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     let job = Arc::new(Job {
         staging,
+        resource: resource as usize,
+        recorded: std::sync::atomic::AtomicBool::new(false),
         copy,
         asked: std::time::Instant::now(),
         then: Mutex::new(Then::Pending(Vec::new())),
@@ -454,6 +458,7 @@ struct Worker {
     /// True after `ExecuteCommandLists` until GPU completion is confirmed;
     /// the allocator must be replaced rather than reset while this is set.
     allocator_in_flight: bool,
+    held_uploads: Vec<(Arc<Job>, Arc<super::CpuStaging>)>,
 }
 
 // SAFETY: a worker's objects are its thread's own; the device and queue are free-threaded.
@@ -474,6 +479,7 @@ impl Worker {
                 list,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 allocator_in_flight: false,
+                held_uploads: Vec::new(),
             })
         }
     }
@@ -524,16 +530,28 @@ impl Worker {
         if self.allocator_in_flight {
             self.replace_allocator()?;
         }
+        let mut uploads = Vec::new();
         for job in jobs {
+            if super::keep_gpu_written() && super::host_wrote(job.resource) {
+                continue;
+            }
             job.staging.refresh();
+            if let Some(cpu) = job.staging.take_ahead_cpu() {
+                uploads.push((job.clone(), cpu));
+            }
+        }
+        if uploads.is_empty() {
+            return Ok(());
         }
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
-            for job in jobs {
-                job.record(&self.list);
+            uploads.retain(|(job, _)| !super::keep_gpu_written() || !super::host_wrote(job.resource));
+            for (job, cpu) in &uploads {
+                job.record(&self.list, cpu);
+                job.recorded.store(true, Release);
             }
             self.list.Close()?;
             let lists = [Some(self.list.cast()?)];
@@ -555,6 +573,7 @@ impl Worker {
                 }
             }
             crate::host::before_send(&self.queue);
+            self.held_uploads.extend(uploads);
             self.queue.ExecuteCommandLists(&lists);
             self.allocator_in_flight = true;
             if let Some(last) = last.as_deref_mut() {
@@ -565,6 +584,7 @@ impl Worker {
             // (Without an event: this waits.)
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
             self.allocator_in_flight = false;
+            self.held_uploads.clear();
         }
         Ok(())
     }
@@ -573,7 +593,7 @@ impl Worker {
 impl Job {
     /// # Safety
     /// `list` is an open copy list, and the job lives until it has run.
-    unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
+    unsafe fn record(&self, list: &ID3D12GraphicsCommandList, cpu: &super::CpuStaging) {
         let (s, texture) = (&self.staging, &self.copy.texture);
         for (i, footprint) in s.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -584,10 +604,10 @@ impl Job {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&s.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(&cpu.buffer) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: s.base + footprint.Offset, ..*footprint },
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: cpu.base + footprint.Offset, ..*footprint },
                 },
             };
             // SAFETY: the caller's.
@@ -598,8 +618,11 @@ impl Job {
 
 /// The jobs' copies have run (`ok == true`), or failed before completing (`ok == false`).
 fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
-    if ok {
-        for job in &jobs {
+    let mut flipped = false;
+    for job in &jobs {
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        if ok && job.recorded.load(Acquire) {
+            flipped = true;
             job.staging.uploaded.store(true, Relaxed);
             job.staging.dirty.store(false, Relaxed);
             job.staging.note_held();
@@ -608,9 +631,16 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
             if crate::descriptor::host::show_uploaded() {
                 job.copy.uploaded_in.store(0, std::sync::atomic::Ordering::Release);
             }
-            BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        } else {
+            job.staging.uploaded.store(false, Relaxed);
+            job.staging.dirty.store(true, Relaxed);
+            // Fall back to the direct queue and keep the waiting descriptor.
+            job.copy.ahead.store(LISTED, Release);
+            *job.then.lock().unwrap_or_else(|e| e.into_inner()) = Then::Failed;
         }
-        for job in &jobs {
+    }
+    if ok {
+        for job in jobs.iter().filter(|job| job.recorded.load(Acquire)) {
             let us = job.asked.elapsed().as_micros() as u64;
             let n = STATS[0].fetch_add(1, Relaxed) + 1;
             let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;
@@ -637,15 +667,6 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
                 f();
             }
         }
-    } else {
-        for job in &jobs {
-            job.staging.uploaded.store(false, Relaxed);
-            job.staging.dirty.store(true, Relaxed);
-            // Fall back to direct-queue upload and suppress all descriptor flips.
-            job.copy.ahead.store(LISTED, Release);
-            BYTES.fetch_sub(job.staging.read as u64, Relaxed);
-            *job.then.lock().unwrap_or_else(|e| e.into_inner()) = Then::Failed;
-        }
     }
     // Remove from `ON_THEIR_WAY` only after `job.then` callbacks have queued
     // their `FLIPS` entries so `drain()` observes every flip ready to apply.
@@ -655,7 +676,7 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
         IN_FLIGHT.store(way.len(), Release);
         LANDED.notify_all();
     }
-    if ok {
+    if flipped {
         crate::descriptor::host::flip_now();
     }
 }

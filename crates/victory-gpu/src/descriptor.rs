@@ -2136,6 +2136,20 @@ fn wait_for(resource: usize, handle: u64) {
     }
 }
 
+/// Returns `true` when `view` targets title `resource` (including placed
+/// texture views resolved via [`crate::resource::placed_known`]).
+#[cfg(windows)]
+fn view_matches_resource(view: &View, resource: usize) -> bool {
+    match view {
+        View::Shader(r, _) | View::Unordered(r, _, _) => *r == resource,
+        View::Placed(false, r, d) if r[0] != 1 => {
+            let at = u64::from(d[10]) | u64::from(d[11]) << 32;
+            crate::resource::placed_known(at, r).is_some_and(|tex| tex as usize == resource)
+        }
+        _ => false,
+    }
+}
+
 /// Makes the host slots that waited for a texture's host copy, for the
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
@@ -2170,10 +2184,7 @@ pub(crate) fn make_waiting() {
             let Some(index) = heap.index(handle) else {
                 continue;
             };
-            let same = match view(handle) {
-                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
-                _ => false,
-            };
+            let same = view(handle).is_some_and(|v| view_matches_resource(&v, resource));
             if same && let Some(Some(host)) = heap.host.get() {
                 host.mirror(index, handle, true);
             }
@@ -2215,6 +2226,7 @@ pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
+    fully_unmapped: bool,
 ) -> (std::collections::HashMap<usize, Vec<EvictionSlot>>, u64, u64, Vec<usize>) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
     let mut by_texture: std::collections::HashMap<usize, Vec<EvictionSlot>> = std::collections::HashMap::new();
@@ -2258,7 +2270,8 @@ pub(crate) fn evictable_slots(
         .collect();
     let trusted = crate::sampled::evict_on();
     by_texture.retain(|raw, _| {
-        !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
+        !seen.contains(raw) && (!blocked.contains(raw)
+            || !other.contains(raw) && (fully_unmapped || trusted && !sampled.contains(raw)))
     });
     (
         by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots))).collect(),
@@ -2276,9 +2289,11 @@ pub(crate) fn evictable_slots(
 /// among them, also that no shader marked any of them since `cutoff`
 /// (`crate::sampled`), as [`evictable_slots`] asked. A heap gone since: no.
 #[cfg(windows)]
-pub(crate) fn slots_still_evictable(raw: usize, slots: &[EvictionSlot], frame: u64, cutoff: u64) -> bool {
+pub(crate) fn slots_still_evictable(
+    raw: usize, slots: &[EvictionSlot], frame: u64, cutoff: u64, fully_unmapped: bool,
+) -> bool {
     let indexed = slots.iter().any(|slot| slot.indexed);
-    if indexed && !crate::sampled::evict_on() {
+    if indexed && !fully_unmapped && !crate::sampled::evict_on() {
         return false;
     }
     // (The heaps stay while the lock is held: `mirror`.)
@@ -2288,7 +2303,7 @@ pub(crate) fn slots_still_evictable(raw: usize, slots: &[EvictionSlot], frame: u
         if !heaps.iter().any(|&(_, _, h)| h == at) {
             return false;
         }
-        if indexed && crate::sampled::sampled_since(slot.index, cutoff).unwrap_or(true) {
+        if indexed && !fully_unmapped && crate::sampled::sampled_since(slot.index, cutoff).unwrap_or(true) {
             return false;
         }
         // SAFETY: a registered heap, live while the lock is held.
@@ -2455,6 +2470,36 @@ pub(crate) fn sampled_again(at: usize, index: u32) {
     // SAFETY: a registered heap, live while the lock is held.
     if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
         host.texture_slot_sampled_again(index);
+    }
+}
+
+/// Re-queues already-evicted title slots into `WAITING` when Phase 3 aborts
+/// an unmapped eviction so [`make_waiting`] restores them before the next submission.
+#[cfg(windows)]
+pub(crate) fn requeue_slots(resource: usize, slots: &[(usize, u32)]) {
+    let handles: Vec<u64> = {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        slots
+            .iter()
+            .filter_map(|&(at, index)| {
+                heaps
+                    .iter()
+                    .any(|&(_, _, h)| h == at)
+                    // SAFETY: registered heap remains live while `SHADER_HEAPS` read lock is held.
+                    .then(|| unsafe { &*(at as *const Heap) }.handle(index))
+                    .flatten()
+            })
+            .collect()
+    };
+    if handles.is_empty() {
+        return;
+    }
+    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = waiting.entry(resource).or_default();
+    for handle in handles {
+        if !entry.contains(&handle) {
+            entry.push(handle);
+        }
     }
 }
 
@@ -4034,6 +4079,81 @@ mod dynamic_slots_tests {
         forget(obj_ptr);
         views_alive(&[(obj_words[0], obj_words[1])], &mut alive);
         assert_eq!(alive, vec![false]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn make_waiting_and_requeue_restore_evicted_placed_texture_slots() {
+        use crate::object::slot;
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        let Some(_host) = crate::host::host() else { return };
+        let null = std::ptr::null();
+        let mut memory = vec![0u8; 4 * 32];
+        let address = memory.as_mut_ptr() as u64;
+        let desc = HeapDesc {
+            kind: 0,
+            count: 4,
+            flags: 1,
+            nodes: 1,
+        };
+        let mut heap_obj = std::ptr::null();
+        assert_eq!(create(desc, Placement { address, size: memory.len() as u64 }, &mut heap_obj), S_OK);
+        let handle = slot::<extern "system" fn(This) -> u64>(heap_obj, 0x48)(heap_obj);
+
+        // Render target flag (`[12] = 1`) avoids `fills() == true` upload wait so `mirror` binds directly.
+        let res_desc: [u32; 14] = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0, 1, 0];
+        let tex_bytes = crate::resource::placed_bytes(&res_desc).expect("placed bytes") as usize;
+        // SAFETY: dedicated allocation retained for the test-process `PLACED_TEXTURES` table.
+        let tex_addr = unsafe {
+            VirtualAlloc(std::ptr::null(), tex_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as u64;
+        assert_ne!(tex_addr, 0);
+        let tex = crate::resource::texture_at(tex_addr, &res_desc).expect("placed texture");
+        assert!(crate::resource::host_resource(tex).is_some());
+
+        let mut view_desc = [0u32; 16];
+        view_desc[0] = 28;
+        view_desc[1] = 4; // Texture2D
+        view_desc[2] = 0x1688;
+        view_desc[4] = 0; // MostDetailedMip
+        view_desc[5] = 1; // MipLevels
+        (view_desc[10], view_desc[11]) = (tex_addr as u32, (tex_addr >> 32) as u32);
+        create_placed_srv(null, &res_desc, &view_desc, handle);
+
+        let placed_view = view(handle).expect("recorded placed view");
+        assert!(super::view_matches_resource(&placed_view, tex as usize));
+        assert!(!super::view_matches_resource(&placed_view, (tex as usize).wrapping_add(0x100)));
+
+        let heap_ptr = {
+            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+            heaps
+                .iter()
+                .find(|&&(start, end, _)| (start..end).contains(&handle))
+                .map(|&(_, _, at)| at)
+                .expect("registered shader heap")
+        };
+        // SAFETY: `heap_obj` remains live across this scope.
+        let host_heap = unsafe { &*(heap_ptr as *const Heap) }.host().expect("host heap");
+        assert!(host_heap.mirror(0, handle, true).is_some());
+        assert!(host_heap.made(0));
+
+        let raw = crate::resource::host_resource(tex).unwrap().as_raw() as usize;
+        let (slots, ..) = evictable_slots(
+            &std::collections::HashMap::from([(raw, tex as usize)]),
+            crate::frame::current(), 0, true,
+        );
+        let slots = &slots[&(tex as usize)];
+        assert_eq!(evict_slots(tex as usize, raw, slots), (1, false));
+        assert!(!host_heap.made(0));
+        requeue_slots(tex as usize, &[(heap_ptr, 0)]);
+        texture_made(tex as usize);
+        make_waiting();
+        assert!(host_heap.made(0), "requeue_slots + make_waiting must restore View::Placed");
+
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(heap_obj, 0x10)(heap_obj), 0);
     }
 }
 

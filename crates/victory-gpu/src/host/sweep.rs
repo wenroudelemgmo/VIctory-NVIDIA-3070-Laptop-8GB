@@ -128,6 +128,7 @@ fn sweep_once(now: u64) {
     crate::shadow::trim_snapshot_pool(pressured);
     uav_pool::sweep_uav_spare();
     let video = host().and_then(|h| h.video_memory());
+    crate::ahead::trim_buffer_pools(pressured, video);
     crate::pool::room(video);
     memory_now(video);
     crate::pipeline::trim_library();

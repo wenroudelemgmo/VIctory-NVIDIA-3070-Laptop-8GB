@@ -3820,17 +3820,23 @@ fn guard_with_pub(start: usize, end: usize) -> Option<(Vec<usize>, bool)> {
         }
         g = guards_timed();
     }
+    // The remap changes bookkeeping in batches, leaving fault handlers
+    // time to take the lock between holds.
+    for part in came.chunks(256) {
+        for &(block, view) in part {
+            g.told.remove(block);
+            if g.absent.remove(block) && !view {
+                g.foreign.insert(block);
+            }
+        }
+        drop(g);
+        g = guards_timed();
+    }
     // Read under the lock: a view made real meanwhile (`title_memory_made_real`, which
     // opens it under this lock) must not be taken as still soft, guarded with no protection.
     let soft = soft_runs(first * BLOCK, (last - first) * BLOCK);
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
-    for &(block, view) in &came {
-        g.told.remove(block);
-        if g.absent.remove(block) && !view {
-            g.foreign.insert(block);
-        }
-    }
     // Promote absent placeholder holes back to known so future queries can
     // answer via the published bit unless `title_memory_allocated` marked them told.
     let mut holes_promoted = false;
@@ -4426,11 +4432,17 @@ fn guard_locked(
     }
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
-    for &(block, view) in &came {
-        g.told.remove(block);
-        if g.absent.remove(block) && !view {
-            g.foreign.insert(block);
+    // The remap changes bookkeeping in batches, leaving fault handlers
+    // time to take the lock between holds.
+    for part in came.chunks(256) {
+        for &(block, view) in part {
+            g.told.remove(block);
+            if g.absent.remove(block) && !view {
+                g.foreign.insert(block);
+            }
         }
+        drop(g);
+        g = guards_timed();
     }
     for &block in &placeholders {
         if g.absent.contains(block) && !g.told.contains(block) {

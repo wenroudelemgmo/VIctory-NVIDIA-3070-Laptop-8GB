@@ -40,6 +40,7 @@ mod round16;
 pub(super) mod amd;
 mod memory;
 pub(super) mod pair;
+pub(super) mod hdr;
 
 mod minmax;
 mod cube_array;
@@ -142,13 +143,6 @@ enum Stop {
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
-}
-
-/// `VICTORY_NAN_SCRUB=1` (off by default): see `Lower::scrub_nan`. Ported
-/// from rorodev6's victory-nvidia-megafork.
-pub(crate) fn nan_scrub() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
 }
 
 /// Whether dword-or-wider `buffer_load_*`/`buffer_store_*` clear the two low
@@ -4900,29 +4894,6 @@ impl<'a> Lower<'a> {
             return Err("integer operand modifiers");
         }
         self.src_bits(inst, k)
-    }
-
-    /// With `VICTORY_NAN_SCRUB=1`, `f` or 0 where it is NaN or an infinity. Used on the
-    /// colours pixel shaders write and on float image stores: one such value reaching the
-    /// title's bloom, blur or the upscaler spreads into black patches that stay in its
-    /// history (black blobs on NVIDIA). Not what the console does, so it is a switch.
-    fn scrub_nan(&mut self, f: V) -> V {
-        if !nan_scrub() {
-            return f;
-        }
-        self.scrub_nan_value(f)
-    }
-
-    fn scrub_nan_value(&mut self, f: V) -> V {
-        // Integer bit test so host drivers (NVIDIA fast-math) cannot fold NaN checks away.
-        let c = self.cur;
-        let bits = self.as_int(f);
-        let mask = self.s.m.i32(0x7FFF_FFFF);
-        let abs = self.s.m.bin(c, Bin::And, bits, mask);
-        let inf = self.s.m.i32(0x7F80_0000);
-        let bad = self.s.m.cmp(c, pred::IUGE, abs, inf);
-        let zero = self.s.m.f32(0);
-        self.s.m.select(c, bad, zero, f)
     }
 
     fn unary(&mut self, op: u32, f: V) -> V {
@@ -14110,15 +14081,19 @@ impl<'a> Lower<'a> {
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
                     let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    let f = self
+                        .s
+                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    self.scrub_nan_stored(f)
                 } else {
-                    self.float_of(v)?
+                    let known = self.floats.contains_key(&v);
+                    let f = self.float_of(v)?;
+                    if known {
+                        self.scrub_nan_stored(f)
+                    } else {
+                        self.scrub_nan_bits(f)
+                    }
                 });
-            }
-            // `VICTORY_NAN_SCRUB=1` (see `scrub_nan`).
-            for v in &mut vals {
-                *v = self.scrub_nan(*v);
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
@@ -15656,18 +15631,16 @@ impl<'a> Lower<'a> {
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => {
                     let f = self.as_float(x);
-                    (".f32", if colour { { let f = self.scrub_nan(f); self.clamp_hdr(f) } } else { f })
+                    let f = if colour { self.scrub_nan(f) } else { f };
+                    (".f32", if colour { self.clamp_hdr(f) } else { f })
                 }
                 9 => {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
-                    // `VICTORY_NAN_SCRUB=1`: a colour a pixel shader writes is
-                    // 0 where it is NaN, so one bad value does not spread
-                    // through the title's blur and temporal passes.
-                    let f = if colour { let f = self.scrub_nan(f); self.clamp_hdr(f) } else { f };
-                    (".f32", f)
+                    let f = if colour { self.scrub_nan(f) } else { f };
+                    (".f32", if colour { self.clamp_hdr(f) } else { f })
                 }
                 _ => (".i32", x),
             };

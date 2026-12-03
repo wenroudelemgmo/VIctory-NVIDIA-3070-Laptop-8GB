@@ -561,7 +561,9 @@ fn windows() -> bool {
 /// dispatch writes is not there for a later command without a wait, and
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
 /// time) are not held up by waits of ours. Off: whether the title has ways
-/// to wait that do not pass through its lists' methods is not known.
+/// to wait that do not pass through its lists' methods is not known. An
+/// execution whose record lies in a range shaders were declared to write
+/// since the pass ([`HostList::batch_written`]) opens a new batch here too.
 ///
 /// `VICTORY_INDIRECT_BATCH=3`: as 2, but neither the title's waits nor its
 /// draws end the batch: an execution whose record lies in a range shaders
@@ -5118,7 +5120,8 @@ impl State {
                     // texture block (`pool::fits_free`), place it there immediately
                     // under `only_free_pieces`: it consumes zero additional VRAM.
                     // (`VICTORY_FILL_FREE_PIECES=0` disables.)
-                    let fits = fill_free_pieces()
+                    let mut fits = fill_free_pieces() && crate::resource::within_texture_budget(placed_len)
+                        && memory.is_some_and(|[budget, used, ..]| used < budget)
                         && rest(6, || crate::pool::fits_free(placed_len.next_multiple_of(64 << 10)));
                     if fits {
                         only_free = Some(crate::pool::only_free_pieces());
@@ -5138,7 +5141,15 @@ impl State {
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
                     let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
-                    if !fits && visible && rest(6, || crate::resource::room_for_first_upload(memory, reserve)) {
+                    let admission = if !fits && visible {
+                        rest(6, || crate::resource::room_for_first_upload(memory, reserve))
+                    } else {
+                        crate::resource::FirstUploadRoom::Refused
+                    };
+                    if matches!(admission, crate::resource::FirstUploadRoom::Existing) {
+                        only_free = Some(crate::pool::existing_pieces());
+                        fits = true;
+                    } else if matches!(admission, crate::resource::FirstUploadRoom::Allowed) {
                         let has_commit = rest(6, || crate::residency::admit_texture_pass(required));
                         match first_upload_reserve(reserve, memory, has_commit) {
                             WindowAdmission::Admitted => first_upload = true,
@@ -7541,7 +7552,12 @@ impl State {
         if kind != DISPATCH {
             self.synced();
         }
-        if batches() == 3 && self.batch.is_some() && list.batch_written(arguments, len) {
+        // (Also with 2: a record a shader since the pass is declared to write is clamped after
+        // that shader. The title's meshlet culling runs three indirect dispatches with no wait
+        // between them, the last reading arguments the first two write; clamped in their batch,
+        // it read stale ones, and an Arc A770 lost its device there, about 110 s in, in both
+        // fast runs, but not with each dispatch clamped on its own (docs/arc-a770.md).)
+        if batches() >= 2 && self.batch.is_some() && list.batch_written(arguments, len) {
             self.batch = None;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BatchArgsWritten, 1);
@@ -7563,7 +7579,7 @@ impl State {
         self.cache.side_changed(true);
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { clamp: Some((table, scratch.clone())), wrote: false, anywhere: false });
-        if batches() == 3 {
+        if batches() >= 2 {
             list.batch_opened();
         }
         Some((scratch, at, SLOT, true))

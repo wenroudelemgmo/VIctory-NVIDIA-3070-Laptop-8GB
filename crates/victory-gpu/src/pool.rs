@@ -352,6 +352,7 @@ struct Block<B> {
     held: u64,
     /// Draining blocks take no new pieces. `reclaim` returns them whole.
     draining_since: Option<u64>,
+    draining_held: u64,
     drain_retry_at: u64,
 }
 
@@ -471,7 +472,7 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        let free_only = only_free();
+        let free_only = ONLY_FREE.with(|flag| flag.get() == 1);
         let mut found = None;
         // Blocks in use first, empty blocks second (never empty blocks under
         // `only_free`): cutting from an empty spare block triggers `short_ahead`
@@ -514,6 +515,20 @@ impl<B: Clone> Pool<B> {
                 .collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, _, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        }
+        // Required allocations may reuse a quarantined hole before asking
+        // DXGI for another block. Compaction and hole-only uploads leave it alone.
+        if found.is_none() && !only_free() {
+            found = order.iter().find_map(|&i| {
+                let block = self.blocks[i].as_mut()?;
+                if block.draining_since.is_none() || (!ripe.is(block) && ripe.ahead == 0) {
+                    return None;
+                }
+                let at = block.free.take(len, align)?;
+                block.draining_since = None;
+                block.drain_retry_at = now.saturating_add(DRAIN_RETRY_MS);
+                Some((i, at))
+            });
         }
         if found.is_some() {
             self.free_bytes -= len;
@@ -574,7 +589,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), size, used_to: 0, made, since: crate::host::now_ms(), held: 0, draining_since: None, drain_retry_at: 0 });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), size, used_to: 0, made, since: crate::host::now_ms(), held: 0, draining_since: None, draining_held: 0, drain_retry_at: 0 });
         self.free_bytes += size;
         i
     }
@@ -1000,22 +1015,33 @@ thread_local! {
     /// from free ranges of already-in-use texture blocks: no new block is made
     /// (nor any ahead), and `resource.rs` makes no committed texture in place
     /// of a piece the pool did not have.
-    static ONLY_FREE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ONLY_FREE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// Textures made on this thread until the guard drops take zero new VRAM:
 /// see [`ONLY_FREE`].
 pub(crate) fn only_free_pieces() -> OnlyFree {
-    OnlyFree(ONLY_FREE.with(|f| f.replace(true)))
+    OnlyFree(ONLY_FREE.with(|f| f.replace(1)))
 }
 
-/// Whether [`only_free_pieces`] holds on this thread.
+/// Existing local heaps including empty spares, without growing the pool.
+pub(crate) fn existing_pieces() -> OnlyFree {
+    OnlyFree(ONLY_FREE.with(|flag| {
+        let previous = flag.get();
+        if previous == 0 {
+            flag.set(2);
+        }
+        previous
+    }))
+}
+
+/// Whether an existing-pieces guard holds on this thread.
 pub(crate) fn only_free() -> bool {
-    ONLY_FREE.with(std::cell::Cell::get)
+    ONLY_FREE.with(|flag| flag.get() != 0)
 }
 
 /// Guard restoring the previous [`ONLY_FREE`] flag on drop.
-pub(crate) struct OnlyFree(bool);
+pub(crate) struct OnlyFree(u8);
 
 impl Drop for OnlyFree {
     fn drop(&mut self) {
@@ -1197,7 +1223,7 @@ impl StagingGrowth {
     ) -> Result<(T, u64), (u64, windows::core::Error)> {
         let minimum = bytes.next_multiple_of(64 << 10);
         let mut size = if now >= self.retry_full_at {
-            BLOCK
+            staging_block_bytes().max(minimum)
         } else if self.preferred >= minimum {
             self.preferred
         } else {
@@ -1222,11 +1248,21 @@ impl StagingGrowth {
     }
 }
 
+pub(crate) fn staging_block_bytes() -> u64 {
+    if crate::residency::small_host_ram() {
+        16 << 20
+    } else if crate::residency::limited_host_ram() {
+        32 << 20
+    } else {
+        BLOCK
+    }
+}
+
 static STAGING_GROWTH: Mutex<StagingGrowth> = Mutex::new(StagingGrowth { preferred: BLOCK, retry_full_at: 0 });
 
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
-pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+pub(crate) fn staging(host: &crate::host::Host, bytes: u64, speculative: bool) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
     if !staging_on() {
         return None;
     }
@@ -1236,7 +1272,6 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
         if speculative && !crate::residency::allow_staging_growth(false) {
             return BlockGrowth::Deferred;
         }
@@ -1567,7 +1602,7 @@ pub(crate) fn has_drains() -> bool {
     DRAINS_ACTIVE.load(Ordering::Relaxed) != 0
 }
 const DRAIN_LIMIT: u64 = 128 << 20;
-const DRAIN_TIMEOUT_MS: u64 = 15_000;
+const DRAIN_TIMEOUT_MS: u64 = 30_000;
 const DRAIN_RETRY_MS: u64 = 120_000;
 
 pub(crate) fn compact_on() -> bool {
@@ -1590,7 +1625,14 @@ impl<B: Clone> Pool<B> {
         for (i, block) in self.blocks.iter_mut().enumerate() {
             let Some(block) = block else { continue };
             let pinned = pinned.contains(&(pool_id, i));
-            if let Some(since) = block.draining_since {
+            if let Some(mut since) = block.draining_since {
+                // Returning pieces may lag the relocation by several fences.
+                // Give a progressing drain another interval to finish.
+                if block.held < block.draining_held {
+                    block.draining_held = block.held;
+                    since = now;
+                    block.draining_since = Some(now);
+                }
                 if pinned || now.saturating_sub(since) >= DRAIN_TIMEOUT_MS {
                     block.draining_since = None;
                     block.drain_retry_at = now.saturating_add(DRAIN_RETRY_MS);
@@ -1619,6 +1661,7 @@ impl<B: Clone> Pool<B> {
             }
             let Some(block) = &mut self.blocks[i] else { continue };
             block.draining_since = Some(now);
+            block.draining_held = held;
             *allowance -= size;
             moving += held;
             free = left;
@@ -2939,12 +2982,12 @@ mod tests {
         let stop = std::sync::atomic::AtomicBool::new(false);
         let mut ms = Vec::new();
         let mut keep = Vec::new();
-        keep.extend(staging(host, 64 << 10));
+        keep.extend(staging(host, 64 << 10, false));
         std::thread::scope(|s| {
             s.spawn(|| {
                 let mut held = std::collections::VecDeque::new();
                 while !stop.load(Ordering::Relaxed) {
-                    held.extend(staging(host, 8 << 20));
+                    held.extend(staging(host, 8 << 20, false));
                     if held.len() > 64 {
                         held.pop_front();
                     }
@@ -2953,7 +2996,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
             for _ in 0..1000 {
                 let began = std::time::Instant::now();
-                keep.extend(staging(host, 64 << 10));
+                keep.extend(staging(host, 64 << 10, false));
                 ms.push(began.elapsed().as_secs_f64() * 1e3);
             }
             stop.store(true, Ordering::Relaxed);
@@ -3034,7 +3077,7 @@ mod tests {
             for t in 0..8u8 {
                 s.spawn(move || {
                     // 8 of 8 MiB a thread: 64 MiB each, so new blocks are made.
-                    let pieces: Vec<_> = (0..8).filter_map(|_| staging(host, BYTES as u64)).collect();
+                    let pieces: Vec<_> = (0..8).filter_map(|_| staging(host, BYTES as u64, false)).collect();
                     assert_eq!(pieces.len(), 8);
                     for (_, _, _, data) in &pieces {
                         // SAFETY: the piece's mapping, ours alone.
@@ -3078,12 +3121,12 @@ mod tests {
         assert_eq!(resting(), before + 1);
         // SAFETY: the piece's mapping, 4096 bytes of it ours.
         unsafe {
-            let (piece, _, at, data) = staging(host, 4096).unwrap();
+            let (piece, _, at, data) = staging(host, 4096, false).unwrap();
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
             lock(&STAGING).rested(u64::MAX);
-            let (_piece, _, _, data) = staging(host, 4096).unwrap();
+            let (_piece, _, _, data) = staging(host, 4096, false).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());

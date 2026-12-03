@@ -64,7 +64,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 59] = [
+const TRANSLATOR_ENV_KEYS: &[&str] = &[
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -88,6 +88,9 @@ const KEYED: [&str; 59] = [
     "VICTORY_BVH_MISS",
     "VICTORY_SHADOW_RAYS_LIT",
     "VICTORY_NAN_SCRUB",
+    "VICTORY_NAN_SCRUB_INF",
+    "VICTORY_NAN_SCRUB_STORE_INF",
+    "VICTORY_NAN_EXACT",
     "VICTORY_MEMORY_NEAR",
     "VICTORY_MESH_LINK",
     "VICTORY_QUAD_DIVERGENT",
@@ -124,6 +127,7 @@ const KEYED: [&str; 59] = [
     "VICTORY_WAVE_RETIRE",
     "VICTORY_FAST_MATH",
     "VICTORY_NATIVE_FP16",
+    "VICTORY_OPT_INTERP_LIVE",
 ];
 
 /// Opt-in comma-separated 16-hex shader hashes forced to local 32-lane waves
@@ -174,8 +178,8 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that pick the form of a translation ([`KEYED`]).
-        for name in KEYED {
+        // So are the switches that pick the form of a translation.
+        for &name in TRANSLATOR_ENV_KEYS {
             bytes.extend_from_slice(name.as_bytes());
             append_setting_value(&mut bytes, std::env::var_os(name).as_deref());
         }
@@ -201,11 +205,6 @@ fn build() -> [u8; 32] {
                 "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
             );
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
-            bytes.push(0);
-        }
-        // And the NaN scrub (`VICTORY_NAN_SCRUB=1`), only while it is on, as above.
-        if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
-            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
             bytes.push(0);
         }
         // And sampled-slot marks (`VICTORY_SAMPLED_MARKS=1`): shaders translated
@@ -470,7 +469,7 @@ struct Translate<F> {
 /// Disk cache format version passed into [`Converter::version`].
 /// Bumped whenever translator codegen or cache-key semantics change so older
 /// cached DXIL blobs are never reused even if env defaults match.
-pub(crate) const SHADER_CACHE_VERSION: u32 = 2;
+pub(crate) const SHADER_CACHE_VERSION: u32 = 3;
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
@@ -1118,7 +1117,7 @@ mod tests {
 
     /// Every switch the translator reads (`victory_shader::emit::SWITCHES`,
     /// gathered from its sources at build time) is in the key by name
-    /// ([`KEYED`]), in it another way, or changes no translation. A new one
+    /// ([`TRANSLATOR_ENV_KEYS`]), in it another way, or changes no translation. A new one
     /// that is none of these fails here instead of being served translations
     /// made without it.
     #[test]
@@ -1177,11 +1176,11 @@ mod tests {
         let unkeyed: Vec<&str> = read
             .iter()
             .copied()
-            .filter(|s| !KEYED.contains(s) && !ELSEWHERE.contains(s) && !NOT_TRANSLATION.contains(s))
+            .filter(|s| !TRANSLATOR_ENV_KEYS.contains(s) && !ELSEWHERE.contains(s) && !NOT_TRANSLATION.contains(s))
             .collect();
         assert!(unkeyed.is_empty(), "switches the translator reads that the shader cache's key leaves out: {unkeyed:?}");
         // And no name above is one the translator no longer reads.
-        for name in KEYED.iter().chain(ELSEWHERE).chain(NOT_TRANSLATION) {
+        for name in TRANSLATOR_ENV_KEYS.iter().chain(ELSEWHERE).chain(NOT_TRANSLATION) {
             assert!(read.contains(name), "{name} is not read by the translator any more");
         }
     }
@@ -1229,5 +1228,31 @@ mod tests {
         assert_eq!(miss, miss_builder_off, "a builder that is off changes nothing");
         assert_ne!(miss, neither);
         assert_eq!(neither, builder_alone, "without the switch the builder changes no translation");
+    }
+
+    #[test]
+    fn interp_liveness_and_nan_modes_change_the_shader_cache_key() {
+        const ME: &str = "interp_liveness_and_nan_modes_change_the_shader_cache_key";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let clear = [
+            "VICTORY_OPT_INTERP_LIVE",
+            "VICTORY_NAN_SCRUB",
+            "VICTORY_NAN_SCRUB_INF",
+            "VICTORY_NAN_SCRUB_STORE_INF",
+            "VICTORY_NAN_EXACT",
+        ];
+        let unset = key_with(ME, &clear, &[]);
+        let off = key_with(ME, &clear, &[(clear[0], "0")]);
+        assert_ne!(unset, off, "disabling exact first-half liveness");
+        let scrub_float = key_with(ME, &clear, &[(clear[1], "1")]);
+        let scrub_all = key_with(ME, &clear, &[(clear[1], "2")]);
+        assert_ne!(unset, scrub_float);
+        assert_ne!(scrub_float, scrub_all);
+        for key in &clear[2..] {
+            assert_ne!(scrub_float, key_with(ME, &clear, &[(clear[1], "1"), (key, "0")]), "{key}");
+        }
     }
 }

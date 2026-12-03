@@ -37,7 +37,7 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
-    /// Taken by a worker from [`Queue::slow`].
+    /// Taken by a worker from [`Queue::slow`] or [`Queue::requested_slow`].
     was_slow: AtomicBool,
     /// Taken by a worker from the early or the slow list ([`keep_free`]).
     was_unasked: AtomicBool,
@@ -58,6 +58,10 @@ pub(crate) struct Pending {
     character: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
+    /// Multi-second ray-tracing resolve compute pipeline (`CS_RaytracingResolve`)
+    /// that must be throttled behind fast world, lighting, and post-process
+    /// pipelines so cold SW-RT/HW-RT runs never starve rendering.
+    rt_resolve: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
     /// A compute program known to take seconds to make ([`long_compute`]).
@@ -392,6 +396,7 @@ impl Pending {
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
+        let rt_resolve = named(&shaders, b"CS_RaytracingResolve");
         let character = character_wait() && graphics.as_ref().is_some_and(|g| g.skinned());
         if character {
             let n = CHARACTERS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -405,6 +410,7 @@ impl Pending {
             screen,
             character,
             scene_input,
+            rt_resolve,
             left_out,
             long,
             shaders,
@@ -1152,6 +1158,9 @@ fn reserve_wait(spent: &mut (u64, Duration), frame: u64, budget: Duration, room:
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
+    if p.rt_resolve {
+        return;
+    }
     let screen = p.waits_as_screen();
     if screen && p.ran_out.load(Ordering::Relaxed) {
         return;
@@ -1376,9 +1385,14 @@ struct Queue {
     /// [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
-    /// Those of the early ones known to take long, and how many of them are
-    /// being made ([`slow_limit`]).
+    /// Those of the early ones known to take long (or `rt_resolve`), and how
+    /// many slow pipelines are being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
+    /// Requested `CS_RaytracingResolve` pipelines: drained after fast
+    /// `requested`/`early` pipelines and throttled by [`slow_limit`] so
+    /// multi-second RT resolve compiles never starve world, lighting, or
+    /// post-process pipelines on cold SW-RT/HW-RT caches.
+    requested_slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     promotions_since_sweep: usize,
     requested: VecDeque<Arc<Pending>>,
@@ -1400,6 +1414,7 @@ impl Queue {
             screen: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
+            requested_slow: VecDeque::new(),
             slow_now: 0,
             promotions_since_sweep: 0,
             requested: VecDeque::new(),
@@ -1419,9 +1434,9 @@ impl Queue {
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        let slow = slow_limit() != usize::MAX
+        let slow = p.rt_resolve || (slow_limit() != usize::MAX
             && super::library::slow(&p.key)
-            && !(p.screen && screen_early());
+            && !(p.screen && screen_early()));
         self.push_as(p, priority, slow)
     }
 
@@ -1441,9 +1456,11 @@ impl Queue {
             }
         } else if priority == REQUESTED && p.waits_as_screen() {
             self.screen.push_back(p.clone());
+        } else if priority == REQUESTED && p.rt_resolve {
+            self.requested_slow.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
-        } else if slow {
+        } else if slow || p.rt_resolve {
             self.slow.push_back(p.clone());
         } else {
             self.early.push_back(p.clone());
@@ -1490,6 +1507,14 @@ impl Queue {
             if p.is_none() {
                 p = if most_dropped_first() { most_dropped(&mut self.requested) } else { newest(&mut self.requested) }
                     .map(|p| quickest(&mut self.requested, p));
+            }
+            if p.is_none() && !asked_only && self.slow_now < slow_limit {
+                p = std::iter::from_fn(|| self.requested_slow.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+                if let Some(p) = &p {
+                    p.was_slow.store(true, Ordering::Relaxed);
+                    self.slow_now += 1;
+                }
             }
             let free = keep_free() == 0 || self.unasked_now + keep_free() < GENERAL_WORKERS.load(Ordering::Relaxed);
             let mut early = p.is_none() && free && !asked_only;
@@ -3031,5 +3056,57 @@ mod tests {
             default_off,
         );
         assert_eq!(rt_skin_default.left_out, None);
+    }
+
+    #[test]
+    fn rt_resolve_never_starves_requested_world_or_postfx_pipelines() {
+        let make_rt = || {
+            let mut p = Pending::new(Vec::new(), None);
+            p.rt_resolve = true;
+            Arc::new(p)
+        };
+        let make_fast = || Arc::new(Pending::new(Vec::new(), None));
+
+        let (rt_early, rt_req1, rt_req2, world, postfx) =
+            (make_rt(), make_rt(), make_rt(), make_fast(), make_fast());
+        let mut queue = Queue::new();
+
+        // Even on a cold cache (`slow = false`), `CS_RaytracingResolve` goes into
+        // the throttled queues (`slow` for EARLY, `requested_slow` for REQUESTED).
+        assert_eq!(queue.push_as(&rt_early, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&rt_req1, REQUESTED, false), Some(true));
+        assert_eq!(queue.push_as(&rt_req2, REQUESTED, false), Some(true));
+        // World and post-FX pipelines requested AFTER hundreds of RT resolves
+        // must still drain first.
+        assert_eq!(queue.push_as(&world, REQUESTED, false), Some(true));
+        assert_eq!(queue.push_as(&postfx, REQUESTED, false), Some(true));
+
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &postfx));
+
+        // Once fast queues are empty, requested RT resolves run up to `slow_limit`.
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &rt_req1));
+        assert!(rt_req1.was_slow.load(Ordering::Relaxed));
+        assert_eq!(queue.slow_now, 1);
+        assert!(queue.pop(false, 1).is_none(), "slow_limit must hold back remaining RT resolves");
+
+        // A newly requested fast pipeline still jumps ahead while `slow_limit` is full.
+        let late_world = make_fast();
+        assert_eq!(queue.push_as(&late_world, REQUESTED, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &late_world));
+
+        // Promoting an EARLY RT resolve to REQUESTED claims it once without double-popping.
+        assert_eq!(queue.push_as(&rt_early, REQUESTED, false), Some(false));
+        queue.slow_now -= 1;
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &rt_req2));
+        queue.slow_now -= 1;
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &rt_early));
+        queue.slow_now -= 1;
+        assert!(queue.pop(false, 1).is_none());
+
+        // `wait()` skips blocking for `rt_resolve` so it never burns the frame wait budget.
+        let before = Instant::now();
+        wait(&rt_req1, 900_999);
+        assert!(before.elapsed() < Duration::from_millis(20));
     }
 }
