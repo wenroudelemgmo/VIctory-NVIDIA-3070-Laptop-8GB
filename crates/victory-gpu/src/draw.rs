@@ -666,9 +666,13 @@ pub(crate) struct State {
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
+    window_list_id: u64,
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    batch_list_id: u64,
+    /// Last heap buffer registration in this host recording (recording id, stride table VA).
+    heap_buffers_done: std::cell::Cell<(u64, u64)>,
     /// Nothing that writes through shaders, copies or clears was recorded
     /// in this host list since its last full wait ([`quiet_waits`]).
     quiet: bool,
@@ -745,9 +749,6 @@ pub(crate) struct State {
     root_tails: std::collections::HashMap<usize, (u64, u64)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
-    /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
-    /// (0: it has none yet).
-    recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
     /// Calls to `SetGraphicsRootSignature` / `SetComputeRootSignature` on the host list (tests).
@@ -802,7 +803,6 @@ impl State {
             SharedTables::let_go(heap, id, first, retire_resources);
         }
         self.fresh_tables.clear();
-        self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.root_views.clear();
@@ -2497,7 +2497,6 @@ impl State {
         self.root_views.clear();
         self.root_tails.clear();
         self.tables_gone = false;
-        self.recording = 0;
         self.rebinds = [0; 2];
     }
 
@@ -3956,6 +3955,10 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        let use_id = list.use_id();
+        if self.heap_buffers_done.replace((use_id, gpu)) == (use_id, gpu) {
+            return Some(gpu);
+        }
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
         if !list.first_use(gpu as usize | 1) {
@@ -3971,14 +3974,11 @@ impl State {
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
         let frame = crate::frame::current();
-        if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
-            return Some(gpu);
-        }
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
-            list.refreshes_coming(move || {
+            let began = host.buffer_pass.start(frame, move || {
                 crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
@@ -3987,7 +3987,16 @@ impl State {
                     .flatten()
                     .unwrap_or_default()
             });
+            // A list can reach the submission queue before the one that
+            // started this pass. Give every dependent list its own anchor.
+            list.refreshes_coming(&host.buffer_pass);
+            if !began {
+                return Some(gpu);
+            }
         } else {
+            if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
+                return Some(gpu);
+            }
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
                 shadow.refresh(list, from, to - from);
             }
@@ -5752,6 +5761,8 @@ impl State {
         // depth the pass reads is made readable before it runs (it may still
         // be in the depth-read state the title's draws left it in).
         let found_views: std::cell::RefCell<Vec<(u64, usize)>> = std::cell::RefCell::default();
+        #[cfg(feature = "diagnostics")]
+        let image_resource = std::cell::Cell::new(0);
         let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
             t.used.iter().find(|u| {
                 u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
@@ -5764,10 +5775,14 @@ impl State {
             // final-3: the miss program's depth and most of its textures).
             let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
             let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-            let resource = match view {
-                View::Shader(r, _) | View::Unordered(r, ..) => r,
+            let resource = match (kind, view) {
+                (ResourceType::Srv, View::Shader(r, _)) | (ResourceType::Uav, View::Unordered(r, ..)) => r,
                 _ => return None,
             };
+            #[cfg(feature = "diagnostics")]
+            if kind == ResourceType::Uav {
+                image_resource.set(resource);
+            }
             let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
                 Some(m) => m.1,
                 None => self.user_value(true, slot, RootType::Table, 0),
@@ -6081,6 +6096,12 @@ impl State {
         });
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
+        }
+        #[cfg(feature = "diagnostics")]
+        if ran && matches!(role, Role::Reflect | Role::Radiance | Role::Resolve) {
+            tracing::debug!(frame = crate::frame::current(), ?role, program = %p.name,
+                image_resource = image_resource.get(), width = of.Width, height = of.Height,
+                "ambient pass recorded for the bound image");
         }
         ran
     }
@@ -6554,35 +6575,37 @@ impl State {
             *flusher = Some(crate::descriptor::host::QueueFlusher::new(host));
         }
         let batch = flusher.as_mut().expect("flusher initialized");
-        if let Some((mut view, mut already_tabled)) = batch.mirror_tabled(index, handle) {
-            // A slot made on a window a longer one took the place of is made
-            // again on the longer one here, as the pass over the heap does
-            // for the slots it looks at (`crate::shadow::grow`): the pass
-            // leaves a draw's table to the draw, and the slot would show the
-            // shorter window until the title wrote it again, while root
-            // views, vertex buffers and the slots made since use the longer
-            // one. What shaders write through the one is in the other only
-            // after the copy back and a refresh: a frame late.
-            if host.shows_taken_over(index) {
-                host.make_again(index);
-                match batch.mirror_tabled(index, handle) {
-                    Some((again, tabled)) => {
-                        view = again;
-                        already_tabled = tabled;
-                    }
-                    None => return,
-                }
-                crate::shadow::GROWN[2].fetch_add(1, Ordering::Relaxed);
-            }
-            readable(list, u.kind, &view);
-            // Up to date by this draw: not the texture pass's to make.
+        let prepare = |view: &View, already_tabled: bool| {
+            readable(list, u.kind, view);
             if !already_tabled {
-                if crate::descriptor::host::is_texture_view(&view) {
+                if crate::descriptor::host::is_texture_view(view) {
                     host.texture_slot_tabled(index, true);
                 } else {
                     host.slot_tabled(index);
                 }
             }
+        };
+        // The table must follow the same enlarged shadow window as root
+        // and vertex views. Retry outside the borrowed view's callback.
+        let ready = match batch.mirror_for_table_with(index, handle, |view, tabled| {
+            if host.shows_taken_over(index) {
+                return false;
+            }
+            prepare(view, tabled);
+            true
+        }) {
+            Some(false) => {
+                host.make_again(index);
+                let ready = batch.mirror_for_table_with(index, handle, prepare).is_some();
+                if ready {
+                    crate::shadow::GROWN[2].fetch_add(1, Ordering::Relaxed);
+                }
+                ready
+            }
+            Some(true) => true,
+            None => false,
+        };
+        if ready {
             if let Some(key) = key {
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
@@ -6850,11 +6873,8 @@ impl State {
                 }
             }
             let list_views = crate::descriptor::host::list_views();
-            if self.recording == 0 {
-                static NEXT: AtomicU64 = AtomicU64::new(1);
-                self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
-            }
-            let recording = self.recording;
+            let recording = list.use_id();
+            let mut pending = crate::descriptor::host::PendingCopies::new();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -6863,7 +6883,7 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, &mut pending)
                 {
                     let kind = group
                         .entry(k)
@@ -6967,6 +6987,7 @@ impl State {
                     }
                 }
             }
+            pending.flush();
             if shared_tables() && !constants {
                 SharedTables::add(heap_key, host.id(), first, n);
                 self.shared.push((heap_key.0, host.id(), first));
@@ -7502,10 +7523,11 @@ impl State {
         kind: u32,
     ) -> Option<(ID3D12Resource, u64, u32, bool)> {
         const SLOT: u32 = crate::indirect::batch::SLOT;
-        const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
-        if list.first_use(BATCH_USE) {
+        let use_id = list.use_id();
+        if self.batch_list_id != use_id {
+            self.batch_list_id = use_id;
             self.batch = None;
         }
         // A draw after dispatches waits for them.
@@ -7545,8 +7567,9 @@ impl State {
     /// open a new batch, so the amplification shader reads the same writes a
     /// clamp pass would have seen.
     fn amplified_wait(&mut self, list: &HostList, arguments: u64, len: u64) {
-        const BATCH_USE: usize = usize::MAX - 0x78;
-        if list.first_use(BATCH_USE) {
+        let use_id = list.use_id();
+        if self.batch_list_id != use_id {
+            self.batch_list_id = use_id;
             self.batch = None;
         }
         self.synced();
@@ -7743,7 +7766,6 @@ impl State {
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
         // or may write the arguments.
-        const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = windows()
             && kind != DISPATCH
@@ -7752,7 +7774,9 @@ impl State {
             && !p.stages.iter().any(|stage| stage.translated().stores);
         // Another host list (a new one after a cut, or this one after its
         // reset) has another scratch buffer, or this one's with old bytes.
-        if !windowed || list.first_use(WINDOW_USE) {
+        let use_id = list.use_id();
+        if !windowed || self.window_list_id != use_id {
+            self.window_list_id = use_id;
             self.window = None;
         }
         let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;
@@ -8561,8 +8585,7 @@ fn constant_direct(view: &View) -> bool {
     let &View::Constant(address, size) = view else {
         return false;
     };
-    let bytes = u64::from(size).next_multiple_of(256).max(256);
-    address.is_multiple_of(256) && crate::heap_twin::constants_at(address, bytes).is_some_and(|(_, gpu)| gpu.is_multiple_of(256))
+    crate::descriptor::host::direct_cbv_binding(address, size).is_some()
 }
 
 fn cbvs_direct(group: &TableGroup, table: u64) -> bool {

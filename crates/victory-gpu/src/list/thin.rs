@@ -519,7 +519,7 @@ fn back_list(_kind: u32) -> This {
     std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast()
 }
 
-/// A list of ours, closed.
+/// A closed backing list. Its first Reset takes a host allocator if needed.
 #[cfg(not(test))]
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
@@ -527,7 +527,7 @@ fn back_list(kind: u32) -> This {
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
+    let list: This = Box::into_raw(super::boxed_lazy(kind)).cast_const().cast();
     super::close(list);
     list
 }

@@ -5965,25 +5965,21 @@ impl<'a> Lower<'a> {
     /// Whether `b` ends in `s_cbranch_vccz`/`s_cbranch_vccnz` whose `VCC` may hold bits
     /// outside `EXEC` or in lanes that do not enter `b`.
     fn vcc_outside_branch(&self, b: usize, wide: bool) -> bool {
-        let Some(last) = self.x.p.blocks[b].insts.last() else {
-            return false;
-        };
-        if !matches!(last.name(), "s_cbranch_vccz" | "s_cbranch_vccnz") {
+        let st = self.x.st;
+        let outside = st.vcc_outside_exec.contains(&b);
+        let unknown = st.vcc_unknown_exec.contains(&b);
+        if !outside && !unknown {
             return false;
         }
-        let vcc_in_block = last
-            .read(Reg::S(crate::ir::VCC))
-            .is_some_and(|lo| self.x.st.active.contains(&lo) && self.def_block.get(&lo).copied() == Some(b));
-        let divergent = !all_lane_blocks(self.x.st)
-            .is_some_and(|all| all.get(b).copied().unwrap_or(false))
-            || !self.all_lanes(b);
-        let unknown_elsewhere = self.x.st.vcc_unknown_exec.contains(&b) && divergent && !vcc_in_block;
-        let outside = self.x.st.vcc_outside_exec.contains(&b) || unknown_elsewhere;
-        if wide {
-            divergent && outside
-        } else {
-            outside
+        let local = self.x.p.blocks[b].insts.last()
+            .and_then(|last| last.read(Reg::S(crate::ir::VCC)))
+            .is_some_and(|lo| st.active.contains(&lo) && self.def_block.get(&lo).copied() == Some(b));
+        if !outside && local {
+            return false;
         }
+        // A converged vote can read full VCC even when EXEC does not contain it.
+        !wide || !all_lane_blocks(st).is_some_and(|all| all.get(b).copied().unwrap_or(false))
+            || !self.all_lanes(b)
     }
 
     fn reduction_overlap(&mut self, limit: Value, upper: bool) -> Result<V, Why> {
@@ -8524,15 +8520,7 @@ impl<'a> Lower<'a> {
     /// Whether the mask operation that sets the SCC value `scc` gives no
     /// lane outside EXEC a bit.
     fn within_exec(&self, scc: Value) -> bool {
-        let Some(&b) = self.def_block.get(&scc) else {
-            return false;
-        };
-        let by = self.x.p.blocks[b].insts.iter().find(|i| i.write(Reg::Scc) == Some(scc));
-        by.is_some_and(|i| {
-            i.write(Reg::S(EXEC)).is_some()
-                || matches!(&i.fields, Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. }
-                    if i.write(Reg::S(*code)).is_some_and(|lo| self.x.st.active.contains(&lo)))
-        })
+        self.x.st.scc_within_exec.contains(&scc)
     }
 
     /// Whether the dwords of one console load are read by one call for up

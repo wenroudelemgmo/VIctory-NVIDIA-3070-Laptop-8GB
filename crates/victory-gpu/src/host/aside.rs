@@ -23,23 +23,51 @@ pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);
 pub(crate) static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Coming {
-    /// What was found.
-    pub(crate) fn wait(&self) -> Vec<Refresh> {
+    fn ready(&self) -> std::sync::MutexGuard<'_, Option<Vec<Refresh>>> {
         let began = std::time::Instant::now();
         let _waiting = crate::timeline::span("a list waits for the heap's views");
         let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(found) = found.take() {
-                WAITED.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-                return found;
-            }
+        while found.is_none() {
             found = self.1.wait(found).unwrap_or_else(|e| e.into_inner());
         }
+        WAITED.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        found
+    }
+
+    pub(crate) fn wait(&self) {
+        drop(self.ready());
+    }
+
+    /// The first submitting list takes the refreshes. Completion remains
+    /// visible to other lists that depend on the same pass's descriptors.
+    pub(crate) fn take(&self) -> Vec<Refresh> {
+        self.ready().as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     fn found(&self, what: Vec<Refresh>) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
         self.1.notify_all();
+    }
+}
+
+/// The newest pass of a single host heap instance. Publishing the frame and
+/// ticket together prevents a recording on another thread from observing a
+/// new frame with no pass to wait for.
+#[derive(Default)]
+pub(crate) struct Sweeps(Mutex<Option<(u64, std::sync::Arc<Coming>)>>);
+
+impl Sweeps {
+    pub(crate) fn start(&self, frame: u64, work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> bool {
+        let mut newest = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if newest.as_ref().is_some_and(|(started, _)| *started >= frame) {
+            return false;
+        }
+        *newest = Some((frame, begin(work)));
+        true
+    }
+
+    pub(crate) fn newest(&self) -> Option<std::sync::Arc<Coming>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, pass)| pass.clone())
     }
 }
 
@@ -52,7 +80,7 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// `work` begins on the thread for it, one after another; here and now if
 /// there is no such thread.
-pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std::sync::Arc<Coming> {
+fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std::sync::Arc<Coming> {
     static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = OnceLock::new();
     let coming = std::sync::Arc::new(Coming(Mutex::new(None), std::sync::Condvar::new()));
     let told = coming.clone();
@@ -102,8 +130,30 @@ mod tests {
         });
         assert!(coming.0.lock().unwrap().is_none());
         go.send(()).unwrap();
-        assert!(coming.wait().is_empty());
-        assert!(begin(|| panic!("a panic of the work")).wait().is_empty());
-        assert!(begin(Vec::new).wait().is_empty());
+        assert!(coming.take().is_empty());
+        coming.wait();
+        assert!(begin(|| panic!("a panic of the work")).take().is_empty());
+        assert!(begin(Vec::new).take().is_empty());
+    }
+
+    #[test]
+    fn the_newest_pass_wins_even_while_it_is_running() {
+        let sweeps = Sweeps::default();
+        assert!(sweeps.start(1, Vec::new));
+        let previous = sweeps.newest().unwrap();
+        previous.wait();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        assert!(sweeps.start(2, move || {
+            let _ = wait.recv();
+            Vec::new()
+        }));
+        let newest = sweeps.newest().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&previous, &newest));
+        assert!(newest.0.lock().unwrap().is_none());
+        assert!(!sweeps.start(2, Vec::new));
+        assert!(!sweeps.start(1, Vec::new));
+        go.send(()).unwrap();
+        assert!(newest.take().is_empty());
+        assert!(newest.take().is_empty());
     }
 }

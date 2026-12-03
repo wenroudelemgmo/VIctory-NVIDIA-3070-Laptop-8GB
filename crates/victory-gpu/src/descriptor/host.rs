@@ -173,6 +173,7 @@ pub(crate) struct HostHeap {
     id: u64,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
+    pub(crate) buffer_pass: std::sync::Arc<crate::host::aside::Sweeps>,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -2979,6 +2980,42 @@ impl<'a> QueueFlusher<'a> {
         self.host.mirror_tabled_batched(index, handle, &mut self.batch)
     }
 
+    /// Borrows a view on quick-path hits. The slow path retains the same
+    /// table stamps and batched queue removals as `mirror_tabled_batched`.
+    pub(crate) fn mirror_for_table_with<R>(
+        &mut self, index: u32, handle: u64, mut read: impl FnMut(&View, bool) -> R,
+    ) -> Option<R> {
+        thread_local! {
+            static VIEWS: std::cell::RefCell<[Option<(u64, View)>; 64]> =
+                const { std::cell::RefCell::new([const { None }; 64]) };
+        }
+        if quick_mirror() && index < self.host.count
+            && let Some(words @ [_, i, generation]) = super::record_at(handle)
+        {
+            let key = u64::from(generation) << 32 | u64::from(i);
+            if key != 0 && self.host.quick_key(index) == key
+                && let Some(result) = VIEWS.with(|views| {
+                    let mut views = views.try_borrow_mut().ok()?;
+                    let at = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+                    let entry = &mut views[at];
+                    if entry.as_ref().is_some_and(|(cached, _)| *cached == key) {
+                        super::with_view_at(i, generation, |_| ())?;
+                    } else {
+                        *entry = Some((key, view_at(i, generation)?));
+                    }
+                    let (_, view) = entry.as_ref()?;
+                    // Let go of the registry's read lock before recording
+                    // resource transitions or refreshing a shadow.
+                    (self.host.quick_key(index) == key && super::record_at(handle) == Some(words))
+                        .then(|| read(view, false))
+                })
+            {
+                return Some(result);
+            }
+        }
+        self.mirror_tabled(index, handle).map(|(view, stamped)| read(&view, stamped))
+    }
+
     /// [`HostHeap::mirror_for_pass`], batched as [`QueueFlusher::mirror`].
     pub(crate) fn mirror_for_pass(&mut self, index: u32, handle: u64) -> Option<View> {
         if !crate::asked_for!("VICTORY_HEAP_LOOK_QUIET") {
@@ -3691,6 +3728,7 @@ impl HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            buffer_pass: std::sync::Arc::default(),
             heap,
             cpu,
             gpu,
@@ -5809,7 +5847,9 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    pub(crate) fn make_listed(
+        &self, recording: u64, words: [u32; 3], index: u32, pending: &mut PendingCopies,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -5820,14 +5860,15 @@ impl HostHeap {
             }
             let views = views.as_mut()?;
             if views.recording != recording {
+                pending.flush();
                 views.recording = recording;
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            let emit = |made: &ListView, views: &ListViews| -> Listed {
-                self.copy_from(index, views.slot(made.at));
+            let mut emit = |made: &ListView, views: &ListViews| -> Listed {
+                self.copy_from(index, views.slot(made.at), pending);
                 if made.twin && twins {
-                    self.copy_from(self.raw + index, views.slot(made.at + 1));
+                    self.copy_from(self.raw + index, views.slot(made.at + 1), pending);
                     self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     self.clear_twin(index);
@@ -5871,14 +5912,12 @@ impl HostHeap {
 
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
-    fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE, pending: &mut PendingCopies) {
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
-        let Some(host) = host() else { return };
-        // SAFETY: a slot of our heap, and one of this thread's heap.
-        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        pending.push(self.cpu(to), from);
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -6360,6 +6399,30 @@ impl HostHeap {
         self.mirror_inner(index, handle, for_draw, false, Some(batch)).map(|(v, _)| v)
     }
 
+    /// With the slot's `made` lock held, writes the current aligned record
+    /// straight into its host slot. The backing buffer is the registered
+    /// heap twin with the full range scheduled for refresh at submission.
+    fn commit_direct_cbv(&self, index: u32, handle: u64, key: u64, view: &View) -> Option<ID3D12Resource> {
+        let &View::Constant(address, size) = view else { return None };
+        let host = host()?;
+        let (buffer, desc) = direct_cbv_binding(address, size)?;
+        if self.sampler || key == 0 || record_key(handle) != key {
+            return None;
+        }
+        // SAFETY: live heap slots and a validated aligned range of buffer.
+        unsafe {
+            host.device.CreateConstantBufferView(Some(&desc), self.cpu(index));
+            if let Some(twin) = self.twin(index) {
+                host.device.CreateConstantBufferView(Some(&desc), twin);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(written) = self.written.get(index as usize) {
+            written.store(crate::host::coarse_ms() as u32, Ordering::Relaxed);
+        }
+        Some(buffer)
+    }
+
     /// As [`HostHeap::mirror_batched`] for a draw reading slot `index` through a
     /// descriptor table: stamps `tabled` before queueing so a newly-mirrored
     /// texture slot does not enter `TextureQueue` only to be removed lines later.
@@ -6574,7 +6637,11 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
+            let direct = (!later).then(|| self.commit_direct_cbv(index, handle, key, &view)).flatten();
+            let committed = direct.is_some();
+            let kept = if let Some(buffer) = direct {
+                Some(Some(buffer))
+            } else if later {
                 None
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
@@ -6584,7 +6651,7 @@ impl HostHeap {
             } else {
                 None
             };
-            if kept.is_some() || !self.sampler {
+            if !committed && (kept.is_some() || !self.sampler) {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
@@ -7609,6 +7676,19 @@ fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
+/// The live heap twin must cover the entire padded D3D12 CBV range.
+pub(crate) fn direct_cbv_binding(address: u64, size: u32) -> Option<(ID3D12Resource, D3D12_CONSTANT_BUFFER_VIEW_DESC)> {
+    if !crate::heap_twin::cbv_direct() || !address.is_multiple_of(256) || !(1..=64 << 10).contains(&size) {
+        return None;
+    }
+    let bytes = constant_bytes(size);
+    let (buffer, gpu) = crate::heap_twin::constants_at(address, u64::from(bytes))?;
+    if gpu == 0 || !gpu.is_multiple_of(256) {
+        return None;
+    }
+    Some((buffer, D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu, SizeInBytes: bytes }))
+}
+
 /// Host CBV and raw-SRV descriptions for a constant buffer of `size` bytes at
 /// `gpu` inside a buffer starting at `base` of `width` bytes (`None`: `gpu` is
 /// out of `[base, base + width)` or not 16-byte aligned).
@@ -7694,15 +7774,7 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
-            if crate::heap_twin::cbv_direct()
-                && address.is_multiple_of(256)
-                && let Some((buffer, gpu)) = crate::heap_twin::constants_at(address, u64::from(constant_bytes(size)))
-                && gpu.is_multiple_of(256)
-            {
-                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                    BufferLocation: gpu,
-                    SizeInBytes: constant_bytes(size),
-                };
+            if let Some((buffer, desc)) = direct_cbv_binding(address, size) {
                 // SAFETY: slots of our heap; the range lies in the twin.
                 unsafe {
                     device.CreateConstantBufferView(Some(&desc), at);
@@ -11785,7 +11857,7 @@ void main() {
         let mut slot_mem = [0u32; 8];
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, u16x4);
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
-        assert!(heap.make_listed(0x1234, rec, s0).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0, &mut PendingCopies::new()).is_some());
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
         LIST_VIEWS.with(|views| {
             let views = views.borrow();
@@ -11794,7 +11866,7 @@ void main() {
         });
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
-        assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0 + 3, &mut PendingCopies::new()).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
     }
 
@@ -12310,6 +12382,56 @@ pub(crate) struct Listed {
     pub(crate) ready: (u64, usize, bool),
     /// The title's slot last noted for it, and whether the draw read it.
     pub(crate) tabled: Option<(u32, bool)>,
+}
+
+/// Copies from this recording thread's stable ListViews slots to reserved
+/// dynamic slots. Flush before reusing the source heap or publishing a table.
+pub(crate) struct PendingCopies {
+    dst: [D3D12_CPU_DESCRIPTOR_HANDLE; 64],
+    src: [D3D12_CPU_DESCRIPTOR_HANDLE; 64],
+    len: usize,
+}
+
+impl PendingCopies {
+    pub(crate) fn new() -> Self {
+        let empty = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; 64];
+        Self { dst: empty, src: empty, len: 0 }
+    }
+
+    fn push(&mut self, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if self.len == self.dst.len() {
+            self.flush();
+        }
+        self.dst[self.len] = dst;
+        self.src[self.len] = src;
+        self.len += 1;
+    }
+
+    pub(crate) fn flush(&mut self) {
+        let n = std::mem::take(&mut self.len);
+        if n == 0 {
+            return;
+        }
+        let Some(host) = host() else { return };
+        // SAFETY: the source heap is owned by the recording thread and has
+        // not been recycled; the caller reserves the destination range.
+        unsafe {
+            if n == 1 {
+                host.device.CopyDescriptorsSimple(1, self.dst[0], self.src[0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            } else {
+                host.device.CopyDescriptors(
+                    n as u32, self.dst.as_ptr(), None,
+                    n as u32, self.src.as_ptr(), None, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for PendingCopies {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
 
 struct ListView {

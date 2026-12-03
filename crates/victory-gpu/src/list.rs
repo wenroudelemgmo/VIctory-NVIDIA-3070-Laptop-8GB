@@ -310,22 +310,23 @@ impl Detached {
         &self.host
     }
 
-    /// Releases only dynamic descriptor slots after the host fence completes.
+    /// With no retirement lag, gives back dynamic slots as soon as the fence completes.
     pub(crate) fn release_landed_slots(&mut self) {
-        self._state.release_landed_slots();
+        if crate::host::bury_lag() == 0 {
+            self._state.release_landed_slots();
+        }
     }
 
-    /// Releases this list's dynamic descriptor slots once its GPU submission
-    /// has completed, without waiting for the full `bury_lag` allocator delay.
     pub(crate) fn release_tables(&mut self) {
-        // The submitted host recording was taken from the title list.
-        self._state.tables_done(true);
+        if crate::host::bury_lag() == 0 {
+            self._state.tables_done(true);
+        }
     }
 
-    /// Gives the list's scratch chunks to the next lists once its submission has landed
-    /// ([`crate::host::HostList::release_scratch`]), like [`Self::release_tables`].
     pub(crate) fn release_scratch(&self) {
-        self.host.release_scratch();
+        if crate::host::bury_lag() == 0 {
+            self.host.release_scratch();
+        }
     }
 }
 
@@ -420,14 +421,13 @@ fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize 
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
-fn pools() -> bool {
+pub(crate) fn pools() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
 /// Whether a submitted list is left without a host list until the title
-/// resets it (`VICTORY_LIST_LAZY=1`; off: it gets a new one at once, as
-/// before). Every title list held one at all times, recording or not, each
+/// resets it (`VICTORY_LIST_LAZY=0` gets a new one at once). Every title list held one at all times, recording or not, each
 /// with two command allocators that keep their largest recording over a
 /// reset. Left without one, the lists the title keeps and does not reset
 /// for a while hold nothing, and the pool ([`IDLE_MOST`]) caps the rest.
@@ -435,7 +435,7 @@ fn pools() -> bool {
 fn lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_LIST_LAZY").is_some_and(|v| v == "1");
+        let on = crate::switch::on("VICTORY_LIST_LAZY");
         if on {
             tracing::info!("submitted lists keep no host list until their reset (VICTORY_LIST_LAZY)");
         }
@@ -502,20 +502,16 @@ fn return_idle_host(host: crate::host::HostList) {
 /// kept for [`fresh_list`].
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    if !pools() {
-        for &i in ran {
-            if let Some(item) = lists.get(i) {
-                item.host.recycle_read_backs();
-            }
-        }
-        return;
-    }
+    let lag = crate::host::bury_lag() > 0;
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named.
-        drop(_state);
-        drop(_uploads);
         if !ran.contains(&i) {
             continue;
+        }
+        if lag {
+            host.retire_recording();
+            crate::host::retire((_uploads, _state));
+        } else {
+            drop((_uploads, _state));
         }
         return_idle_host(host);
     }
@@ -836,8 +832,17 @@ fn new_list(
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    boxed_inner(kind, pipeline, thin, !thin)
+}
+
+#[cfg(all(windows, not(test)))]
+fn boxed_lazy(kind: u32) -> Box<List> {
+    boxed_inner(kind, std::ptr::null(), false, false)
+}
+
+fn boxed_inner(kind: u32, pipeline: This, thin: bool, with_host: bool) -> Box<List> {
     #[cfg(not(windows))]
-    let _ = thin;
+    let _ = with_host;
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -859,7 +864,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         closed: AtomicBool::new(false),
         #[cfg(windows)]
-        host: (!thin).then(fresh_list).flatten(),
+        host: with_host.then(fresh_list).flatten(),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();

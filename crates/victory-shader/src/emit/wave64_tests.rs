@@ -3241,6 +3241,59 @@ fn ladder(native: &NativeProgram, p: &ir::Program, pair: bool) -> Result<HostSha
     out
 }
 
+#[test]
+fn an_escaping_vcc_branch_retries_with_both_halves() {
+    // Set one VCC bit, keep only lane 0 in EXEC, then ask whether full VCC
+    // is zero. The branch still tests bits 1..63, including the other half.
+    let native = native(&[
+        0x340C_0082, // v_lshlrev_b32 v6, 2, v0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x7D84_0000, // v_cmp_eq_u32 vcc, s0, v0
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+        0xBF86_0001, // s_cbranch_vccz over the next instruction
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xE070_1000,
+        0x8002_0506, // buffer_store_dword v5, v6, s[8:11], 0 offen
+    ]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let plain = lowered(&native, &p, &HashSet::new());
+    assert!(matches!(&plain, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE));
+    assert!(matches!(super::lockstep_retry(&plain), Some(super::WidenMode::Mask)));
+    let shader = ladder(&native, &p, false).expect("exact mask retry");
+    for lane in [0, 31, 32, 63, 64] {
+        let Some(out) = dispatched_words(&shader, &[lane], 64) else { return };
+        assert_eq!(out[0], u32::from(lane < 64), "VCC lane {lane}");
+        assert!(out[1..].iter().all(|&v| v == 0));
+    }
+}
+
+#[test]
+fn scc_of_an_escaping_mask_votes_on_both_halves() {
+    let native = native(&[
+        0x340C_0082, // v_lshlrev_b32 v6, 2, v0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0x7D84_0000, // v_cmp_eq_u32 vcc, s0, v0
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+        0xBF88_0003, // s_cbranch_execz to the restore
+        0x8792_6A6A, // s_and_b64 s[18:19], vcc, vcc
+        0x8507_8081, // s_cselect_b32 s7, 1, 0
+        0x7E0A_0207, // v_mov_b32 v5, s7
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xE070_1000,
+        0x8002_0506, // buffer_store_dword v5, v6, s[8:11], 0 offen
+    ]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = ladder(&native, &p, false).expect("exact SCC vote");
+    for lane in [0, 31, 32, 63, 64] {
+        let Some(out) = dispatched_words(&shader, &[lane], 64) else { return };
+        assert_eq!(out[0], u32::from(lane < 64), "SCC lane {lane}");
+        assert!(out[1..].iter().all(|&v| v == 0));
+    }
+}
+
 /// The program lowered in the pair form (`wide`: its wave-wide branches), on a host of 32.
 fn in_the_pair_form(native: &NativeProgram, p: &ir::Program, wide: &HashSet<usize>) -> HostShader {
     lower::with_pair_meetings(|| lowered(native, p, wide)).expect("lower in the pair form")

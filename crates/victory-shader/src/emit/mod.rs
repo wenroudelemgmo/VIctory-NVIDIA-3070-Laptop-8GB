@@ -816,9 +816,9 @@ pub fn emit(
         }
         return Ok(shader);
     }
-    if matches!(&first, Err(ShaderError::Unsupported { what, .. }) if *what == NO_WAVE32_LOWERING)
-        && lds_lockstep_enabled()
-        && let Ok(shader) = lds_lockstep(c, native, p)
+    if lds_lockstep_enabled()
+        && let Some(mode) = lockstep_retry(&first)
+        && let Ok(shader) = lds_lockstep(c, native, p, mode)
     {
         return Ok(shader);
     }
@@ -829,7 +829,15 @@ pub fn lds_lockstep_enabled() -> bool {
     std::env::var_os("VICTORY_LDS_LOCKSTEP").is_none_or(|value| value != "0")
 }
 
-fn lds_lockstep(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+fn lockstep_retry(result: &Result<HostShader, ShaderError>) -> Option<WidenMode> {
+    match result {
+        Err(ShaderError::Unsupported { what, .. }) if *what == NO_WAVE32_LOWERING => Some(WidenMode::All),
+        Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE => Some(WidenMode::Mask),
+        _ => None,
+    }
+}
+
+fn lds_lockstep(c: &Container, native: &NativeProgram, p: &ir::Program, mode: WidenMode) -> Result<HostShader, ShaderError> {
     let no_form = ShaderError::Unsupported { offset: 0, what: NO_WAVE32_LOWERING };
     let crate::native::StageIo::Cs(cs) = native.io else {
         return Err(no_form);
@@ -844,7 +852,7 @@ fn lds_lockstep(c: &Container, native: &NativeProgram, p: &ir::Program) -> Resul
         return Err(no_form);
     }
     let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
-    let attempt = || widen(c, native, p, why, WidenMode::All, false);
+    let attempt = || widen(c, native, p, why, mode, false);
     let result = if threads == 64 {
         attempt()
     } else {
@@ -1342,6 +1350,17 @@ fn emit_strict(
     // trace programs): right once the wave takes that skip together ([`widen`]; the
     // lowering has named the skipped blocks).
     let original = match original {
+        Err(error @ ShaderError::Unsupported { what, .. })
+            if native.stage == HwStage::Cs
+                && what == lower::MASK_ELSEWHERE
+                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+        {
+            let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+            match widen(c, native, p, why, WidenMode::Mask, true) {
+                Ok(shader) if !too_wide(shader.1) => Ok(shader),
+                _ => Err(error),
+            }
+        }
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
@@ -1386,6 +1405,9 @@ fn emit_strict(
 enum WidenMode {
     /// Any branch (explicit `VICTORY_WAVE_WIDE=1`, `scene_kernel`, or 32-lane `LANE_MASK`).
     All,
+    /// Preserve both halves of an escaping mask. Do not split loop votes
+    /// between host waves during this retry.
+    Mask,
     /// Single-wave64 group: only widen forward branches, and only when every
     /// natural loop enclosing a block in `needs` or `more` has strictly
     /// uniform back-edges and exits (so both 32-lane halves execute the exact
@@ -1815,7 +1837,9 @@ fn widen(
         && lower::host_max_wave() == 32
         && !lower::half_meets()
         && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
-    let rpo = (mode == WidenMode::SafeSingleWave).then(|| {
+    let single_wave_mask = mode == WidenMode::Mask && native.wave64 && lower::host_max_wave() == 32
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
+    let rpo = (mode == WidenMode::SafeSingleWave || single_wave_mask).then(|| {
         let order = ir::reverse_postorder(&p.blocks);
         let mut idx = vec![usize::MAX; p.blocks.len()];
         for (i, &b) in order.iter().enumerate() {
@@ -1829,11 +1853,14 @@ fn widen(
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
-        let r = if pairs {
-            lower::with_pair_meetings(|| emit_program(c, native, p, &st, &io, &res))
-        } else {
-            emit_program(c, native, p, &st, &io, &res)
+        let emit = || {
+            if mode == WidenMode::Mask {
+                emit_program_plain(c, native, p, &st, &io, &res)
+            } else {
+                emit_program(c, native, p, &st, &io, &res)
+            }
         };
+        let r = if pairs { lower::with_pair_meetings(emit) } else { emit() };
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
@@ -1862,11 +1889,23 @@ fn widen(
             return r;
         }
         let around = || lower::branches_around(&st, &needs);
-        let more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
+        let mut more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
             .collect();
+        // A VCC branch over an escaping mask needs the wave's vote at the
+        // branch itself. Widening only its enclosing lane regions does not do that.
+        if let Err(ShaderError::Unsupported { offset, what }) = &r
+            && *what == lower::MASK_ELSEWHERE
+            && let Some(b) = needs.iter().copied().find(|&b| {
+                !wide.contains(&b) && !more.contains(&b)
+                    && (st.vcc_outside_exec.contains(&b) || st.vcc_unknown_exec.contains(&b))
+                    && p.blocks[b].insts.last().is_some_and(|i| i.machine.offset == *offset)
+            })
+        {
+            more.push(b);
+        }
         if more.is_empty() {
             if why {
                 eprintln!("WAVE64-WIDE stopped with {} branches wave-wide: a branch around it cannot be", wide.len());

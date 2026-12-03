@@ -8303,29 +8303,36 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 256 << 10;
-        const PART: usize = 128 << 10;
+        // The extra sub-pool can contend with refresh and recording workers.
+        let sub = crate::asked_for!("VICTORY_WIDE_SUB");
+        let (long, part) = if sub { (256 << 10, 128 << 10) } else { (1 << 20, 256 << 10) };
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        if bytes < long || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
             return bytes;
         }
-        let mut parts = Vec::with_capacity(bytes / PART + runs.len());
+        let mut parts = Vec::with_capacity(bytes / part + runs.len());
         for (from, to, known) in runs {
             let mut at = from;
             while at < to {
                 // Whole pages to a part.
-                let next = ((at / PAGE) * PAGE + PART).min(to);
+                let next = ((at / PAGE) * PAGE + part).min(to);
                 parts.push((at, next, known));
                 at = next;
             }
         }
-        crate::land::each_wide_sub(parts.len(), &|i| {
-            let (from, to, known) = parts[i];
-            self.take(from, to, known);
-        });
+        let take_parts = |lo, hi| {
+            for &(from, to, known) in &parts[lo..hi] {
+                self.take(from, to, known);
+            }
+        };
+        if sub {
+            crate::land::each_wide_sub(parts.len(), &|i| take_parts(i, i + 1));
+        } else {
+            wide_each_scoped(parts.len(), 1, &take_parts);
+        }
         bytes
     }
 

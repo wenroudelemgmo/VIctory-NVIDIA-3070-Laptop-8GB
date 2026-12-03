@@ -1019,13 +1019,21 @@ RWTexture2D<uint> kept_refl : register(u0);
 [numthreads(8, 8, 1)]
 void guard_reflect(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
-    float3 c = finite_nonneg3(unpack(kept_refl[at.xy]));
+    float3 c = unpack(kept_refl[at.xy]);
     float y = dot(c, LUMA);
+    float3 room = finite_nonneg3(cells[CELLS].rgb);
+    float room_luma = dot(room, LUMA);
+    float cap = air * max(room_luma, 0.05);
+    // This UAV feeds the next title history update. Leave texels already
+    // inside the bound bit-for-bit as they were, including on a repeat call.
+    if (y <= cap) return;
+    float scale = cap / y;
+    float3 clamped = c * scale;
     float peak = max(c.r, max(c.g, c.b));
-    c = lerp(c, y.xxx, saturate((peak / max(y, 1e-6) - 2.0) * 0.5));
-    float cap = air * max(dot(finite_nonneg3(cells[CELLS].rgb), LUMA), 0.05);
-    if (y > cap) c *= cap / y;
-    kept_refl[at.xy] = pack(c);
+    float sky_tint = saturate((peak / y - 2.0) * 0.5) * (1.0 - scale);
+    float target_luma = min(cap, dot(clamped, LUMA));
+    float3 tint = room_luma > 1e-5 ? room * (target_luma / room_luma) : target_luma.xxx;
+    kept_refl[at.xy] = pack(lerp(clamped, tint, sky_tint));
 }
 #endif
 
