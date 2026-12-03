@@ -3298,6 +3298,10 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_grid(list, p, compute, None)
+    }
+
+    fn bind_grid(&mut self, list: &HostList, p: &HostPipeline, compute: bool, grid: Option<[u32; 3]>) -> bool {
         self.cache.sync();
         #[cfg(feature = "diagnostics")]
         let _face = crate::facewatch::binding(p);
@@ -3617,6 +3621,35 @@ impl State {
                 }
             }
             for &RootViewBinding { slot, param, .. } in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_WAVE_SCRATCH {
+                    let Some([width, height, depth]) = grid else {
+                        once!("cannot size wave scratch for an indirect dispatch");
+                        return false;
+                    };
+                    let Some(bytes) = wave_scratch_bytes([width, height, depth]) else {
+                        once!(width, height, depth, "wave scratch exceeds the per-dispatch limit");
+                        return false;
+                    };
+                    let Some(buffer) = crate::host::host().and_then(|host| host.uav_buffer(bytes.max(4))) else {
+                        return false;
+                    };
+                    let Some((rx, ix)) = compute_word(p, victory_shader::emit::USER_GROUPS_X) else {
+                        return false;
+                    };
+                    let Some((ry, iy)) = compute_word(p, victory_shader::emit::USER_GROUPS_Y) else {
+                        return false;
+                    };
+                    list.keep(&buffer);
+                    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                    self.put_view(l, compute, crate::rootcache::Kind::Uav, param, gpu);
+                    unsafe {
+                        l.SetComputeRoot32BitConstant(rx, width, ix);
+                        l.SetComputeRoot32BitConstant(ry, height, iy);
+                    }
+                    self.cache.constant_set(true, rx);
+                    self.cache.constant_set(true, ry);
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_PAIR_MISSES {
                     // Ours: where a console wave's halves note a meeting that ran out.
                     if let Some(gpu) = crate::pairmiss::address() {
@@ -5588,7 +5621,15 @@ impl State {
         if self.sky_miss_left_out(p) {
             return;
         }
-        if !self.bind(list, p, true) {
+        // Counted in threads: whole groups of them, and the program is told
+        // how many of the last one run, where it asks (its `bind` set that to
+        // all of them).
+        let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
+            .then(|| p.stages.first().and_then(|s| s.translated().threads))
+            .flatten();
+        let threads = [x, y, z];
+        let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
+        if !self.bind_grid(list, p, true, Some([x, y, z])) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
@@ -5604,14 +5645,6 @@ impl State {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
             self.list_dropped_roots([x, y, z]);
         }
-        // Counted in threads: whole groups of them, and the program is told
-        // how many of the last one run, where it asks (its `bind` set that to
-        // all of them).
-        let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
-            .then(|| p.stages.first().and_then(|s| s.translated().threads))
-            .flatten();
-        let threads = [x, y, z];
-        let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
         if size.is_some() {
             if !crate::pipeline::is_builder(self.pipeline as This) {
                 once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");
@@ -7987,6 +8020,19 @@ fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|i| threads[i].div_ceil(size[i]))
 }
 
+/// Bytes of `SLOT_WAVE_SCRATCH` needed for a direct dispatch of `grid` groups
+/// (capped at 256 MiB to refuse runaway allocations).
+fn wave_scratch_bytes(grid: [u32; 3]) -> Option<u64> {
+    if grid.contains(&0) {
+        return Some(0);
+    }
+    grid.into_iter()
+        .try_fold(u64::from(victory_shader::emit::WAVE_SCRATCH_BYTES), |bytes, groups| {
+            bytes.checked_mul(u64::from(groups))
+        })
+        .filter(|&bytes| bytes <= 1 << 28)
+}
+
 /// Where a compute pipeline's user data has a word the host computes: the
 /// root parameter and the dword in it.
 fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
@@ -7999,6 +8045,15 @@ fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod thread_tests {
     use super::*;
+
+    #[test]
+    fn wave_scratch_checks_grid_before_allocating() {
+        assert_eq!(wave_scratch_bytes([2, 3, 4]), Some(24 * 512));
+        assert_eq!(wave_scratch_bytes([u32::MAX, u32::MAX, 0]), Some(0));
+        assert_eq!(wave_scratch_bytes([512, 1024, 1]), Some(1 << 28));
+        assert_eq!(wave_scratch_bytes([513, 1024, 1]), None);
+        assert_eq!(wave_scratch_bytes([u32::MAX; 3]), None);
+    }
 
     #[test]
     fn threads_are_counted_in_the_programs_groups() {

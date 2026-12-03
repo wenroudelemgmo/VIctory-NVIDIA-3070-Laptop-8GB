@@ -14918,7 +14918,7 @@ impl Batch {
             lap = std::time::Instant::now();
         }
         let check_noop = !select && light && self.refreshes.len() > FEW && !sifted && !batch;
-        if wide_refresh() && self.refreshes.len() >= 4 {
+        if wide_refresh() && self.refreshes.len() >= 2 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.

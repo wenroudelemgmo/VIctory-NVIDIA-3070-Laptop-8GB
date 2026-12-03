@@ -481,6 +481,12 @@ pub struct Structured {
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
     pub scc_some: HashMap<Value, Bool>,
+    /// Blocks ending in `s_cbranch_vccz`/`s_cbranch_vccnz` where `VCC` may hold bits in lanes
+    /// outside current `EXEC` (e.g. built before narrowing `EXEC` or via non-active mask SOPs).
+    pub vcc_outside_exec: HashSet<usize>,
+    /// Blocks ending in `s_cbranch_vccz`/`s_cbranch_vccnz` where `EXEC` could not be tracked across
+    /// a join or back-edge without an intervening `EXEC` read/write.
+    pub vcc_unknown_exec: HashSet<usize>,
 }
 
 impl Structured {
@@ -589,6 +595,10 @@ struct Lanes<'a> {
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
     scc_every: HashSet<Value>,
+    /// See [`Structured::vcc_outside_exec`].
+    vcc_outside_exec: HashSet<usize>,
+    /// See [`Structured::vcc_unknown_exec`].
+    vcc_unknown_exec: HashSet<usize>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
 }
@@ -671,6 +681,8 @@ impl<'a> Lanes<'a> {
             wide: HashSet::new(),
             host: HashSet::new(),
             scc_every: HashSet::new(),
+            vcc_outside_exec: HashSet::new(),
+            vcc_unknown_exec: HashSet::new(),
             wave_any: vec![None; blocks.len()],
         })
     }
@@ -682,6 +694,8 @@ impl<'a> Lanes<'a> {
         self.seen.clear();
         self.scc_lane.clear();
         self.scc_every.clear();
+        self.vcc_outside_exec.clear();
+        self.vcc_unknown_exec.clear();
         self.wave_any.fill(None);
         self.joins.clear();
         self.phi_joins.clear();
@@ -707,6 +721,7 @@ impl<'a> Lanes<'a> {
         }
         let mut execs: Vec<Vec<Option<Bool>>> =
             p.blocks.iter().map(|b| vec![None; b.insts.len()]).collect();
+        let mut end_exec: Vec<Option<Bool>> = vec![None; p.blocks.len()];
         for n in 0..self.order.len() {
             let b = self.order[n];
             let mut c = if n == 0 { Bool::TRUE } else { Bool::FALSE };
@@ -724,8 +739,17 @@ impl<'a> Lanes<'a> {
                     self.active.insert(phi.value);
                 }
             }
-            // EXEC where known in this block (read or written so far).
-            let mut now = None;
+            // EXEC where known in this block (carried from forward predecessors with
+            // matching EXEC, read, or written).
+            let mut now = p.blocks[b]
+                .preds
+                .first()
+                .and_then(|&q0| (self.index[q0] < n).then_some(end_exec[q0]).flatten())
+                .filter(|&e| {
+                    p.blocks[b].preds[1..]
+                        .iter()
+                        .all(|&q| self.index[q] < n && end_exec[q] == Some(e))
+                });
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 if inst.read(Reg::S(EXEC)).is_some() {
                     let e = self.exec(inst);
@@ -737,10 +761,32 @@ impl<'a> Lanes<'a> {
                     now = self.masks.get(&k).or(self.other.get(&k)).copied();
                 }
             }
+            end_exec[b] = now;
             if let Exit::Branch { .. } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                self.when[b] = Some(self.branch(last));
+                let when = self.branch(last);
+                if matches!(last.name(), "s_cbranch_vccz" | "s_cbranch_vccnz")
+                    && let Some(k) = self.key(|r| last.read(r), VCC)
+                {
+                    let vcc = self.mask(k).0;
+                    let unsafe_def = self.defs.contains_key(&k.0) && !self.active.contains(&k.0);
+                    match now {
+                        Some(exec) => {
+                            if !self.b.implies(vcc, exec) || unsafe_def {
+                                self.vcc_outside_exec.insert(b);
+                            }
+                        }
+                        None => {
+                            if unsafe_def {
+                                self.vcc_outside_exec.insert(b);
+                            } else {
+                                self.vcc_unknown_exec.insert(b);
+                            }
+                        }
+                    }
+                }
+                self.when[b] = Some(when);
                 self.wave_any[b] = self.wave_kind(last);
             }
         }
@@ -923,6 +969,8 @@ impl<'a> Lanes<'a> {
                 .filter(|(scc, _)| !self.scc_every.contains(scc))
                 .map(|(&scc, &m)| (scc, m))
                 .collect(),
+            vcc_outside_exec: self.vcc_outside_exec,
+            vcc_unknown_exec: self.vcc_unknown_exec,
             phi_masks,
             bools: self.b,
             exits,

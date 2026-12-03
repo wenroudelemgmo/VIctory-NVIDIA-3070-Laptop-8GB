@@ -1364,12 +1364,33 @@ fn zz_u16(v: u8) -> u16 {
     u16::from(v >> 1) ^ u16::from(v & 1).wrapping_neg()
 }
 
+thread_local! {
+    /// Per-thread BC7 history ring reused across decode calls so DirectStorage
+    /// texture decodes never pay per-call heap allocation or zero-init.
+    static BC7_HISTORY: std::cell::RefCell<Box<[(Bc7Ep, Bc7Ix); HISTORY]>> =
+        std::cell::RefCell::new(alloc_boxed_array::<(Bc7Ep, Bc7Ix), HISTORY>());
+    /// Per-thread BC6H history ring reused across decode calls.
+    static BC6_HISTORY: std::cell::RefCell<Box<[(Bc6Ep, Bc6Ix); HISTORY]>> =
+        std::cell::RefCell::new(alloc_boxed_array::<(Bc6Ep, Bc6Ix), HISTORY>());
+}
+
 #[inline(never)]
 fn decode_bc7(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+    BC7_HISTORY.with(|cell| {
+        let mut history = cell.borrow_mut();
+        decode_bc7_with(src, dst, t, &mut history)
+    })
+}
+
+fn decode_bc7_with(
+    src: &[u8],
+    dst: &mut [u8],
+    t: &Tables,
+    history: &mut [(Bc7Ep, Bc7Ix); HISTORY],
+) -> Result<(), Error> {
     let mut lanes = [Lane::new(dst.len() / 16 * 2); 16];
     let mut src_pos = 0usize;
     let mut strip_buf = [[0u8; 32]; STRIP];
-    let mut history = alloc_boxed_array::<(Bc7Ep, Bc7Ix), HISTORY>();
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     let dict = &t.bc7;
     let ctrl7_meta = &t.ctrl7_meta;
@@ -1719,10 +1740,21 @@ const fn bc6_index_bits(mode: u8) -> u8 {
 
 #[inline(never)]
 fn decode_bc6(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+    BC6_HISTORY.with(|cell| {
+        let mut history = cell.borrow_mut();
+        decode_bc6_with(src, dst, t, &mut history)
+    })
+}
+
+fn decode_bc6_with(
+    src: &[u8],
+    dst: &mut [u8],
+    t: &Tables,
+    history: &mut [(Bc6Ep, Bc6Ix); HISTORY],
+) -> Result<(), Error> {
     let mut lanes = [Lane::new(dst.len() / 16 * 2); 16];
     let mut src_pos = 0usize;
     let mut strip_buf = [[0u8; 32]; STRIP];
-    let mut history = alloc_boxed_array::<(Bc6Ep, Bc6Ix), HISTORY>();
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {

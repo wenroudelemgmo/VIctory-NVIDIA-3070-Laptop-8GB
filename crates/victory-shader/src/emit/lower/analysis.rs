@@ -105,12 +105,8 @@ pub(super) fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
     Some(all)
 }
 
-/// Per-lane branch regions. `skip_wide` leaves out branches the wave takes together.
-/// A branch that closes a loop (the code leads back to it) is in its own region: a lane
-/// that left the loop does not run it again.
-fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<bool>)>> {
-    let n = st.exits.len();
-    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+fn exit_successors(st: &Structured) -> Option<Vec<Vec<usize>>> {
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); st.exits.len()];
     for (b, e) in st.exits.iter().enumerate() {
         match *e {
             LaneExit::Jump(t) => succ[b].push(t),
@@ -122,30 +118,185 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
             LaneExit::Indirect => return None,
         }
     }
-    // post-dominators (bitsets; a virtual exit after every End)
-    let words = n.div_ceil(64);
-    let full = vec![u64::MAX; words];
-    let mut pdom: Vec<Vec<u64>> = (0..n).map(|b| if succ[b].is_empty() { let mut v = vec![0; words]; v[b / 64] |= 1 << (b % 64); v } else { full.clone() }).collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev() {
-            if succ[b].is_empty() {
-                continue;
-            }
-            let mut v = full.clone();
-            for &t in &succ[b] {
-                for w in 0..words {
-                    v[w] &= pdom[t][w];
+    Some(succ)
+}
+
+/// Post-dominator tree over [`exit_successors`] built via the iterative
+/// Cooper-Harvey-Kennedy immediate post-dominator algorithm and Euler intervals
+/// for `O(1)` post-dominance queries (`post_dominates(cand, node)`).
+struct PostDom {
+    n: usize,
+    tin: Vec<u32>,
+    tout: Vec<u32>,
+}
+
+impl PostDom {
+    fn new(succ: &[Vec<usize>]) -> Self {
+        let n = succ.len();
+        let root = n;
+        let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (b, edges) in succ.iter().enumerate() {
+            if edges.is_empty() {
+                rev[root].push(b);
+            } else {
+                for &t in edges {
+                    rev[t].push(b);
                 }
             }
-            v[b / 64] |= 1 << (b % 64);
-            if v != pdom[b] {
-                pdom[b] = v;
-                changed = true;
+        }
+
+        // Iterative postorder DFS on the reverse CFG starting from virtual `root`.
+        let mut seen = vec![false; n + 1];
+        let mut postorder = Vec::with_capacity(n + 1);
+        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+        seen[root] = true;
+        while let Some((v, next_edge)) = stack.last_mut() {
+            let v = *v;
+            if *next_edge < rev[v].len() {
+                let c = rev[v][*next_edge];
+                *next_edge += 1;
+                if !seen[c] {
+                    seen[c] = true;
+                    stack.push((c, 0));
+                }
+            } else {
+                postorder.push(v);
+                stack.pop();
             }
         }
+
+        // Reverse-CFG RPO (virtual `root` is at index 0 with highest `post_num`).
+        let mut post_num = vec![usize::MAX; n + 1];
+        for (idx, &v) in postorder.iter().enumerate() {
+            post_num[v] = idx;
+        }
+        let mut ipdom = vec![usize::MAX; n + 1];
+        ipdom[root] = root;
+
+        let intersect = |ipdom: &[usize], post_num: &[usize], mut a: usize, mut b: usize| -> usize {
+            while a != b {
+                while post_num[a] < post_num[b] {
+                    a = ipdom[a];
+                }
+                while post_num[b] < post_num[a] {
+                    b = ipdom[b];
+                }
+            }
+            a
+        };
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in postorder[..postorder.len().saturating_sub(1)].iter().rev() {
+                let new_ipdom = if succ[b].is_empty() {
+                    root
+                } else {
+                    let mut chosen = usize::MAX;
+                    for &s in &succ[b] {
+                        if ipdom[s] != usize::MAX {
+                            chosen = if chosen == usize::MAX {
+                                s
+                            } else {
+                                intersect(&ipdom, &post_num, s, chosen)
+                            };
+                        }
+                    }
+                    chosen
+                };
+                if new_ipdom != usize::MAX && ipdom[b] != new_ipdom {
+                    ipdom[b] = new_ipdom;
+                    changed = true;
+                }
+            }
+        }
+
+        // Build post-dominator tree children and assign Euler entry/exit times.
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (b, &p) in ipdom.iter().enumerate().take(n) {
+            if p != usize::MAX {
+                children[p].push(b);
+            }
+        }
+        let mut tin = vec![u32::MAX; n + 1];
+        let mut tout = vec![0u32; n + 1];
+        let mut timer = 0u32;
+        let mut tree_stack: Vec<(usize, usize)> = vec![(root, 0)];
+        tin[root] = 0;
+        while let Some((v, next_child)) = tree_stack.last_mut() {
+            let v = *v;
+            if *next_child < children[v].len() {
+                let c = children[v][*next_child];
+                *next_child += 1;
+                timer += 1;
+                tin[c] = timer;
+                tree_stack.push((c, 0));
+            } else {
+                tout[v] = timer;
+                tree_stack.pop();
+            }
+        }
+
+        Self { n, tin, tout }
     }
+
+    /// True when `cand` post-dominates `node` (matching the bitset behavior where
+    /// blocks with no path to any exit treat all blocks as post-dominators).
+    fn post_dominates(&self, cand: usize, node: usize) -> bool {
+        debug_assert!(cand < self.n && node < self.n);
+        if self.tin[node] == u32::MAX {
+            return true;
+        }
+        if self.tin[cand] == u32::MAX {
+            return false;
+        }
+        self.tin[cand] <= self.tin[node] && self.tout[node] <= self.tout[cand]
+    }
+}
+
+struct RegionWalker<'a> {
+    succ: &'a [Vec<usize>],
+    pdom: &'a PostDom,
+    seen: Vec<u32>,
+    stamp: u32,
+    stack: Vec<usize>,
+}
+
+impl<'a> RegionWalker<'a> {
+    fn new(succ: &'a [Vec<usize>], pdom: &'a PostDom) -> Self {
+        Self {
+            seen: vec![0; succ.len()],
+            succ,
+            pdom,
+            stamp: 0,
+            stack: Vec::new(),
+        }
+    }
+
+    fn visit(&mut self, d: usize, loops: bool, mut f: impl FnMut(usize)) {
+        self.stamp += 1;
+        let stamp = self.stamp;
+        self.stack.clear();
+        self.stack.extend(self.succ[d].iter().copied());
+        while let Some(b) = self.stack.pop() {
+            if self.seen[b] == stamp || (self.pdom.post_dominates(b, d) && !(loops && b == d)) {
+                continue;
+            }
+            self.seen[b] = stamp;
+            f(b);
+            self.stack.extend(self.succ[b].iter().copied());
+        }
+    }
+}
+
+/// Per-lane branch regions. `skip_wide` leaves out branches the wave takes together.
+/// A branch that closes a loop (the code leads back to it) is in its own region: a lane
+/// that left the loop does not run it again.
+fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+    let succ = exit_successors(st)?;
+    let pdom = PostDom::new(&succ);
+    let n = succ.len();
+    let mut walker = RegionWalker::new(&succ, &pdom);
     let mut regions = Vec::new();
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
@@ -157,17 +308,103 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
         }
         // blocks reachable from the lane branch that do not post-dominate it
         let mut seen = vec![false; n];
-        let mut stack: Vec<usize> = succ[d].clone();
-        while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && b != d {
-                continue;
-            }
-            seen[b] = true;
-            stack.extend(succ[b].iter().copied());
-        }
+        walker.visit(d, true, |b| seen[b] = true);
         regions.push((d, seen));
     }
     Some(regions)
+}
+
+/// Scalar register and SCC values guaranteed identical across every active lane
+/// of the host wave: root/program scalar inputs, unguarded scalar ALU and
+/// non-waterfall SMEM loads in wave-uniform blocks, and forward PHIs whose
+/// incoming blocks and values are all wave-uniform. Excludes `waterfall.reads`
+/// and any `v_readfirstlane` / divergent PHI / non-uniform `s_cselect` paths.
+pub(super) fn uniform_scalars(
+    p: &Program,
+    st: &Structured,
+    res: &crate::resource::Resources,
+) -> HashSet<Value> {
+    let Some(mut uniform_block) = all_lane_blocks(st) else {
+        return HashSet::new();
+    };
+    let Some(succ) = exit_successors(st) else {
+        return HashSet::new();
+    };
+    let n = succ.len();
+    let pdom = PostDom::new(&succ);
+    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let mut same: HashSet<Value> = HashSet::new();
+    for &(reg, v) in &p.inputs {
+        if matches!(reg, Reg::S(c) if c < 106) && !is_mask(v) {
+            same.insert(v);
+        }
+    }
+    let mut cleared = vec![false; n];
+    let mut walker = RegionWalker::new(&succ, &pdom);
+    for b in crate::ir::reverse_postorder(&p.blocks) {
+        let block = &p.blocks[b];
+        let whole = uniform_block[b]
+            && block
+                .preds
+                .iter()
+                .all(|&q| uniform_block.get(q).copied().unwrap_or(false));
+        for phi in &block.phis {
+            if whole
+                && (matches!(phi.reg, Reg::S(c) if c < 106) || phi.reg == Reg::Scc)
+                && !is_mask(phi.value)
+                && !phi.args.is_empty()
+                && phi.args.iter().all(|a| same.contains(a))
+            {
+                same.insert(phi.value);
+            }
+        }
+        if uniform_block[b] {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if st.guards[b][i].is_some() {
+                    continue;
+                }
+                let ok = match &inst.fields {
+                    Fields::Sop { .. } => !inst.name().starts_with("s_getreg"),
+                    Fields::Smem { .. } => {
+                        inst.name().contains("_load_") && !res.waterfall.loads.contains(&(b, i))
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    continue;
+                }
+                let reads_ok = inst.reads.iter().all(|&(reg, v)| {
+                    (matches!(reg, Reg::S(c) if c < 106) || reg == Reg::Scc)
+                        && !is_mask(v)
+                        && same.contains(&v)
+                });
+                if reads_ok {
+                    for &(reg, v) in &inst.writes {
+                        if (matches!(reg, Reg::S(c) if c < 106) || reg == Reg::Scc)
+                            && !is_mask(v)
+                            && !res.waterfall.reads.contains(&v)
+                        {
+                            same.insert(v);
+                        }
+                    }
+                }
+            }
+        }
+        if !cleared[b]
+            && let LaneExit::Branch { when, .. } = st.exits[b]
+            && st
+                .bools
+                .support(when)
+                .iter()
+                .any(|a| matches!(a, Atom::Uniform(u) if !same.contains(u)))
+        {
+            walker.visit(b, true, |target| {
+                cleared[target] = true;
+                uniform_block[target] = false;
+            });
+        }
+    }
+    same
 }
 
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two

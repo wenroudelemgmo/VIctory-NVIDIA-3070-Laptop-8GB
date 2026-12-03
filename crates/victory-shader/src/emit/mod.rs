@@ -144,7 +144,7 @@ pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, 
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD_BYTES, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_CODE_TABLE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, SLOT_WAVE_SCRATCH, USER_DATA_SPACE, USER_GROUPS_X, USER_GROUPS_Y, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK, WAVE_SCRATCH_BYTES,
     constants_raw, mesh_payload, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -816,7 +816,50 @@ pub fn emit(
         }
         return Ok(shader);
     }
+    if matches!(&first, Err(ShaderError::Unsupported { what, .. }) if *what == NO_WAVE32_LOWERING)
+        && lds_lockstep_enabled()
+        && let Ok(shader) = lds_lockstep(c, native, p)
+    {
+        return Ok(shader);
+    }
     first
+}
+
+pub fn lds_lockstep_enabled() -> bool {
+    std::env::var_os("VICTORY_LDS_LOCKSTEP").is_none_or(|value| value != "0")
+}
+
+fn lds_lockstep(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    let no_form = ShaderError::Unsupported { offset: 0, what: NO_WAVE32_LOWERING };
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return Err(no_form);
+    };
+    let threads = cs.threads.iter().product::<u32>();
+    if !native.wave64
+        || lower::host_max_wave() != 32
+        || cs.lds_bytes() == 0
+        || !(64..=1024).contains(&threads)
+        || threads % 64 != 0
+    {
+        return Err(no_form);
+    }
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let attempt = || widen(c, native, p, why, WidenMode::All, false);
+    let result = if threads == 64 {
+        attempt()
+    } else {
+        lower::with_spillable_meets(attempt)
+    };
+    match result {
+        Ok((shader, Some(32))) => Ok(shader),
+        Ok(_) => Err(no_form),
+        Err(err) => {
+            if why {
+                eprintln!("WAVE64-LDS-LOCKSTEP: {err}");
+            }
+            Err(err)
+        }
+    }
 }
 
 const NO_WAVE32_LOWERING: &str = "no wave32 lowering for this wave64 program";
@@ -1756,7 +1799,9 @@ fn widen(
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         crate::native::StageIo::Cs(cs)
             if groups && lower::pair::pair_allowed() && cs.threads.iter().product::<u32>() % 64 == 0
-                || lower::half_meets() && cs.threads.iter().product::<u32>() == 128 => {}
+                || lower::half_meets()
+                    && (64..=1024).contains(&cs.threads.iter().product::<u32>())
+                    && cs.threads.iter().product::<u32>() % 64 == 0 => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);

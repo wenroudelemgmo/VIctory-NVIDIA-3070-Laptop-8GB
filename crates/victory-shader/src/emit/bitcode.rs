@@ -160,6 +160,7 @@ enum Op {
     Gep(Ty, V, Vec<V>),
     Load(V),
     /// A group-shared load the wait loop must repeat. Not folded with an earlier load.
+    #[allow(dead_code)]
     VolatileLoad(V),
     /// Pointer, value.
     Store(V, V),
@@ -594,6 +595,7 @@ impl Module {
         self.push(block, ty, Op::Load(ptr))
     }
     /// A load the optimiser and the driver must not lift out of a wait loop.
+    #[allow(dead_code)]
     pub fn load_volatile(&mut self, block: usize, ptr: V) -> V {
         let TypeDef::Ptr(ty, _) = self.types[self.type_of(ptr).0 as usize] else {
             panic!("load from a non-pointer")

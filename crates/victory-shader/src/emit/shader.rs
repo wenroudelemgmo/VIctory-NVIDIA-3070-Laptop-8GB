@@ -115,6 +115,12 @@ pub const SAMPLED_MARKS: u32 = 1 << 17;
 /// Root UAV `u<SLOT_MEET>`: three dwords the face-relocation compute adds to,
 /// meetings, wait iterations and wait atomics. Ours, not the title's.
 pub const SLOT_MEET: u8 = 252;
+/// Root UAV `u<SLOT_WAVE_SCRATCH>`: per-group translator-private scratch spilled
+/// out of full 32 KiB LDS when Wave32 LDS lockstep lowers a full-LDS wave64
+/// compute shader (`VICTORY_LDS_LOCKSTEP`, default on).
+pub const SLOT_WAVE_SCRATCH: u8 = 249;
+/// Bytes per thread group reserved in [`SLOT_WAVE_SCRATCH`].
+pub const WAVE_SCRATCH_BYTES: u32 = 512;
 
 /// The root UAV `u<SLOT_PAIR_MISSES>` in [`ROOT_CBV_SPACE`]: where the two
 /// host waves of a console wave note a meeting that ran out (one half waited
@@ -193,6 +199,10 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
+/// `RootType::Other` codes of user-data dwords the host sets to the direct
+/// compute dispatch's X and Y thread-group counts for [`SLOT_WAVE_SCRATCH`].
+pub const USER_GROUPS_X: u32 = 0x109;
+pub const USER_GROUPS_Y: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
