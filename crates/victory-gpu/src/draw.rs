@@ -4754,9 +4754,16 @@ impl State {
         if room {
             before(0, || host.texture_slots_waiting(frame));
         }
+        // With thin lists and `VICTORY_THIN_UPLOAD_ORDER`: open before slots are taken out
+        // of the due queue so the next submission claims these uploads ahead of lists that
+        // read those slots (`crate::texture::hoist`).
+        let mut hoisting = (!baking && crate::texture::hoist::on()).then(crate::texture::hoist::open);
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+        if due.is_empty() {
+            drop(hoisting.take());
+        }
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {

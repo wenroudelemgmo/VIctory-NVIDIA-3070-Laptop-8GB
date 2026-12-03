@@ -117,12 +117,14 @@ pub(crate) struct Usage {
     pub atomic64: bool,
     /// DXR 1.1 inline ray tracing (`RayQuery`, `VICTORY_HW_RT`).
     pub raytracing_tier_1_1: bool,
+    /// A 16-bit floating-point (`half`) or integer (`i16`) value.
+    pub low_precision: bool,
 }
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
-    Bin(u8, V, V),
+    Bin(u8, u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -1537,12 +1539,19 @@ impl Module {
     fn const_bitcast(&mut self, v: V, from: Ty, to: Ty) -> Option<V> {
         let V::Const(c) = v else { return None };
         let to_float = matches!(self.types[to.0 as usize], TypeDef::Float);
+        let to_half = matches!(self.types[to.0 as usize], TypeDef::Half);
         match self.consts[c as usize].1 {
             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                 Some(self.f32(bits as u32))
             }
             Const::Float(bits) if self.int_bits(to) == Some(32) => {
                 Some(self.int_const(to, i64::from(bits as i32)))
+            }
+            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                Some(self.f16(bits as u16))
+            }
+            Const::Half(bits) if self.int_bits(to) == Some(16) => {
+                Some(self.int_const(to, i64::from(bits as i16)))
             }
             Const::Undef => Some(self.undef(to)),
             _ => None,
@@ -1565,7 +1574,7 @@ impl Module {
     fn is_scalar_ty(&self, ty: Ty) -> bool {
         matches!(
             self.types[ty.0 as usize],
-            TypeDef::Int(_) | TypeDef::Float | TypeDef::Double | TypeDef::Ptr(..)
+            TypeDef::Int(_) | TypeDef::Half | TypeDef::Float | TypeDef::Double | TypeDef::Ptr(..)
         )
     }
 
@@ -1773,7 +1782,7 @@ impl Module {
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, a, b)
+                Key::Bin(*op as u8, inst.flags, a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => {
@@ -2047,6 +2056,7 @@ impl Module {
                             && f2 == f
                             && let Some(&both) = known.get(&Key::Bin(
                                 Bin::And as u8,
+                                0,
                                 c1.min(c2),
                                 c1.max(c2),
                             ))
@@ -2062,6 +2072,7 @@ impl Module {
                             && t2 == t
                             && let Some(&either) = known.get(&Key::Bin(
                                 Bin::Or as u8,
+                                0,
                                 c1.min(c2),
                                 c1.max(c2),
                             ))
@@ -3957,6 +3968,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let low16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -3985,7 +3997,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.low_precision |= low16(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let t = self.type_of(v);
+                    u.int64 |= wide(t);
+                    u.low_precision |= low16(t);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -4655,6 +4672,7 @@ mod tests {
                 V::Const(c) => {
                     match (&m.consts[c as usize].1, m.int_bits(m.consts[c as usize].0)) {
                         (Const::Int(x), Some(bits)) => *x as u64 & mask(bits),
+                        (Const::Half(bits), _) => u64::from(*bits),
                         (Const::Float(bits), _) => u64::from(*bits),
                         _ => 0,
                     }

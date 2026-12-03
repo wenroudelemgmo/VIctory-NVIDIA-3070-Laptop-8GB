@@ -4601,6 +4601,9 @@ struct Deferred {
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
+    /// Uploads other lists' texture passes recorded, claimed ahead by this
+    /// list's prelude (`crate::texture::hoist`).
+    hoisted_uploads: Vec<crate::texture::PreludeUpload>,
     /// Title textures whose staging buffer the list's prelude detiles on the
     /// card before the list copies from it (`crate::gpudetile`).
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
@@ -4794,6 +4797,7 @@ impl Deferred {
         self.front.clear();
         self.uploads.clear();
         self.prelude_uploads.clear();
+        self.hoisted_uploads.clear();
         self.upload_bytes = 0;
         self.kept.clear();
         self.bound.clear();
@@ -8393,7 +8397,8 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter(&declared).map(|l| &l.0)) {
             if shadow.card_make_before(sent_as, |size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
+                let bytes = crate::shadow::card_hash_bytes(size);
+                let before = crate::card_pool::buffer(&self.device, bytes).or_else(|| self.uav_buffer(bytes))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -10615,20 +10620,43 @@ impl Host {
         }
         next("submit: the lists' steps");
         batch.forwards = place::forwards(&air, runs);
+        let mut hoisted = if crate::texture::hoist::on() {
+            crate::texture::hoist::take()
+        } else {
+            Vec::new()
+        };
         let mut pending_preludes: Vec<(usize, PreludeJob)> = Vec::new();
         for (run_idx, list) in runs.iter().enumerate() {
             let prelude_uploads = list.has_prelude_uploads.load(Ordering::Relaxed);
-            if prelude_uploads {
+            let claiming_hoisted = run_idx == 0 && !hoisted.is_empty();
+            if prelude_uploads || claiming_hoisted {
                 batch.flush_copy();
             }
             list.run_deferred(&mut batch, &air, run_idx, |i| {
                 own.as_ref().is_some_and(|own| own.takes(list, i)) || beside::has(&put_beside, list, i)
             });
-            if prelude_uploads {
+            if prelude_uploads || claiming_hoisted {
                 batch.flush_copy();
             }
-            // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
-            let uploads = list.prelude_uploads(&mut batch);
+            let mut claimed = if claiming_hoisted {
+                list.claim_hoisted(&mut batch, std::mem::take(&mut hoisted))
+            } else {
+                Vec::new()
+            };
+            // (None unless `VICTORY_PRELUDE_UPLOADS=1` or `VICTORY_THIN_UPLOAD_ORDER=1`.)
+            let mut uploads = list.prelude_uploads(&mut batch);
+            if !claimed.is_empty() {
+                claimed.append(&mut uploads);
+                uploads = claimed;
+            }
+            if crate::descriptor::host::show_uploaded() {
+                for (upload, _) in &uploads {
+                    upload
+                        .copy
+                        .uploaded_in
+                        .fetch_min(this_submission, Ordering::AcqRel);
+                }
+            }
             if let Some(plan) = list.prepare_prelude(uploads, this_submission) {
                 pending_preludes.push((run_idx, PreludeJob { list: *list, plan }));
             }
@@ -10647,6 +10675,9 @@ impl Host {
         batch.fill();
         next("submit: the last refreshes");
         batch.flush();
+        if crate::descriptor::host::show_uploaded() {
+            crate::descriptor::host::check_shown_early(this_submission);
+        }
         crate::watch::ask_once_end();
         split.part(2);
         next("submit: snapshots");
@@ -13305,8 +13336,43 @@ impl HostList {
         batch.refresh_textures();
         waiting
             .into_iter()
-            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .filter_map(|upload| {
+                let first = upload.finish_refresh();
+                if upload.was_hoisted() {
+                    crate::texture::hoist::own_list(first.is_some());
+                }
+                first.map(|first| (upload, first))
+            })
             .collect()
+    }
+
+    /// At submission, ahead of its own list: uploads recorded by texture passes of
+    /// earlier-translated lists (`crate::texture::hoist::take`), refreshed and claimed
+    /// for this list's prelude.
+    fn claim_hoisted(
+        &self,
+        batch: &mut Batch,
+        hoisted: Vec<crate::texture::PreludeUpload>,
+    ) -> Vec<(crate::texture::PreludeUpload, bool)> {
+        for upload in &hoisted {
+            let staging = upload.staging();
+            if batch.texture_due(&staging) {
+                batch.due.push(staging);
+            }
+        }
+        batch.refresh_textures();
+        let total = hoisted.len();
+        let claimed: Vec<_> = hoisted
+            .into_iter()
+            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .collect();
+        crate::texture::hoist::claimed(claimed.len(), total - claimed.len());
+        let mut deferred = self.deferred();
+        for (upload, _) in &claimed {
+            upload.note_hoisted();
+            deferred.hoisted_uploads.push(upload.clone());
+        }
+        claimed
     }
 
     /// A copy source owned exclusively by this list until reset after its
@@ -13793,6 +13859,9 @@ fn split_line(frames: f64) {
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
+    if let Some(line) = crate::shadow::filter_line(frames) {
+        tracing::info!("{line}");
+    }
     if e[0] > 0.0 {
         tracing::info!(
             "asked early by a thread of its own per frame: {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY)",
@@ -16838,10 +16907,14 @@ impl Meter {
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
+            if crate::descriptor::host::show_uploaded() {
+                crate::descriptor::host::log_shown_early();
+            }
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            crate::texture::hoist::line();
             crate::tiles::status();
             {
                 let [queued, due, away, partly, oldest, again] =

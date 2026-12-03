@@ -1634,6 +1634,10 @@ pub(crate) struct HostTexture {
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
+    /// Host submission number carrying its first upload from title memory
+    /// (`u64::MAX`: none yet; `0`: completed off-queue ahead), stamped under
+    /// `VICTORY_SHOW_UPLOADED=1`.
+    pub(crate) uploaded_in: std::sync::atomic::AtomicU64,
     /// Host submission number of the first GPU copy into this host copy (`0` until sent).
     sent: std::sync::atomic::AtomicU64,
     complete_mips: std::sync::Mutex<CompleteMips>,
@@ -5555,10 +5559,28 @@ fn upload_landed(sent: &std::sync::atomic::AtomicU64, ahead_done: bool, finished
     }
 }
 
+/// Whether a host copy upload stamped `at` (`HostTexture::uploaded_in`) has run,
+/// given the newest submission `finished` whose work has completed.
+#[cfg(windows)]
+pub(crate) fn upload_stamp_ran(at: u64, finished: u64) -> bool {
+    at != u64::MAX && at <= finished
+}
+
 #[cfg(windows)]
 impl HostTexture {
     pub(crate) fn flags(&self) -> u32 {
         self.flags
+    }
+
+    pub(crate) fn filled(&self) -> bool {
+        self.filled
+    }
+
+    pub(crate) fn upload_ran(&self) -> bool {
+        upload_stamp_ran(
+            self.uploaded_in.load(std::sync::atomic::Ordering::Acquire),
+            crate::host::submissions().1,
+        )
     }
 
     /// Records the host submission number of the first GPU copy into this host copy.
@@ -5623,6 +5645,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
             sent: std::sync::atomic::AtomicU64::new(0),
             complete_mips: Default::default(),
             flags,
@@ -5654,6 +5677,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
             sent: std::sync::atomic::AtomicU64::new(0),
             complete_mips: Default::default(),
             flags,
@@ -5683,6 +5707,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
             sent: std::sync::atomic::AtomicU64::new(0),
             complete_mips: Default::default(),
             flags,

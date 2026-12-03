@@ -234,6 +234,13 @@ impl Module {
                 Some(Reach::finite(bits as f32))
             }
             Op::Cast(Cast::Bitcast, x) => self.eval_bitcast(*x, depth, st),
+            Op::Cast(Cast::FpExt, x) => match *x {
+                V::Const(c) => match self.consts[c as usize].1 {
+                    super::Const::Half(bits) if (bits & 0x7C00) != 0x7C00 => Some(Reach::finite(16.0)),
+                    _ => None,
+                },
+                _ => None,
+            },
             Op::Select(_, a, b) => Some(
                 self.finite_float(*a, depth, st)?
                     .join(self.finite_float(*b, depth, st)?),

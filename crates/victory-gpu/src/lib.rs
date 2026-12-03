@@ -27,6 +27,8 @@ mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
+mod card_pool;
+#[cfg(windows)]
 mod cardmeter;
 #[cfg(windows)]
 pub mod screenshot;

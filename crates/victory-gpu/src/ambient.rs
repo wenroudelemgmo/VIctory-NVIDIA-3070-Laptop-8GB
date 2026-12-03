@@ -427,6 +427,29 @@ fn chroma_scrub_for(env: Option<&std::ffi::OsStr>) -> bool {
     env.is_some_and(|v| v == "1")
 }
 
+/// Per-cell temporal EMA factor for `cells[0..CELLS]` in `keep()`
+/// (`VICTORY_AMBIENT_CELL_SMOOTH`, default `0.15`; `0` or `>= 1.0`: off / raw).
+/// Smooths 1-frame periodic (mod-8) radiance dips when `VICTORY_AMBIENT_MEMORY=0`
+/// without cross-room sky-blue octahedral bleed, snapping immediately on cuts.
+fn cell_smooth() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let parsed = std::env::var("VICTORY_AMBIENT_CELL_SMOOTH")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite());
+        let val = match parsed {
+            Some(v) if v <= 0.0 || v >= 1.0 => 1.0,
+            Some(v) => v.clamp(0.02, 1.0),
+            None => 0.15,
+        };
+        if val < 1.0 {
+            tracing::info!(alpha = val, "radiance cells temporally smoothed (VICTORY_AMBIENT_CELL_SMOOTH)");
+        }
+        val
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -574,7 +597,7 @@ pub(crate) fn wants_view() -> bool {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=34, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
+#define RS "RootConstants(num32BitConstants=35, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -593,6 +616,7 @@ cbuffer Set : register(b0) {
     float mem_share; float mem_fade; float mem_dt; float mem_jump;
     float rx; float ry; float rz; float ux; float uy; float uz; float fx; float fy; float fz;
     float cam_tx; float cam_ty; uint cam_ok;
+    float cell_smooth;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -692,7 +716,18 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    float3 cur = sum / 25.0;
+    uint idx = at.y * CX + at.x;
+    float4 prev = cells[idx];
+    if (prev.a > 0.0 && cell_smooth > 0.0 && cell_smooth < 1.0) {
+        float ly_cur = dot(cur, LUMA);
+        float ly_prev = dot(prev.rgb, LUMA);
+        float ratio = max(ly_cur, 1e-4) / max(ly_prev, 1e-4);
+        if (ratio <= 2.5 && ratio >= 0.4) {
+            cur = lerp(prev.rgb, cur, cell_smooth);
+        }
+    }
+    cells[idx] = float4(cur, 1.0);
 }
 groupshared float3 g_mean[64];
 [RootSignature(RS)]
@@ -1019,21 +1054,13 @@ RWTexture2D<uint> kept_refl : register(u0);
 [numthreads(8, 8, 1)]
 void guard_reflect(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
-    float3 c = unpack(kept_refl[at.xy]);
+    float3 c = finite_nonneg3(unpack(kept_refl[at.xy]));
     float y = dot(c, LUMA);
-    float3 room = finite_nonneg3(cells[CELLS].rgb);
-    float room_luma = dot(room, LUMA);
-    float cap = air * max(room_luma, 0.05);
-    // This UAV feeds the next title history update. Leave texels already
-    // inside the bound bit-for-bit as they were, including on a repeat call.
-    if (y <= cap) return;
-    float scale = cap / y;
-    float3 clamped = c * scale;
     float peak = max(c.r, max(c.g, c.b));
-    float sky_tint = saturate((peak / y - 2.0) * 0.5) * (1.0 - scale);
-    float target_luma = min(cap, dot(clamped, LUMA));
-    float3 tint = room_luma > 1e-5 ? room * (target_luma / room_luma) : target_luma.xxx;
-    kept_refl[at.xy] = pack(lerp(clamped, tint, sky_tint));
+    c = lerp(c, y.xxx, saturate((peak / max(y, 1e-6) - 2.0) * 0.5));
+    float cap = air * max(dot(finite_nonneg3(cells[CELLS].rgb), LUMA), 0.05);
+    if (y > cap) c *= cap / y;
+    kept_refl[at.xy] = pack(c);
 }
 #endif
 
@@ -1217,7 +1244,7 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
 /// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 34;
+const WORDS: usize = 35;
 const MOST: usize = 9;
 const LEAST: usize = 13;
 
@@ -1894,6 +1921,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     } else {
         false
     };
+    words[34] = cell_smooth().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states

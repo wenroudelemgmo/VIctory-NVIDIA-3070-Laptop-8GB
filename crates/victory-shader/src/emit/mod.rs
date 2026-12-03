@@ -140,7 +140,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_nvidia, set_host_rdna, with_pixel_mask, with_program};
+pub use lower::{host_native_fp16, host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_native_fp16, set_host_nvidia, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD_BYTES, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_CODE_TABLE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
@@ -580,6 +580,31 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
     parsed.map_or(unset, |n| n & all)
 }
 
+/// Per-instruction LLVM 3.7 fast-math flags for general floating-point ALU
+/// (`VICTORY_FAST_MATH`: `0` / unset = off; `1` or `2` = `nsz | arcp` (`0x18`,
+/// turns `v_rcp_f32` into 1-inst hardware reciprocal while strictly preserving
+/// NaN/Inf); `3` / `fast` = full `fast` (`0x1F`, opt-in only)).
+/// Strict ops (`intersect`, `v_div_*`, `f16_nearest`, unelided `legacy_mul`)
+/// always keep `flags = 0`.
+pub fn fast_math() -> u8 {
+    static FLAGS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| match std::env::var("VICTORY_FAST_MATH").ok().as_deref().map(str::trim) {
+        Some("1") | Some("2") => 0x18,
+        Some("3") | Some("fast") => 0x1F,
+        _ => 0,
+    })
+}
+
+/// Whether to emit SM 6.2 native 16-bit `half` DXIL operations for FP16 scalar
+/// and packed (`v_pk_*_f16`) instructions (`VICTORY_NATIVE_FP16=1`), enabling
+/// 2x FP16 throughput and lower VGPR pressure on GPUs that report
+/// `Native16BitShaderOpsSupported`.
+pub fn native_fp16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_FP16").is_some_and(|v| v == "1"))
+        && lower::host_native_fp16()
+}
+
 /// Every `VICTORY_*` switch the translator's sources name (`build.rs`,
 /// comma-separated): for a cache's check that each one that changes a
 /// translation is in its key (`victory-gpu`'s shader cache).
@@ -611,6 +636,8 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.push(fast_math());
+    out.push(u8::from(native_fp16()));
     out
 }
 

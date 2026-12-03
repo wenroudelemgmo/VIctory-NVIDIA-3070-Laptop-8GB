@@ -795,6 +795,42 @@ fn priority_rules(
     }
 }
 
+/// `VICTORY_TITLE_PRIORITY_MAX=n` (-1 to 2, off by default when env unset):
+/// holds every non-time-critical title thread at `n` at most for the whole run
+/// while preserving time-critical audio threads (adapted from TrustNo1/Darner
+/// `2a8566e` & MiniVI `50e503cae`, GPL-3.0).
+fn priority_max() -> Option<i32> {
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = std::env::var("VICTORY_TITLE_PRIORITY_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map(|n| n.clamp(-1, 2));
+        if let Some(n) = max {
+            tracing::info!(
+                n,
+                "the title's thread priorities are capped (VICTORY_TITLE_PRIORITY_MAX), time critical kept"
+            );
+        }
+        max
+    })
+}
+
+/// `given` held at `max` at most, keeping "time critical" (audio) untouched ([`priority_max`]).
+fn held_at(given: i32, max: Option<i32>) -> i32 {
+    const TIME_CRITICAL: i32 = 15;
+    match max {
+        Some(max) if given != TIME_CRITICAL => given.min(max),
+        _ => given,
+    }
+}
+
+/// Priority restored when the `VICTORY_STARTUP_PRIORITIES` window ends:
+/// applies the post-window `cap = true` rule and `VICTORY_TITLE_PRIORITY_MAX`.
+fn startup_restore_priority(asked: i32, max: Option<i32>) -> i32 {
+    held_at(title_priority(asked, false, true), max)
+}
+
 /// `VICTORY_STARTUP_PRIORITIES`, in seconds.
 fn startup_window() -> Option<std::time::Duration> {
     static WINDOW: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
@@ -865,10 +901,12 @@ fn give_back_startup_raises() {
         return;
     };
     let threads = raised.len();
+    let p_max = priority_max();
     for (thread, asked) in raised {
+        let restore = startup_restore_priority(asked, p_max);
         // SAFETY: our own duplicate of the thread's handle, closed once.
         unsafe {
-            windows_sys::Win32::System::Threading::SetThreadPriority(thread as _, asked);
+            windows_sys::Win32::System::Threading::SetThreadPriority(thread as _, restore);
             CloseHandle(thread as _);
         }
     }
@@ -889,9 +927,11 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         .get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
     let startup = startup_window();
     let (mut raise, cap) = priority_rules(as_set, startup, run_time());
+    let p_max = priority_max();
     if raise
         && as_set
-        && title_priority(priority, true, cap) != title_priority(priority, false, cap)
+        && held_at(title_priority(priority, true, cap), p_max)
+            != held_at(title_priority(priority, false, cap), p_max)
     {
         // Raised for startup only: kept to be given back, unless that was
         // done already.
@@ -915,7 +955,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             raised.push((kept as usize, priority));
         }
     }
-    let given = title_priority(priority, raise, cap);
+    let given = held_at(title_priority(priority, raise, cap), p_max);
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     if !asked.contains(&priority) {
         asked.push(priority);

@@ -506,21 +506,43 @@ pub(crate) fn trim() {
 }
 
 struct Library {
-    library: ID3D12PipelineLibrary1,
-    /// The blob the library was made from: it must outlive the library.
-    _blob: Blob,
+    /// Pre-existing library loaded read-only from `host-pipelines.bin` (never
+    /// re-serialized during gameplay, avoiding 800 MB – 1.35 GB periodic saves).
+    base: Option<ID3D12PipelineLibrary1>,
+    /// Backing blob for `base`: must outlive `base`.
+    _base_blob: Blob,
+    /// Writable delta library (`host-pipelines-delta.bin`, or `host-pipelines.bin`
+    /// when `base` is `None`): receives newly compiled PSOs so periodic saves only
+    /// serialize recent additions.
+    delta: ID3D12PipelineLibrary1,
+    /// Backing blob for `delta`: must outlive `delta`.
+    _delta_blob: Blob,
     /// The directory consulted when opening the library. An unidentified
     /// adapter or an unreadable scoped cache leaves this unset.
     cache: Option<PathBuf>,
     /// Only a mapped scoped file can be replaced by this run's saves.
     mapped_scoped: bool,
-    /// Pipelines stored since the last save.
+    /// Pipelines stored into `delta` since the last save.
     added: AtomicU64,
-    /// Stores share it and a save takes it alone: the size the library
+    /// Stores into `delta` share it and a save takes it alone: the size `delta`
     /// asks for must still be its size when it is written out.
     saving: RwLock<()>,
     /// Made from a saved library the host took ([`warm`]).
     warm: bool,
+}
+
+impl Library {
+    fn blob_bytes(&self) -> &[u8] {
+        if !self._base_blob.bytes().is_empty() {
+            self._base_blob.bytes()
+        } else {
+            self._delta_blob.bytes()
+        }
+    }
+
+    fn total_blob_len(&self) -> usize {
+        self._base_blob.bytes().len() + self._delta_blob.bytes().len()
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the library synchronises
@@ -602,6 +624,10 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// had it mapped (a system that refuses to replace a mapped file): the next
 /// start renames it over the library first ([`read_scoped`]).
 const NEXT_FILE: &str = "host-pipelines.next";
+/// Writable delta library stored beside the read-only [`LIBRARY_FILE`] base
+/// so periodic saves only serialize newly compiled PSOs.
+const DELTA_FILE: &str = "host-pipelines-delta.bin";
+const DELTA_NEXT_FILE: &str = "host-pipelines-delta.next";
 /// Held locked by the run writing the library ([`writer`]).
 const LOCK_FILE: &str = "host-pipelines.lock";
 const EARLY_FILE: &str = "early-pipelines.txt";
@@ -629,9 +655,9 @@ fn adapter_dir(root: &Path, adapter: &DXGI_ADAPTER_DESC1) -> PathBuf {
     ))
 }
 
-fn read_scoped(dir: &Path) -> std::io::Result<Option<Blob>> {
-    let path = dir.join(LIBRARY_FILE);
-    let next = dir.join(NEXT_FILE);
+fn read_pair(dir: &Path, file: &str, next_file: &str) -> std::io::Result<Option<Blob>> {
+    let path = dir.join(file);
+    let next = dir.join(next_file);
     if next.try_exists()? {
         let Some(_writer) = writer(dir, std::time::Duration::ZERO) else {
             return match Blob::read(&next)? {
@@ -644,6 +670,21 @@ fn read_scoped(dir: &Path) -> std::io::Result<Option<Blob>> {
         }
     }
     Blob::read(&path)
+}
+
+fn read_scoped(dir: &Path) -> std::io::Result<Option<Blob>> {
+    read_pair(dir, LIBRARY_FILE, NEXT_FILE)
+}
+
+fn read_delta_scoped(dir: &Path) -> Blob {
+    match read_pair(dir, DELTA_FILE, DELTA_NEXT_FILE) {
+        Ok(Some(blob)) => blob,
+        Ok(None) => Blob::None,
+        Err(error) => {
+            tracing::warn!(%error, path = %dir.display(), "host pipeline delta cache could not be read; starting an empty delta");
+            Blob::None
+        }
+    }
 }
 
 fn load_cache(root: &Path, scoped: Option<PathBuf>) -> (Blob, Option<PathBuf>, bool) {
@@ -688,12 +729,23 @@ fn library() -> Option<&'static Library> {
                 }
                 load_cache(root, scoped)
             });
-            let library = open(&pipeline_device, blob).map(|mut library| {
+            let delta_blob = if loaded_scoped && !blob.bytes().is_empty() {
+                cache.as_deref().map_or(Blob::None, read_delta_scoped)
+            } else {
+                Blob::None
+            };
+            let migrating = !loaded_scoped && !blob.bytes().is_empty();
+            let library = open_two_tier(&pipeline_device, blob, delta_blob, migrating).map(|mut library| {
                 library.cache = cache;
                 if library.warm {
                     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
                 }
-                if let Blob::Mapped(file) = &library._blob {
+                let mapped_file = match (&library._base_blob, &library._delta_blob) {
+                    (Blob::Mapped(file), _) => Some(file),
+                    (_, Blob::Mapped(file)) => Some(file),
+                    _ => None,
+                };
+                if let Some(file) = mapped_file {
                     library.mapped_scoped = loaded_scoped;
                     VIEW[1].store(file.len, Ordering::Relaxed);
                     VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
@@ -738,16 +790,27 @@ fn make(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12Pip
 
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
+#[cfg(test)]
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
-    if !blob.bytes().is_empty() {
-        match make(device, blob.bytes()) {
-            Ok(library) => {
-                let bytes = blob.bytes().len();
+    open_two_tier(device, blob, Blob::None, false)
+}
+
+/// Opens the two-tier `(base, delta)` pipeline libraries. `base` stays
+/// read-only so periodic saves only serialize the small `delta` library.
+/// When `base_blob` is absent/rejected (or migrating from a legacy cache),
+/// `delta` holds the primary library and saves directly to [`LIBRARY_FILE`].
+fn open_two_tier(device: &ID3D12Device1, base_blob: Blob, delta_blob: Blob, migrating: bool) -> Option<Library> {
+    if migrating && !base_blob.bytes().is_empty() {
+        match make(device, base_blob.bytes()) {
+            Ok(delta) => {
+                let bytes = base_blob.bytes().len();
                 BLOB.store(bytes as u64, Ordering::Relaxed);
-                tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
+                tracing::info!(bytes, mapped = matches!(base_blob, Blob::Mapped(_)), "host pipeline library loaded (migrating)");
                 return Some(Library {
-                    library,
-                    _blob: blob,
+                    base: None,
+                    _base_blob: Blob::None,
+                    delta,
+                    _delta_blob: base_blob,
                     cache: None,
                     mapped_scoped: false,
                     added: AtomicU64::new(0),
@@ -755,23 +818,59 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                     warm: true,
                 });
             }
-            Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
+            Err(e) => tracing::info!(error = %e, "legacy host pipeline library rejected; starting an empty one"),
+        }
+    }
+
+    let (base, base_blob, base_bytes) = if !base_blob.bytes().is_empty() {
+        match make(device, base_blob.bytes()) {
+            Ok(lib) => {
+                let bytes = base_blob.bytes().len();
+                tracing::info!(bytes, mapped = matches!(base_blob, Blob::Mapped(_)), "host pipeline library loaded");
+                (Some(lib), base_blob, bytes)
+            }
+            Err(e) => {
+                tracing::info!(error = %e, "host pipeline library rejected; starting an empty one");
+                drop(base_blob);
+                (None, Blob::None, 0)
+            }
         }
     } else {
         tracing::info!("no host pipeline library yet; starting an empty one");
+        (None, Blob::None, 0)
+    };
+
+    let (delta, delta_blob, delta_bytes) = if !delta_blob.bytes().is_empty() {
+        match make(device, delta_blob.bytes()) {
+            Ok(lib) => {
+                let bytes = delta_blob.bytes().len();
+                tracing::info!(bytes, mapped = matches!(delta_blob, Blob::Mapped(_)), "host pipeline delta library loaded");
+                (lib, delta_blob, bytes)
+            }
+            Err(e) => {
+                tracing::info!(error = %e, "host pipeline delta library rejected; starting an empty delta");
+                drop(delta_blob);
+                (make(device, &[]).ok()?, Blob::None, 0)
+            }
+        }
+    } else {
+        (make(device, &[]).ok()?, Blob::None, 0)
+    };
+
+    let total = base_bytes + delta_bytes;
+    if total > 0 {
+        BLOB.store(total as u64, Ordering::Relaxed);
     }
-    // The rejected bytes are let go (a mapped file is unmapped) before the
-    // empty library is made: nothing reads them any more.
-    drop(blob);
-    let library = make(device, &[]).ok()?;
     Some(Library {
-        library,
-        _blob: Blob::None,
+        warm: base.is_some() || delta_bytes > 0,
+        base,
+        _base_blob: base_blob,
+        delta,
+        _delta_blob: delta_blob,
         cache: None,
         mapped_scoped: false,
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
-        warm: false,
     })
 }
 
@@ -821,7 +920,7 @@ static SHARD_MISSES: AtomicU64 = AtomicU64::new(0);
 fn shards(library: &'static Library) -> &'static [Shard] {
     SHARDS.get_or_init(|| {
         let n = shard_count();
-        let bytes = library._blob.bytes();
+        let bytes = library.blob_bytes();
         if n < 2 || bytes.is_empty() {
             return Vec::new();
         }
@@ -855,6 +954,17 @@ fn shard_of(name: &str, n: usize) -> usize {
     name.get(..8).and_then(|h| u32::from_str_radix(h, 16).ok()).map_or(0, |h| h as usize % n)
 }
 
+fn load_two_tier(
+    library: &Library,
+    name: PCWSTR,
+    load: &impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    match &library.base {
+        Some(base) => load(base, name).or_else(|_| load(&library.delta, name)),
+        None => load(&library.delta, name),
+    }
+}
+
 /// Loads `name` from its shard, or from the library when the shard does not
 /// have it.
 fn load_sharded(
@@ -871,11 +981,11 @@ fn load_sharded(
         tracing::info!(?per, missed = SHARD_MISSES.load(Ordering::Relaxed), "host pipeline library shard loads");
     }
     if at == 0 {
-        return load(&library.library, name);
+        return load_two_tier(library, name, &load);
     }
     load(&copies[at - 1].0, name).or_else(|_| {
         SHARD_MISSES.fetch_add(1, Ordering::Relaxed);
-        load(&library.library, name)
+        load_two_tier(library, name, &load)
     })
 }
 
@@ -986,7 +1096,7 @@ pub(crate) fn pipeline(
             let loaded = if shard_count() > 1 {
                 load_sharded(library, PCWSTR(wide.as_ptr()), name, load)
             } else {
-                load(&library.library, PCWSTR(wide.as_ptr()))
+                load_two_tier(library, PCWSTR(wide.as_ptr()), &load)
             };
             (loaded, named, held, during_save)
         };
@@ -1103,7 +1213,7 @@ pub(crate) fn save_while_busy() {
         if n == 0 {
             return 0;
         }
-        let at_launch = library().map_or(0, |library| library._blob.bytes().len() as u64);
+        let at_launch = library().map_or(0, |library| library.total_blob_len() as u64);
         if at_launch < COLD_SAVE_CAP_BYTES { n } else { 0 }
     });
     if made_every > 0 && library().is_some_and(|l| l.added.load(Ordering::Relaxed) >= made_every) {
@@ -1130,7 +1240,7 @@ fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
     let _call = call("store", &name.to_string());
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
+    if unsafe { library.delta.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -1254,17 +1364,22 @@ fn save_library(library: &Library, now: bool) -> std::io::Result<usize> {
         tracing::warn!("host pipeline library not saved this time: could not acquire the writer lock");
         return Ok(0);
     };
-    let tmp = dir.join(format!("host-pipelines.tmp-{}", std::process::id()));
+    let (save_file, save_next) = if library.base.is_some() {
+        (DELTA_FILE, DELTA_NEXT_FILE)
+    } else {
+        (LIBRARY_FILE, NEXT_FILE)
+    };
+    let tmp = dir.join(format!("{save_file}.tmp-{}", std::process::id()));
     // SAFETY: a plain query.
-    let size = unsafe { library.library.GetSerializedSize() };
+    let size = unsafe { library.delta.GetSerializedSize() };
     let serialised = {
-        let _call = call("serialise", "the whole library");
+        let _call = call("serialise", save_file);
         SAVING.store(true, Ordering::Relaxed);
-        let result = serialise(&library.library, &tmp, size);
+        let result = serialise(&library.delta, &tmp, size);
         SAVING.store(false, Ordering::Relaxed);
         result
     };
-    let in_place = match serialised.and_then(|()| replace_library(dir, &tmp)) {
+    let in_place = match serialised.and_then(|()| replace_library_files(dir, &tmp, save_file, save_next)) {
         Ok(in_place) => in_place,
         Err(error) => {
             let _ = std::fs::remove_file(&tmp);
@@ -1273,13 +1388,13 @@ fn save_library(library: &Library, now: bool) -> std::io::Result<usize> {
     };
     library.added.store(0, Ordering::Relaxed);
     SAVED.store(size as u64, Ordering::Relaxed);
-    if in_place && library.mapped_scoped {
+    if in_place && library.base.is_none() && library.mapped_scoped {
         REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
         REPLACED[0].fetch_add(1, Ordering::Relaxed);
     }
     crate::host::trail(|| {
         format!(
-            "pipeline library: saved {size} bytes, {}",
+            "pipeline library: saved {save_file} ({size} bytes), {}",
             if in_place { "renamed over the library's file" } else { "left beside the library's file for the next start" }
         )
     });
@@ -1455,8 +1570,10 @@ fn compact() {
     let (live, skipped_again) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let _all = one_call();
     let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: a plain query.
-    let before = unsafe { library.library.GetSerializedSize() } as u64;
+    // SAFETY: plain queries on live libraries.
+    let before = unsafe {
+        library.base.as_ref().map_or(0, |b| b.GetSerializedSize() as u64) + library.delta.GetSerializedSize() as u64
+    };
     if !compacts(before, live.len(), keep_bytes()) {
         if keep_bytes() != 0 && before > keep_bytes() {
             tracing::info!(
@@ -1480,6 +1597,8 @@ fn compact() {
         Ok(CompactWrite::Written((Rebuilt { kept, again, refused }, size))) => {
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
+            let _ = std::fs::remove_file(dir.join(DELTA_FILE));
+            let _ = std::fs::remove_file(dir.join(DELTA_NEXT_FILE));
             if !dir.join(NEXT_FILE).exists() && library.mapped_scoped {
                 REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
                 REPLACED[0].fetch_add(1, Ordering::Relaxed);
@@ -1577,9 +1696,13 @@ fn zeroed(n: usize) -> Option<Vec<u8>> {
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &Path, tmp: &Path) -> std::io::Result<bool> {
-    let next = dir.join(NEXT_FILE);
+    replace_library_files(dir, tmp, LIBRARY_FILE, NEXT_FILE)
+}
+
+fn replace_library_files(dir: &Path, tmp: &Path, file: &str, next_file: &str) -> std::io::Result<bool> {
+    let next = dir.join(next_file);
     // An existing pending save would take precedence over the primary file.
-    if !next.try_exists()? && std::fs::rename(tmp, dir.join(LIBRARY_FILE)).is_ok() {
+    if !next.try_exists()? && std::fs::rename(tmp, dir.join(file)).is_ok() {
         return Ok(true);
     }
     std::fs::rename(tmp, next).map(|()| false)
@@ -1777,7 +1900,7 @@ mod tests {
         let size = unsafe { fresh.GetSerializedSize() };
         serialise(&fresh, &tmp, size).unwrap();
         let reopened = open(&device, Blob::Held(std::fs::read(&tmp).unwrap())).expect("a library");
-        assert!(!matches!(reopened._blob, Blob::None), "the rebuilt library was refused");
+        assert!(reopened.base.is_some(), "the rebuilt library was refused");
     }
 
     #[test]
@@ -1912,8 +2035,10 @@ mod tests {
         };
         let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16))).expect("an empty library");
         // SAFETY: a plain query on a live library.
-        assert!(unsafe { library.library.GetSerializedSize() } > 0);
-        assert!(matches!(library._blob, Blob::None));
+        assert!(unsafe { library.delta.GetSerializedSize() } > 0);
+        assert!(library.base.is_none());
+        assert!(matches!(library._base_blob, Blob::None));
+        assert!(matches!(library._delta_blob, Blob::None));
     }
 
     #[test]
@@ -1965,7 +2090,7 @@ mod tests {
             assert_eq!(save_to.as_ref(), Some(path));
             assert!(scoped);
             let library = open(&device.cast().unwrap(), blob).expect("reopen adapter library");
-            assert_eq!(library._blob.bytes(), contents.as_slice());
+            assert_eq!(library.blob_bytes(), contents.as_slice());
         }
         eprintln!("verified D3D12 library switching between {:?} and {:?}", hardware_path.file_name(), warp_path.file_name());
         assert!(!root.path().join(LIBRARY_FILE).exists());
