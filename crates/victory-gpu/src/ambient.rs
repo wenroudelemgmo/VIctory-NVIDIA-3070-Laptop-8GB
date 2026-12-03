@@ -745,31 +745,46 @@ void keep_depth(uint3 at : SV_DispatchThreadID) {
     depths[at.y * width + at.x] = depth.Load(int3(at.xy, 0));
 }
 #if defined(DESPIKE) && !defined(CLEAN)
-groupshared float s_was_luma[14][14];
-float probe_luma(int2 p, int2 limit) {
-    uint2 q = uint2(clamp(p, int2(0, 0), max(limit, int2(0, 0))));
-    return dot(finite_nonneg3(unpack(light[q])), LUMA);
-}
+groupshared float s_was_luma[8][8];
 #endif
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
     int2 p = int2(at.xy);
-#if defined(DESPIKE) && !defined(CLEAN)
-    int2 limit = int2(width, height) - 1;
-    int2 gp = int2(gt.xy) + 3;
-    uint gi = gt.y * 8 + gt.x;
-    int2 origin = int2(at.xy) - int2(gt.xy) - int2(3, 3);
-    [unroll] for (uint idx = gi; idx < 196; idx += 64) {
-        uint ty = idx / 14;
-        uint tx = idx - ty * 14;
-        s_was_luma[ty][tx] = probe_luma(origin + int2(int(tx), int(ty)), limit);
+    bool in_bounds = (at.x < width && at.y < height);
+    float3 was = float3(0.0, 0.0, 0.0);
+    if (in_bounds) {
+        was = unpack(light[p]);
+        was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
+        // Magenta/violet garbage the probes' memory held (green far under red and
+        // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
+        // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
+        // sheet of paper in the prison cell; not an AMD-only fault.
+        if (garbage >= 1 && was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+        // And the bluer kind of it (blue over 2.5x green and over red): left as
+        // a faint violet by the line above. The sky's light keeps green above
+        // 0.4x blue, sunsets keep blue low, so neither is touched.
+        if (garbage >= 1 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+        if (garbage >= 2 && was.g > 1.8 * max(was.r, was.b) && was.g > 0.05) was = 0.0;
+        if (chroma_scrub != 0) {
+            // Opt-in chromatic probe-garbage scrub (`VICTORY_AMBIENT_CHROMA_SCRUB=1`):
+            // acid-green (> 2.5x max(r, b)) and electric-cyan (r < 0.35 * min(g, b))
+            // spikes left by unbuilt/stale screen probes on thin foliage edges.
+            // Daylight, blue sky, coastal/deep water tones, warm sunset/lamp light,
+            // and natural foliage bounce stay within these channel ratios.
+            if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+            if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+        }
     }
-    // Partial tiles and sky must participate before any thread can return.
+#if defined(DESPIKE) && !defined(CLEAN)
+    // Race-free in-group LDS load: every thread reads only its own `light[p]`
+    // before any thread writes `light[p]`, avoiding cross-group RAW races and
+    // extra UAV texture loads. All 64 threads participate before any early return.
+    s_was_luma[gt.y][gt.x] = dot(was, LUMA);
     GroupMemoryBarrierWithGroupSync();
 #endif
     float2 size = float2(width, height);
-    if (at.x >= width || at.y >= height) return;
+    if (!in_bounds) return;
     float3 c = seen(p, size);
     // Sky pixels do not use diffuse screen probes; skip neighbor reads and AO.
     if (c.z >= 999.0) return;
@@ -831,44 +846,32 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
     if (floor_share > 0.0 && floor_least > 0.0)
         found = max(found, float3(1.0, 0.98, 0.94) * floor_least * saturate(cells[FLOOR].a) * open);
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
-    float3 was = unpack(light[p]);
-    was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
-    // Magenta/violet garbage the probes' memory held (green far under red and
-    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
-    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
-    // sheet of paper in the prison cell; not an AMD-only fault.
-    if (garbage >= 1 && was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
-    // And the bluer kind of it (blue over 2.5x green and over red): left as
-    // a faint violet by the line above. The sky's light keeps green above
-    // 0.4x blue, sunsets keep blue low, so neither is touched.
-    if (garbage >= 1 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-    if (garbage >= 2 && was.g > 1.8 * max(was.r, was.b) && was.g > 0.05) was = 0.0;
-    if (chroma_scrub != 0) {
-        // Opt-in chromatic probe-garbage scrub (`VICTORY_AMBIENT_CHROMA_SCRUB=1`):
-        // acid-green (> 2.5x max(r, b)) and electric-cyan (r < 0.35 * min(g, b))
-        // spikes left by unbuilt/stale screen probes on thin foliage edges.
-        // Daylight, blue sky, coastal/deep water tones, warm sunset/lamp light,
-        // and natural foliage bounce stay within these channel ratios.
-        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
-        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
-    }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
 #if defined(DESPIKE) && !defined(CLEAN)
-    // Radius-3 8-point ring lower-median suppresses 1x1..5x5 stale indoor probe
-    // flecks while preserving real multi-pixel sunlit/lamp edges and dark shadows.
+    // Race-free in-group 8-neighbor upper-median (r4, 4th largest of 8 at dist 2..4
+    // strictly inside the 8x8 group): suppresses 1x1..3x3 stale indoor probe flecks
+    // even on dim auto-exposed walls (floor 1e-4), while preserving broad lit walls,
+    // straight/diagonal edges (>=5 matching neighbors), lamps, and dark shadows
+    // without cross-group RAW races or keep() temporal brightness pulsing.
     float cur = dot(was, LUMA);
-    float r0 = s_was_luma[uint(gp.y - 3)][uint(gp.x - 3)];
-    float r1 = s_was_luma[uint(gp.y - 3)][uint(gp.x    )];
-    float r2 = s_was_luma[uint(gp.y - 3)][uint(gp.x + 3)];
-    float r3 = s_was_luma[uint(gp.y    )][uint(gp.x - 3)];
-    float r4 = s_was_luma[uint(gp.y    )][uint(gp.x + 3)];
-    float r5 = s_was_luma[uint(gp.y + 3)][uint(gp.x - 3)];
-    float r6 = s_was_luma[uint(gp.y + 3)][uint(gp.x    )];
-    float r7 = s_was_luma[uint(gp.y + 3)][uint(gp.x + 3)];
+    uint gx = gt.x;
+    uint gy = gt.y;
+    uint xa = (gx >= 2u) ? (gx - 2u) : (gx + 4u);
+    uint xb = (gx <= 5u) ? (gx + 2u) : (gx - 4u);
+    uint ya = (gy >= 2u) ? (gy - 2u) : (gy + 4u);
+    uint yb = (gy <= 5u) ? (gy + 2u) : (gy - 4u);
+    float r0 = s_was_luma[ya][xa];
+    float r1 = s_was_luma[ya][gx];
+    float r2 = s_was_luma[ya][xb];
+    float r3 = s_was_luma[gy][xa];
+    float r4 = s_was_luma[gy][xb];
+    float r5 = s_was_luma[yb][xa];
+    float r6 = s_was_luma[yb][gx];
+    float r7 = s_was_luma[yb][xb];
     #define CSWAP(a, b) { float lo = min(a, b); float hi = max(a, b); a = lo; b = hi; }
     CSWAP(r0, r1); CSWAP(r2, r3); CSWAP(r4, r5); CSWAP(r6, r7);
     CSWAP(r0, r2); CSWAP(r1, r3); CSWAP(r4, r6); CSWAP(r5, r7);
@@ -878,9 +881,9 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
     CSWAP(r1, r2); CSWAP(r3, r4); CSWAP(r5, r6);
     #undef CSWAP
     float fluma = dot(found, LUMA);
-    float ref_luma = max(r3, fluma);
-    if (cur > max(ref_luma * 1.35, 0.03)) {
-        was *= (ref_luma * 1.12) / max(cur, 1e-6);
+    float ref_luma = max(r4, fluma);
+    if (cur > max(ref_luma * 1.55, 1e-4)) {
+        was *= (ref_luma * 1.20) / max(cur, 1e-6);
     }
 #endif
     // Never under `least` times the estimate (1 without rays; the band's with them).
