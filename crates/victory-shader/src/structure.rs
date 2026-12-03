@@ -481,8 +481,6 @@ pub struct Structured {
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
     pub scc_some: HashMap<Value, Bool>,
-    /// SCC votes whose mask only contains lanes in EXEC when the vote is made.
-    pub scc_within_exec: HashSet<Value>,
     /// Blocks ending in `s_cbranch_vccz`/`s_cbranch_vccnz` where `VCC` may hold bits in lanes
     /// outside current `EXEC` (e.g. built before narrowing `EXEC` or via non-active mask SOPs).
     pub vcc_outside_exec: HashSet<usize>,
@@ -578,7 +576,6 @@ struct Lanes<'a> {
     /// For branches: SCC of a mask operation ("some lane is set") as the
     /// lane's own bit.
     scc_lane: Map<Value, Bool>,
-    scc_within_exec: HashSet<Value>,
     /// Joins resolved to a constant, to check once all edges are known.
     joins: Vec<Join>,
     /// [`Atom::Phi`] joins created in the current pass, resolved in
@@ -675,7 +672,6 @@ impl<'a> Lanes<'a> {
             other: Map::default(),
             seen: Vec::new(),
             scc_lane: Map::default(),
-            scc_within_exec: HashSet::new(),
             joins: Vec::new(),
             phi_joins: Vec::new(),
             phi_join_ids: HashSet::new(),
@@ -697,7 +693,6 @@ impl<'a> Lanes<'a> {
         self.other.clear();
         self.seen.clear();
         self.scc_lane.clear();
-        self.scc_within_exec.clear();
         self.scc_every.clear();
         self.vcc_outside_exec.clear();
         self.vcc_unknown_exec.clear();
@@ -744,26 +739,17 @@ impl<'a> Lanes<'a> {
                     self.active.insert(phi.value);
                 }
             }
-            // EXEC starts full. At a join use the actual SSA pair if present,
-            // since equal forward predecessors alone cannot prove a back edge.
-            let exec_phi = |reg| p.blocks[b].phis.iter().find(|phi| phi.reg == reg).map(|phi| phi.value);
-            let mut now = if let Some(pair) = self.key(exec_phi, EXEC) {
-                Some(self.mask(pair).0)
-            } else if exec_phi(Reg::S(EXEC)).is_some() || p.wave64 && exec_phi(Reg::S(EXEC + 1)).is_some() {
-                None
-            } else if n == 0 && p.blocks[b].preds.is_empty() {
-                Some(Bool::TRUE)
-            } else {
-                p.blocks[b]
-                    .preds
-                    .first()
-                    .and_then(|&q0| (self.index[q0] < n).then_some(end_exec[q0]).flatten())
-                    .filter(|&e| {
-                        p.blocks[b].preds[1..]
-                            .iter()
-                            .all(|&q| self.index[q] < n && end_exec[q] == Some(e))
-                    })
-            };
+            // EXEC where known in this block (carried from forward predecessors with
+            // matching EXEC, read, or written).
+            let mut now = p.blocks[b]
+                .preds
+                .first()
+                .and_then(|&q0| (self.index[q0] < n).then_some(end_exec[q0]).flatten())
+                .filter(|&e| {
+                    p.blocks[b].preds[1..]
+                        .iter()
+                        .all(|&q| self.index[q] < n && end_exec[q] == Some(e))
+                });
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 if inst.read(Reg::S(EXEC)).is_some() {
                     let e = self.exec(inst);
@@ -771,9 +757,8 @@ impl<'a> Lanes<'a> {
                     now = Some(e);
                 }
                 self.step(inst, now);
-                if inst.write(Reg::S(EXEC)).is_some() || p.wave64 && inst.write(Reg::S(EXEC + 1)).is_some() {
-                    now = self.key(|r| inst.write(r), EXEC)
-                        .and_then(|k| self.masks.get(&k).or(self.other.get(&k)).copied());
+                if let Some(k) = self.key(|r| inst.write(r), EXEC) {
+                    now = self.masks.get(&k).or(self.other.get(&k)).copied();
                 }
             }
             end_exec[b] = now;
@@ -785,12 +770,20 @@ impl<'a> Lanes<'a> {
                     && let Some(k) = self.key(|r| last.read(r), VCC)
                 {
                     let vcc = self.mask(k).0;
-                    // The use can prove containment even for a copy, joined
-                    // mask, or scalar operation with no local active marker.
+                    let unsafe_def = self.defs.contains_key(&k.0) && !self.active.contains(&k.0);
                     match now {
-                        Some(exec) if self.b.implies(vcc, exec) && self.b.implies(vcc, c) => {}
-                        Some(_) => { self.vcc_outside_exec.insert(b); }
-                        None => { self.vcc_unknown_exec.insert(b); }
+                        Some(exec) => {
+                            if !self.b.implies(vcc, exec) || unsafe_def {
+                                self.vcc_outside_exec.insert(b);
+                            }
+                        }
+                        None => {
+                            if unsafe_def {
+                                self.vcc_outside_exec.insert(b);
+                            } else {
+                                self.vcc_unknown_exec.insert(b);
+                            }
+                        }
                     }
                 }
                 self.when[b] = Some(when);
@@ -976,7 +969,6 @@ impl<'a> Lanes<'a> {
                 .filter(|(scc, _)| !self.scc_every.contains(scc))
                 .map(|(&scc, &m)| (scc, m))
                 .collect(),
-            scc_within_exec: self.scc_within_exec,
             vcc_outside_exec: self.vcc_outside_exec,
             vcc_unknown_exec: self.vcc_unknown_exec,
             phi_masks,
@@ -1360,11 +1352,6 @@ impl<'a> Lanes<'a> {
                     }
                     if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
                         self.scc_lane.insert(scc, m);
-                        if r.exec.is_some_and(|(_, em)| em == m)
-                            || exec.is_some_and(|e| self.b.implies(m, e))
-                        {
-                            self.scc_within_exec.insert(scc);
-                        }
                     }
                 }
                 // `s_cmp_eq/lg` of a mask: "no lane differs" per lane.
@@ -1388,8 +1375,6 @@ impl<'a> Lanes<'a> {
                     self.scc_lane.insert(scc, m);
                     if rest.starts_with("eq") {
                         self.scc_every.insert(scc);
-                    } else if exec.is_some_and(|e| self.b.implies(m, e)) {
-                        self.scc_within_exec.insert(scc);
                     }
                 }
                 // `s_bcnt1` of a mask every running lane sees alike (EXEC under a scalar
