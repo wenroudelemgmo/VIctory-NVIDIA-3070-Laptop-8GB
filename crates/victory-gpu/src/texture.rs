@@ -82,6 +82,8 @@ pub(crate) struct Staging {
     /// Levels on demand (`crate::tiles`): the texture's host copy was made
     /// without memory of its own when the staging buffer was made.
     on_demand: bool,
+    clamp_mips: bool,
+    whole_from: std::sync::atomic::AtomicU32,
     /// For such a texture: the levels that were the title's at the last
     /// detiling (a bit a level; the staging buffer holds zeros for the
     /// others), and what that was judged by ([`Staging::judgement`]).
@@ -1508,6 +1510,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
             sent_copy.note_sent();
+            staging.publish_complete(&sent_copy, false);
         });
     }
     // A host copy that took the place of one with fewer levels: the slots
@@ -1669,7 +1672,10 @@ impl PreludeUpload {
                     crate::descriptor::host::levels_waiting(self.staging.memory as u64);
                 }
             }
-            None => self.staging.note_held(),
+            None => {
+                self.staging.note_held();
+                self.staging.publish_complete(&self.copy, false);
+            }
         }
         Some(first_upload)
     }
@@ -2318,6 +2324,20 @@ impl Staging {
         (self.first + i as u32 % mips, i as u32 / mips)
     }
 
+    fn remember_complete(&self, first: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.clamp_mips && self.whole_from.swap(first, Relaxed) != first {
+            self.dirty.store(true, Relaxed);
+        }
+    }
+
+    fn publish_complete(&self, copy: &crate::resource::HostTexture, ahead_landed: bool) {
+        if self.clamp_mips {
+            let first = self.whole_from.load(std::sync::atomic::Ordering::Relaxed);
+            copy.note_complete_mips(self.memory as u64, self.first, first, self.mips, ahead_landed);
+        }
+    }
+
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
@@ -2420,8 +2440,9 @@ impl Staging {
         if alone && !exact && last.hash.is_some() {
             return 0;
         }
+        let incomplete = self.clamp_mips && self.whole_from.load(std::sync::atomic::Ordering::Relaxed) > self.first;
         if !alone && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, false, last.asked)) {
-            if !exact && last.asked != 0 && !changed {
+            if !exact && !incomplete && last.asked != 0 && !changed {
                 return 0;
             }
             last.asked = now;
@@ -2429,6 +2450,17 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                if self.clamp_mips {
+                    let first = if committed(self.memory, size) {
+                        self.first
+                    } else {
+                        crate::resource::first_whole_level(&self.layout, self.first, |offset, len| {
+                            offset.saturating_add(len) <= size as u64
+                                && committed(self.memory.wrapping_add(offset as usize), len as usize)
+                        })
+                    };
+                    self.remember_complete(first);
+                }
                 self.detile(read);
             });
             #[cfg(feature = "diagnostics")]
@@ -2503,6 +2535,7 @@ impl Staging {
                 if !crate::host::read_into(self.memory, bytes) || epoch != crate::watch::changes() {
                     return false;
                 }
+                self.remember_complete(self.first);
                 let hash = digest(bytes);
                 if last.hash != Some(hash) {
                     // Streamed mip selection still needs the mapping guard.
@@ -2518,7 +2551,7 @@ impl Staging {
                 return size;
             }
         }
-        let _mapped = if no_wait() && !exact {
+        let _mapped = if no_wait() && !exact && !incomplete {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
@@ -2564,6 +2597,13 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                if self.clamp_mips {
+                    let first = crate::resource::first_whole_level(&self.layout, self.first, |offset, len| {
+                        offset.saturating_add(len) <= size as u64
+                            && committed(self.memory.wrapping_add(offset as usize), len as usize)
+                    });
+                    self.remember_complete(first);
+                }
                 let hash = digest(read);
                 if last.hash == Some(hash) {
                     return false;
@@ -2584,6 +2624,7 @@ impl Staging {
             }
             return size;
         }
+        self.remember_complete(self.first);
         // (A texture with pages in views the runtime keeps in its books
         // alone, `VICTORY_SOFT_VIEWS`, has no memory to read in place: its
         // bytes come from the pages, through the copy. `_mapped` is held: no
@@ -2640,6 +2681,7 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
+            self.remember_complete(self.first);
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
@@ -2675,6 +2717,7 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
+            self.remember_complete(self.first);
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
@@ -2709,6 +2752,13 @@ impl Staging {
                     break;
                 }
                 crate::watch::change_over();
+            }
+            if self.clamp_mips {
+                let first = crate::resource::first_whole_level(&self.layout, self.first, |offset, len| {
+                    offset.saturating_add(len) <= size as u64
+                        && committed(self.memory.wrapping_add(offset as usize), len as usize)
+                });
+                self.remember_complete(first);
             }
             if got != 0 {
                 last.hash = Some(digest(read));
@@ -3438,6 +3488,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
         detiled: std::sync::atomic::AtomicU32::new(0),
+        clamp_mips: crate::resource::partly_clamped(resource) && copy.tiled.is_none(),
+        whole_from: std::sync::atomic::AtomicU32::new(u32::MAX),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),

@@ -1,11 +1,11 @@
-//! Periodic background idle-memory sweeping (`VICTORY_SWEEP_ASYNC=0`: inline)
+//! Periodic background idle-memory sweeping (`VICTORY_SWEEP_ASYNC=1`: off the submit thread)
 //! and submission retirement lag tuning (`VICTORY_BURY_LAG`, `VICTORY_LANDED_LAG`).
 
 use super::*;
 
-/// Parses `VICTORY_SWEEP_ASYNC` (default enabled; `"0"` runs inline on the submit thread).
+/// Parses `VICTORY_SWEEP_ASYNC` (default inline, `"1"` enables the worker).
 fn parse_sweep_async(raw: Option<&str>) -> bool {
-    raw.is_none_or(|v| v.trim() != "0")
+    raw.is_some_and(|v| v.trim() == "1")
 }
 
 pub(super) fn sweep_async_on() -> bool {
@@ -13,10 +13,10 @@ pub(super) fn sweep_async_on() -> bool {
     *ON.get_or_init(|| parse_sweep_async(std::env::var("VICTORY_SWEEP_ASYNC").ok().as_deref()))
 }
 
-/// Once a second, runs idle-memory sweeping off the submission thread
+/// Once a second, runs idle-memory sweeping on the submission thread or on the worker.
 /// (copies of windows of title memory, staging buffers, host copies of
 /// textures the title fills, empty pool blocks, and spare chunks).
-/// `VICTORY_SWEEP=0` keeps everything; `VICTORY_SWEEP_ASYNC=0` runs inline.
+/// `VICTORY_SWEEP=0` keeps everything; `VICTORY_SWEEP_ASYNC=1` runs off-thread.
 pub(super) fn trigger_sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
@@ -53,12 +53,12 @@ pub(super) fn trigger_sweep() {
         let worker_pair = pair.clone();
         let spawned = std::thread::Builder::new().name("victory-sweep".into()).spawn(move || {
             #[cfg(windows)]
-            // SAFETY: sets this background sweep thread's own scheduling priority below normal.
+            // SAFETY: sets this background sweep thread's own scheduling priority to normal.
             unsafe {
                 use windows_sys::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
                 };
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
             }
             let (lock, cv) = &*worker_pair;
             loop {
@@ -109,6 +109,8 @@ fn sweep_once(now: u64) {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    #[cfg(windows)]
+    crate::descriptor::release_stale_slots();
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     send::tick();
     let pressured = crate::residency::pressured();
@@ -184,8 +186,10 @@ mod tests {
     use super::{parse_bury_lag, parse_landed_lag, parse_spare_warm_bytes, parse_sweep_async};
 
     #[test]
-    fn sweep_async_defaults_on_and_honors_zero_override() {
-        assert!(parse_sweep_async(None));
+    fn sweep_async_defaults_off_and_honors_one_override() {
+        assert!(!parse_sweep_async(None));
+        assert!(!parse_sweep_async(Some("")));
+        assert!(parse_sweep_async(Some(" 1 ")));
         assert!(parse_sweep_async(Some("1")));
         assert!(!parse_sweep_async(Some("0")));
         assert!(!parse_sweep_async(Some(" 0 ")));

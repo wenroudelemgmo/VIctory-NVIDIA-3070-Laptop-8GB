@@ -274,7 +274,10 @@ static WORK: Condvar = Condvar::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
 /// Lists of ours nobody uses, closed.
+#[cfg(not(test))]
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+#[cfg(not(test))]
+const BACKS_CAP: usize = 256;
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle; draws of the bake translated at the
@@ -347,6 +350,19 @@ impl Recording {
     /// The list of ours it went to (null: it was never begun).
     pub(crate) fn back(&self) -> This {
         held(&self.inner).back as This
+    }
+
+    /// The queue has detached the closed host work. The front recording can
+    /// release its shell even if the title leaves the list closed for frames.
+    pub(crate) fn return_back(&self) {
+        let back = {
+            let mut inner = held(&self.inner);
+            if !inner.closed || inner.back == 0 {
+                return;
+            }
+            std::mem::take(&mut inner.back)
+        };
+        recycle_back(back);
     }
 
     /// Translates what there is.
@@ -454,11 +470,37 @@ impl Drop for Recording {
             if !inner.closed {
                 // Left in the middle.
                 STATS[3].fetch_add(1, Relaxed);
+                #[cfg(not(test))]
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            recycle_back(std::mem::take(&mut inner.back));
         }
     }
+}
+
+#[cfg(not(test))]
+fn recycle_back(back: usize) {
+    // SAFETY: the recording exclusively owns this Box::into_raw pointer.
+    // Its submitted parts, if any, now belong to the landing queue.
+    let mut list = unsafe { Box::from_raw(back as *mut List) };
+    if let Some(host) = list.host.take() {
+        super::return_idle_host(host);
+    }
+    for part in list.earlier.drain(..) {
+        super::return_idle_host(part.host);
+    }
+    list.uploads.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+    *list.state.get_mut().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    list.gate.clear();
+    let mut backs = held(&BACKS);
+    if backs.len() < BACKS_CAP {
+        backs.push(Box::into_raw(list) as usize);
+    }
+}
+
+#[cfg(test)]
+fn recycle_back(_back: usize) {
+    // The stream tests use a sentinel in place of a backing list.
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {

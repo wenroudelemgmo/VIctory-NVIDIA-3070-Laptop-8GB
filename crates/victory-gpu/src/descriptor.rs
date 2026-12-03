@@ -1162,6 +1162,26 @@ pub(crate) fn for_each_view_heap(mut f: impl FnMut(&host::HostHeap)) {
     }
 }
 
+/// A bounded window in each view heap. Inline records have no object
+/// lifetime to check. A released object record leaves a generation behind.
+#[cfg(windows)]
+pub(crate) fn release_stale_slots() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    if !crate::asked_for!("VICTORY_RELEASE_STALE_SLOTS") {
+        return;
+    }
+    const WINDOW: usize = 1 << 16;
+    static CURSOR: AtomicUsize = AtomicUsize::new(0);
+    let at = CURSOR.fetch_add(WINDOW, Relaxed);
+    for_each_view_heap(|heap| heap.release_stale(at, WINDOW));
+}
+
+/// Whether an object-backed record still names its original view.
+#[cfg(windows)]
+fn record_alive(key: u64) -> bool {
+    with_view_at(key as u32, (key >> 32) as u32, |_| ()).is_some()
+}
+
 /// Makes dynamic slot `index` of the host heap behind the title heap at
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.

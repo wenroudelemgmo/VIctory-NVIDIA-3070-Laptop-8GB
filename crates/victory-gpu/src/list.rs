@@ -457,7 +457,42 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| match h.new_list() {
+            Ok(list) => Some(list),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host command list");
+                None
+            }
+        }),
+    }
+}
+
+/// Returns a host list after its submission completed or if it was never
+/// submitted. Both thin backing lists and the landing queue share this cap.
+#[cfg(windows)]
+fn return_idle_host(host: crate::host::HostList) {
+    if !pools() || host.is_broken() || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        host.give_prelude();
+        host.recycle_read_backs();
+        return;
+    }
+    host.reset();
+    let bytes = host.scratch_kept();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.0.len() >= IDLE_MOST.0 || idle.1.saturating_add(bytes) > IDLE_MOST.1 {
+        return;
+    }
+    let now = crate::host::now_ms();
+    idle.0.push(Idle(host, bytes, now));
+    idle.1 += bytes;
+    // Allocators of lists that the last frames did not need can go too.
+    if let Some(secs) = idle_trim() {
+        let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+        let gone: Vec<Idle> = idle.0.drain(..n).collect();
+        idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+        TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        drop(idle);
+        drop(gone);
     }
 }
 
@@ -482,35 +517,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if host.is_broken() || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
-            // Its submission has run: its prelude and read-backs serve another list.
-            // Broken lists are dropped instead of reset/recycled.
-            host.give_prelude();
-            host.recycle_read_backs();
-            continue;
-        }
-        // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            let now = crate::host::now_ms();
-            idle.0.push(Idle(host, bytes, now));
-            idle.1 += bytes;
-            // With `VICTORY_ALLOCATOR_TRIM=1` (memory stack by skornuta,
-            // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
-            // frames did not need for that long are destroyed, with their
-            // allocators. Their submissions have run, as every idle list's.
-            if let Some(secs) = idle_trim() {
-                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
-                let gone: Vec<Idle> = idle.0.drain(..n).collect();
-                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
-                TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                drop(idle);
-                drop(gone);
-            }
-        }
+        return_idle_host(host);
     }
 }
 
@@ -852,13 +859,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         closed: AtomicBool::new(false),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: (!thin).then(fresh_list).flatten(),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -1670,7 +1671,7 @@ extern "system" fn copy_texture_region(
     with_state(this, |_, state| state.wrote());
     #[cfg(windows)]
     {
-        use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
+        use windows::Win32::Graphics::Direct3D12::D3D12_BOX;
         use windows::core::Interface;
         const FOOTPRINT: u32 = 1;
         // SAFETY: the title passes both locations (null is tolerated).
@@ -1683,7 +1684,20 @@ extern "system" fn copy_texture_region(
         };
         #[cfg(feature = "diagnostics")]
         let mut laps = CopyLaps::new();
-        let Some(to) = crate::resource::host_resource(dst.resource) else {
+        let target = || crate::resource::host_resource(dst.resource);
+        // A GPU-produced copy (including a decoration bake) is a one-shot
+        // write. Its destination cannot be recreated from title memory.
+        let destination = if src.kind != FOOTPRINT && dst.kind != FOOTPRINT
+            && (!crate::resource::title_fills(src.resource) || crate::texture::host_wrote(src.resource as usize))
+        {
+            crate::pool::required_texture(target)
+        } else {
+            target()
+        };
+        let Some(to) = destination else {
+            if dst.kind != FOOTPRINT {
+                return;
+            }
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -1826,11 +1840,11 @@ extern "system" fn copy_texture_region(
         // of its result into a block-compressed texture of that kind, and
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
-        crate::texture::host_written(dst.resource);
         #[cfg(feature = "diagnostics")]
         laps.lap(3);
-        crate::texture::host_write_listed(list, dst.resource);
         if same {
+            crate::texture::host_written(dst.resource);
+            crate::texture::host_write_listed(list, dst.resource);
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
@@ -1860,20 +1874,11 @@ extern "system" fn copy_texture_region(
                 None => list.note_op(text),
             }
         }
-        const _: () =
-            assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
-        // SAFETY: an open list; both locations in the host's layout, naming
-        // live resources; the box is the title's (same layout).
-        unsafe {
-            list.list.CopyTextureRegion(
-                (&raw const to_location).cast(),
-                x,
-                y,
-                z,
-                (&raw const from).cast(),
-                host_box,
-            )
-        };
+        if !record_texture_region(list, &to_location, [x, y, z], &from, host_box) {
+            return;
+        }
+        crate::texture::host_written(dst.resource);
+        crate::texture::host_write_listed(list, dst.resource);
         // Views placed over the destination before this copy have resources
         // of their own (`crate::resource::placed_twins`): they get the copy too.
         let dst_levels = crate::resource::texture_memory(dst.resource).map_or(1, |(_, d)| {
@@ -1904,24 +1909,14 @@ extern "system" fn copy_texture_region(
                 crate::resource::twin_copy_left_out(twin, twin_sub, "level not held");
                 continue;
             };
-            crate::texture::host_written(twin);
-            crate::texture::host_write_listed(list, twin);
             ensure_state(list, twin, COPY_DEST);
             let mut location = dst;
             location.resource = other.as_raw().cast_const().cast();
             location.footprint.offset = u64::from(host_sub);
-            // SAFETY: as above; the twin's subresource is as large as the
-            // destination's (`crate::resource::host_target`).
-            unsafe {
-                list.list.CopyTextureRegion(
-                    (&raw const location).cast(),
-                    x,
-                    y,
-                    z,
-                    (&raw const from).cast(),
-                    host_box,
-                )
-            };
+            if record_texture_region(list, &location, [x, y, z], &from, host_box) {
+                crate::texture::host_written(twin);
+                crate::texture::host_write_listed(list, twin);
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -1931,6 +1926,152 @@ extern "system" fn copy_texture_region(
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+/// Both the original copy and its placed twins go through this path. BC
+/// families with equal-sized blocks can move their bytes through a linear
+/// buffer, but recording a direct copy between them makes Close fail.
+#[cfg(windows)]
+fn record_texture_region(
+    list: &crate::host::HostList,
+    to: &CopyLocation,
+    offset: [u32; 3],
+    from: &CopyLocation,
+    source_box: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    if crate::toggled!("VICTORY_COPY_THROUGH") && to.kind == 0 && from.kind == 0 {
+        let (to_raw, from_raw) = (to.resource as *mut std::ffi::c_void, from.resource as *mut std::ffi::c_void);
+        // SAFETY: both subresource locations name live host textures.
+        let (Some(dst), Some(src)) = (unsafe { ID3D12Resource::from_raw_borrowed(&to_raw) },
+            unsafe { ID3D12Resource::from_raw_borrowed(&from_raw) }) else { return false };
+        // SAFETY: plain queries of those live resources.
+        let (dst, src) = unsafe { (dst.GetDesc(), src.GetDesc()) };
+        let (a, b) = (dst.Format.0 as u32, src.Format.0 as u32);
+        if let Some((bytes, 4)) = crate::resource::element(a)
+            && crate::resource::element(b) == Some((bytes, 4))
+            && crate::resource::family(a) != crate::resource::family(b)
+        {
+            let copied = copy_through(list, to, offset, from, source_box, &dst, &src, bytes).is_some();
+            if !copied {
+                static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(times = n, dst_format = a, src_format = b, "no valid scratch copy between compressed formats");
+                }
+            }
+            return copied;
+        }
+    }
+    let [x, y, z] = offset;
+    // SAFETY: the caller's open list, live resources in copy states, and
+    // title copy locations and box in the host ABI.
+    unsafe { list.list.CopyTextureRegion(std::ptr::from_ref(to).cast(), x, y, z, std::ptr::from_ref(from).cast(), source_box) };
+    true
+}
+
+#[cfg(windows)]
+fn copy_subresource_extent(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    sub: u32,
+) -> Option<[u32; 3]> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let levels = u32::from(desc.MipLevels);
+    let volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let layers = if volume { 1 } else { u32::from(desc.DepthOrArraySize) };
+    if sub >= levels * layers || desc.SampleDesc.Count != 1 {
+        return None;
+    }
+    let level = sub % levels;
+    let depth = if volume { u32::from(desc.DepthOrArraySize).checked_shr(level).unwrap_or(0).max(1) } else { 1 };
+    Some([
+        u32::try_from(desc.Width).ok()?.checked_shr(level).unwrap_or(0).max(1),
+        desc.Height.checked_shr(level).unwrap_or(0).max(1),
+        depth,
+    ])
+}
+
+/// Extents of the bytes being transferred, with BC edge mips rounded to
+/// whole blocks. Validate both endpoints before recording either copy.
+#[cfg(windows)]
+fn block_copy_extent(
+    source: [u32; 3], destination: [u32; 3], offset: [u32; 3],
+    start: [u32; 3], end: [u32; 3],
+) -> Option<[u32; 3]> {
+    let mut extent = [0; 3];
+    for axis in 0..3 {
+        let block = if axis == 2 { 1 } else { 4 };
+        let limit = source[axis].checked_next_multiple_of(block)?;
+        let destination_limit = destination[axis].checked_next_multiple_of(block)?;
+        let (begin, end, pos) = (start[axis], end[axis], offset[axis]);
+        if begin >= end || end > limit || !begin.is_multiple_of(block) || !pos.is_multiple_of(block)
+            || !end.is_multiple_of(block) && end != source[axis]
+        {
+            return None;
+        }
+        extent[axis] = (end - begin).checked_next_multiple_of(block)?;
+        if pos.checked_add(extent[axis])? > destination_limit {
+            return None;
+        }
+    }
+    Some(extent)
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)] // the two prepared copy locations and their descriptions
+fn copy_through(
+    list: &crate::host::HostList,
+    to: &CopyLocation,
+    offset: [u32; 3],
+    from: &CopyLocation,
+    source_box: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+    dst: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    src: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    block_bytes: u64,
+) -> Option<()> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let host = crate::host::host()?;
+    let (from_sub, to_sub) = (from.footprint.offset as u32, to.footprint.offset as u32);
+    let source = copy_subresource_extent(src, from_sub)?;
+    let destination = copy_subresource_extent(dst, to_sub)?;
+    // SAFETY: the box is supplied by the title for the duration of this call.
+    let (start, end) = source_box.map_or(([0; 3], source), |b| {
+        let b = unsafe { *b };
+        ([b.left, b.top, b.front], [b.right, b.bottom, b.back])
+    });
+    let [width, height, depth] = block_copy_extent(source, destination, offset, start, end)?;
+    let pitch = (u64::from(width / 4) * block_bytes).next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+    let len = pitch.checked_mul(u64::from(height / 4))?.checked_mul(u64::from(depth))?;
+    let row_pitch = u32::try_from(pitch).ok()?;
+    let buffer = host.uav_buffer(len)?;
+    list.keep(&buffer);
+    let footprint = |desc: &D3D12_RESOURCE_DESC, sub| {
+        let mut row = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        // SAFETY: one validated subresource and a writable footprint.
+        unsafe { host.device.GetCopyableFootprints(desc, sub, 1, 0, Some(&mut row), None, None, None) };
+        D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: the list holds the buffer through execution, the location borrows it.
+            pResource: unsafe { std::mem::transmute_copy(&buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: row.Footprint.Format, Width: width, Height: height, Depth: depth, RowPitch: row_pitch },
+                },
+            },
+        }
+    };
+    let [x, y, z] = offset;
+    // SAFETY: the endpoints are live and in COPY_SOURCE/COPY_DEST. The
+    // scratch buffer starts in COMMON and promotes on the first copy.
+    unsafe {
+        list.list.CopyTextureRegion(&footprint(src, from_sub), 0, 0, 0, std::ptr::from_ref(from).cast(), source_box);
+        list.list.ResourceBarrier(&[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.list.CopyTextureRegion(std::ptr::from_ref(to).cast(), x, y, z, &footprint(dst, to_sub), None);
+    }
+    Some(())
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
@@ -4329,6 +4470,16 @@ const _: () = assert!(object::slots(&NEWER_THIN_FUNCTIONS) >= object::console_sl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_copy_extent_rounds_edge_mips_and_rejects_unaligned_boxes() {
+        assert_eq!(block_copy_extent([64, 64, 1], [64, 64, 1], [0, 0, 0], [0, 0, 0], [64, 64, 1]), Some([64, 64, 1]));
+        assert_eq!(block_copy_extent([2, 2, 1], [2, 2, 1], [0, 0, 0], [0, 0, 0], [2, 2, 1]), Some([4, 4, 1]));
+        assert_eq!(block_copy_extent([16, 16, 1], [16, 16, 1], [4, 4, 0], [0, 0, 0], [8, 8, 1]), Some([8, 8, 1]));
+        assert_eq!(block_copy_extent([16, 16, 1], [16, 16, 1], [2, 0, 0], [0, 0, 0], [8, 8, 1]), None);
+        assert_eq!(block_copy_extent([16, 16, 1], [16, 16, 1], [0, 0, 0], [2, 0, 0], [8, 8, 1]), None);
+        assert_eq!(block_copy_extent([16, 16, 1], [16, 16, 1], [12, 0, 0], [0, 0, 0], [8, 8, 1]), None);
+    }
 
     /// One call's unordered access barriers fold into one on every
     /// resource after a write, and go when nothing wrote; others stay in

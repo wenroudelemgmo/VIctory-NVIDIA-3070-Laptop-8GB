@@ -160,6 +160,12 @@ impl Made {
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// A live write wins over a speculative observation of a dead generation.
+fn stale_release(seen: u64, now: u64, now_alive: bool) -> bool {
+    let generation = (seen >> 32) as u32;
+    generation != 0 && !super::view_kind_is_inline(generation) && now == seen && !now_alive
+}
+
 pub(crate) struct HostHeap {
     /// Identity of this host heap instance, checked by [`release`] so a stale
     /// list resetting after a title heap was replaced at the same address does
@@ -449,6 +455,16 @@ pub(crate) fn texture_unlanded(resource: crate::object::This, make: bool) -> Opt
     match copy {
         Some(copy) => (crate::pool::is_pooled(&copy.texture) && !copy.landed()).then(|| copy.sent_submission()),
         None if make => None,
+        None => Some(0),
+    }
+}
+
+/// A relocated slot may only publish a replacement after its upload lands,
+/// even with the general safe-show check disabled.
+fn replacement_unlanded(view: &View) -> Option<u64> {
+    let View::Shader(resource, _) = placed_texture(view)? else { return None };
+    match crate::resource::made_copy(resource as crate::object::This) {
+        Some(copy) => (!copy.landed()).then(|| copy.sent_submission()),
         None => Some(0),
     }
 }
@@ -1171,7 +1187,7 @@ pub(crate) fn page_written(at: usize, len: usize) {
 
 /// Recent title memory mappings, unmaps and writes, shared by all view heaps.
 static REMAPPED: Mutex<RemapQueue> = Mutex::new(RemapQueue::new());
-const REMAP_LIMIT: usize = 1 << 15;
+const REMAP_LIMIT: usize = 1 << 18;
 
 struct RemapQueue {
     ranges: VecDeque<(u64, (u64, u64))>,
@@ -4379,6 +4395,12 @@ impl HostHeap {
         [held, slots.len(), slots.len()]
     }
 
+    /// Its current descriptor still holds the old side of a relocation.
+    pub(crate) fn texture_slot_relocated(&self, index: u32) -> bool {
+        crate::pool::compact_on()
+            && self.kept_in(index).as_ref().is_some_and(crate::pool::was_relocated)
+    }
+
     /// Whether host slot `index` is made from the very record the title
     /// has at `handle` now. Its host texture then exists (a slot keeps what
     /// it views), so bringing that texture up to date takes no memory of
@@ -4505,6 +4527,9 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
+            if self.texture_slot_relocated(slot) && replacement_unlanded(&view).is_some() {
+                continue;
+            }
             if let Some(kept) = make(&view, self.at(slot)) {
                 self.put(slot);
                 self.keep(slot, kept);
@@ -4835,7 +4860,8 @@ impl HostHeap {
             let Some(shown) = self.made.get(f.index) else {
                 continue;
             };
-            if shown == f.key {
+            let relocated = self.texture_slot_relocated(f.index);
+            if shown == f.key && !relocated {
                 continue;
             }
             // A sharper upload still belongs to this record after a stale
@@ -4850,6 +4876,12 @@ impl HostHeap {
                 continue;
             };
             // Its memory went meanwhile: the texture pass finds that.
+            if relocated && let Some(sent) = replacement_unlanded(&view) {
+                if sent > finished {
+                    requeue.push(Flip { after: sent, ..f });
+                }
+                continue;
+            }
             if (f.late.is_some() || cleared_sharper)
                 && let View::Placed(_, resource, desc) = &view
             {
@@ -6074,7 +6106,54 @@ impl HostHeap {
         self.constant_batch(buffer, buffer_gpu, [(index, gpu, size)]);
     }
 
-    /// The final dynamic slot writes of a batch, all from one backing buffer.
+    /// Recheck the dead record under the same lock used to publish writes.
+    pub(crate) fn release_stale(&self, at: usize, window: usize) {
+        use std::sync::atomic::Ordering::Acquire;
+        let slots = (self.count as usize).min(self.kept_raw.len()).min(self.made.keys.len());
+        if slots == 0 {
+            return;
+        }
+        let from = at % slots;
+        let mut released = 0u64;
+        let mut bytes = 0u64;
+        for index in (from..from.saturating_add(window).min(slots)).map(|i| i as u32) {
+            let seen = self.made.get(index).unwrap_or(0);
+            if !stale_release(seen, seen, false)
+                || self.kept_raw[index as usize].load(Acquire) == 0
+                || super::record_alive(seen)
+            {
+                continue;
+            }
+            let Some(_slot) = self.made.try_lock(index) else { continue };
+            let now = self.made.get(index).unwrap_or(0);
+            if !stale_release(seen, now, now == seen && super::record_alive(now)) {
+                continue;
+            }
+            let Some(resource) = self.kept_in(index) else { continue };
+            bytes = bytes.saturating_add(crate::resource::host_bytes(&resource));
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+            self.make_null(index);
+            released += 1;
+        }
+        if released != 0 {
+            tracing::info!(released, referenced_mib = bytes >> 20, slot_start = from, "released stale descriptor slots");
+        }
+    }
+
+    /// Writing a CBV over a title slot replaces its record and its quick key.
+    /// Keep the guard through the descriptor and resource writes.
+    fn write_constant_slot(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
+        if index >= self.count {
+            return None;
+        }
+        let slot = crate::asked_for!("VICTORY_RELEASE_STALE_SLOTS").then(|| self.made.lock(index));
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
+        slot
+    }
+
+    /// The final constant slot writes of a batch, all from one backing buffer.
     pub(super) fn constant_batch(
         &self,
         buffer: &ID3D12Resource,
@@ -6084,6 +6163,7 @@ impl HostHeap {
         let holds = crate::toggled!("VICTORY_SLOT_HOLDS");
         let Some(host) = host() else { return };
         for (index, gpu, size) in slots {
+            let _slot = self.write_constant_slot(index);
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                 BufferLocation: gpu,
                 SizeInBytes: constant_bytes(size),
@@ -6132,6 +6212,7 @@ impl HostHeap {
         let Some((cbv, Some(raw))) = constant_descs(base, width, gpu, size) else {
             return false;
         };
+        let _slot = self.write_constant_slot(index);
         // SAFETY: slots of our heaps; the ranges lie in the live buffer (a
         // zero location makes a null constant buffer view).
         unsafe {
@@ -7739,6 +7820,17 @@ fn make_twinned(
                     let levels = u32::from(unsafe { texture.GetDesc() }.MipLevels);
                     from_base(desc, copy.base, levels);
                 }
+                if copy.tiled.is_none() && crate::resource::partly_clamped(resource)
+                    && let Some(desc) = &mut desc
+                {
+                    // SAFETY: a plain query of the host copy whose levels were uploaded.
+                    let levels = u32::from(unsafe { texture.GetDesc() }.MipLevels);
+                    let first = copy.first_complete_mip(copy.base + levels).saturating_sub(copy.base);
+                    if first >= levels {
+                        return Some(neutral_for(view, at));
+                    }
+                    clamp_partial_mips(desc, first, levels);
+                }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -7905,6 +7997,30 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32, levels: u32)
             shift(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
         }
         _ => {}
+    }
+}
+
+fn clamp_partial_mips(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: u32) {
+    let clamp = |most: &mut u32, count: &mut u32| {
+        if first > *most {
+            if *count != u32::MAX {
+                *count = count.saturating_sub(first - *most).clamp(1, levels - first);
+            }
+            *most = first;
+        }
+    };
+    match desc.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURECUBE => {
+            // SAFETY: the view dimension selects TextureCube.
+            let cube = unsafe { &mut desc.Anonymous.TextureCube };
+            clamp(&mut cube.MostDetailedMip, &mut cube.MipLevels);
+        }
+        D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+            // SAFETY: the view dimension selects TextureCubeArray.
+            let cube = unsafe { &mut desc.Anonymous.TextureCubeArray };
+            clamp(&mut cube.MostDetailedMip, &mut cube.MipLevels);
+        }
+        _ => crate::tiles::show_from(desc, first, levels),
     }
 }
 
@@ -12315,6 +12431,19 @@ mod zero_alloc_tests {
         assert_eq!((index, shown, key), (s0, raw, 0));
         assert!(!ok && !indexed, "neither made again by a draw nor picked by index: blocked");
         heap.keep_ref(s0, None);
+    }
+
+    #[test]
+    fn a_stale_slot_written_again_keeps_the_new_write() {
+        let dead = (7u64 << 32) | 42;
+        let new = (8u64 << 32) | 42;
+        assert!(stale_release(dead, dead, false), "still the dead record: made null");
+        assert!(!stale_release(dead, new, false), "written again in between: the new write wins");
+        assert!(!stale_release(dead, new, true), "written again with a live record: kept");
+        assert!(!stale_release(dead, dead, true), "the record is alive after all: kept");
+        assert!(!stale_release(0, 0, false), "never made from a record");
+        assert!(!stale_release(42, 42, false), "a key with no generation is not a view record");
+        assert!(!stale_release(dead, 0, false), "a constant view written over a dead record's slot is kept");
     }
 
     #[test]

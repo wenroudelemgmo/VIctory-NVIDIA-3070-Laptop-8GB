@@ -4267,7 +4267,8 @@ impl State {
                 // Whatever the pass got to: the slots this very draw picks
                 // from are what title memory holds (still uploading with
                 // `BAKING`, on the bake's own list).
-                if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync) {
+                let brought = crate::pool::required_texture(|| self.bring_bake_sources(bake_list, p, heap, host, &mut sync));
+                if let Some(n) = brought {
                     note_bake_sources(frame, n);
                 }
                 crate::texture::BAKING.set(false);
@@ -4816,6 +4817,8 @@ impl State {
                 heap.handle(index).and_then(|handle| host.prepare_texture_slot(index, handle))
                     .map_or((None, None), |(view, key)| (Some(view), Some(key)))
             });
+            let relocating = matches!(&held, Some(View::Placed(false, resource, _)) if resource[0] != 1)
+                && host.texture_slot_relocated(index);
             if let Some(View::Placed(false, resource, desc)) = &held && resource[0] != 1 {
                 is_texture = true;
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
@@ -4842,7 +4845,7 @@ impl State {
                     continue;
                 }
                 if mapped < len {
-                    if mapped <= rest(0, || host.texture_slot_mapped(index)) {
+                    if !relocating && mapped <= rest(0, || host.texture_slot_mapped(index)) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         outcome(slot_outcome::NO_MORE);
                         tells.tell(index, write, Told::Later(frame, most));
@@ -4889,12 +4892,12 @@ impl State {
             // before.
             // Held from the free-pieces decision until the host texture is made:
             // it is cut from an already-in-use block's free piece or not made at all.
-            let mut only_free = None;
+            let mut only_free = relocating.then(crate::pool::only_free_pieces);
             // The park tries card holes without growth first, then places a
             // whole copy in L0. The ordinary small-mip path remains opt-out.
             if !room && is_texture && !park {
                 let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
-                let has_its_texture = reupload_when_full() && made;
+                let has_its_texture = relocating || reupload_when_full() && made;
                 if !has_its_texture {
                     // If the texture fits inside a free hole of an existing in-use
                     // texture block (`pool::fits_free`), place it there immediately
@@ -5028,8 +5031,8 @@ impl State {
             let sync_bake = sync.is_some();
             let shows_other = !baking
                 && !sync_bake
-                && crate::resource::held_only()
-                && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
+                && (relocating || crate::resource::held_only()
+                    && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle))));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
             let late = !shows_other
@@ -5088,7 +5091,7 @@ impl State {
             crate::texture::seed_pending(list, resource);
             let texture = match timed(5, || crate::resource::host_resource_for_upload(resource)) {
                 Ok(texture) => texture,
-                Err(crate::resource::TextureDeferred::ParkedFull) => {
+                Err(crate::resource::TextureDeferred::ParkedFull | crate::resource::TextureDeferred::LocalFull) => {
                     // Keep this slot due without stopping uploads to copies
                     // that already have memory or can fit another hole.
                     served = false;
@@ -5148,7 +5151,7 @@ impl State {
                 } else {
                     if shows_other && let Some(handle) = heap.handle(index) {
                         shown(2, || {
-                            if crate::descriptor::host::texture_unlanded(resource, false).is_some()
+                            if (relocating || crate::descriptor::host::texture_unlanded(resource, false).is_some())
                                 && let Some(key) = upload_key
                             {
                                 host.texture_slot_flip(list, index, handle, key);

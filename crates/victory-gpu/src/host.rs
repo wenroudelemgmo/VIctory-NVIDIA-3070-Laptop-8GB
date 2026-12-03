@@ -1468,6 +1468,13 @@ fn vram_budget_cap() -> Option<u64> {
     })
 }
 
+pub(crate) fn effective_video_budget(budget: u64) -> u64 {
+    match vram_budget_cap() {
+        Some(cap) => budget.min(cap),
+        None => budget.saturating_sub(framegen_vram_reserve(budget)),
+    }
+}
+
 /// The host if it has been made (never makes it).
 pub(crate) fn host_made() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref())
@@ -18364,10 +18371,7 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         // (`VICTORY_VRAM_BUDGET_MB`: explicit cap; otherwise subtract FrameGen headroom when active)
-        let budget = match vram_budget_cap() {
-            Some(cap) => own.Budget.min(cap),
-            None => own.Budget.saturating_sub(framegen_vram_reserve(own.Budget)),
-        };
+        let budget = effective_video_budget(own.Budget);
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 

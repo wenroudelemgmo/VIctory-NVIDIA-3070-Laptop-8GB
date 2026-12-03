@@ -603,6 +603,7 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
             job.staging.uploaded.store(true, Relaxed);
             job.staging.dirty.store(false, Relaxed);
             job.staging.note_held();
+            job.staging.publish_complete(&job.copy, true);
             job.copy.ahead.store(DONE, Release);
             BYTES.fetch_sub(job.staging.read as u64, Relaxed);
         }

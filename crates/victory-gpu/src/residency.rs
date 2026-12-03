@@ -8,6 +8,8 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
+static SHARED_CRITICAL: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -309,10 +311,12 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    #[cfg(windows)]
+    refresh_shared();
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
-    let was = pressured();
+    let was = PRESSURED.load(Ordering::Relaxed);
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
@@ -345,7 +349,45 @@ pub(crate) fn physical_free() -> u64 {
 }
 
 pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed)
+    PRESSURED.load(Ordering::Relaxed) || SHARED_PRESSURED.load(Ordering::Relaxed)
+}
+
+#[cfg(any(windows, test))]
+fn shared_levels(was: bool, usage: u64, budget: u64) -> (bool, bool) {
+    if budget == 0 {
+        return (false, false);
+    }
+    let percent = u128::from(usage) * 100 / u128::from(budget);
+    (percent >= if was { 75 } else { 85 }, percent >= 95)
+}
+
+/// Upload and readback buffers count against DXGI's non-local budget even
+/// while Windows still reports free RAM. Keep its hysteresis separate from
+/// the physical/commit sample so either source can clear independently.
+#[cfg(windows)]
+fn refresh_shared() {
+    if !crate::toggled!("VICTORY_SHARED_PRESSURE") {
+        return;
+    }
+    let Some([_, [budget, usage, ..]]) = crate::host::host().and_then(|h| h.video_memory_groups()) else {
+        return;
+    };
+    if budget == 0 {
+        return;
+    }
+    let was = SHARED_PRESSURED.load(Ordering::Relaxed);
+    let (pressure, critical) = shared_levels(was, usage, budget);
+    let was_critical = SHARED_CRITICAL.swap(critical, Ordering::Relaxed);
+    SHARED_PRESSURED.store(pressure, Ordering::Relaxed);
+    if pressure != was || critical != was_critical {
+        tracing::info!(
+            shared_used_mib = usage >> 20,
+            shared_budget_mib = budget >> 20,
+            pressure,
+            critical,
+            "shared GPU memory pressure changed"
+        );
+    }
 }
 
 /// How long host copies of placed textures whose title memory is no longer
@@ -389,11 +431,13 @@ fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
     }
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// Emergency upload throttling when OS commit, shared GPU memory, or a
+/// recent allocation failure indicates critical pressure.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+        || SHARED_CRITICAL.load(Ordering::Relaxed)
+        || sample_commit(now) < 1536 * MIB
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -762,6 +806,17 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_memory_pressure_has_hysteresis_and_a_critical_level() {
+        assert_eq!(shared_levels(false, 84, 100), (false, false));
+        assert_eq!(shared_levels(false, 85, 100), (true, false));
+        assert_eq!(shared_levels(true, 75, 100), (true, false));
+        assert_eq!(shared_levels(true, 74, 100), (false, false));
+        assert_eq!(shared_levels(false, 95, 100), (true, true));
+        assert_eq!(shared_levels(true, 94, 100), (true, false));
+        assert_eq!(shared_levels(true, 5, 0), (false, false));
+    }
 
     #[test]
     fn heap_classes_come_from_the_heap_the_api_reports() {
