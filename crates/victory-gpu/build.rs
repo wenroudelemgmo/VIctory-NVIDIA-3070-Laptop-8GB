@@ -247,6 +247,9 @@ fn locked(lock: &str, root: &str) -> String {
 }
 
 fn main() {
+    // `--cfg victory_pgo_gen`: passed only for instrumented PGO training builds
+    // so `exit_after_world` flushes LLVM profile data before `std::process::exit(0)`.
+    println!("cargo:rustc-check-cfg=cfg(victory_pgo_gen)");
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
     let root = crates.join("..");

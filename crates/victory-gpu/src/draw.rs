@@ -748,7 +748,7 @@ pub(crate) struct State {
     /// to it. Forgotten when the epoch moves (it moves at every title
     /// write the list records, and at more). The copies are held by
     /// `root_srv_slots`, so a key is not another copy's.
-    root_tails: std::collections::HashMap<usize, (u64, u64)>,
+    root_tails: std::collections::HashMap<usize, (u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// See [`State::rebinds`].
@@ -1118,7 +1118,7 @@ pub(crate) struct BufferSweep {
     passes: u64,
     ranges: SweepState<crate::shadow::Shadow>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
-    unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    unwatched: std::collections::HashMap<u64, (u64, u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     last_spans: usize,
     // (`VICTORY_HEAP_SKIP`) Per slot, the descriptor record its kept range was
     // found from, and whether it is an unordered view.
@@ -2074,7 +2074,7 @@ fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Optio
             .map_or(u64::MAX, |mb| mb << 20)
     });
     let (shadow, len) = if srv {
-        let shadow = crate::shadow::find(address, 1)?;
+        let shadow = crate::shadow::find_stream(address)?;
         let len = shadow.left(address).min(limit);
         (Some(shadow), len)
     } else {
@@ -2400,9 +2400,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut found = Vec::with_capacity(*last_spans);
     let mut bytes = 0u64;
     let mut next_unwatched = if every > 1 {
-        std::collections::HashMap::with_capacity(unwatched.len())
+        std::collections::HashMap::with_capacity_and_hasher(
+            unwatched.len(),
+            std::hash::BuildHasherDefault::<crate::host::AddressHash>::default(),
+        )
     } else {
-        std::collections::HashMap::new()
+        std::collections::HashMap::default()
     };
     let (copies, views) = ranges.each_span(*last_spans, |(shadow, from, to)| {
         crate::shadow::heap_used(shadow);
@@ -2553,11 +2556,13 @@ impl State {
             }
             t => t,
         };
-        // SAFETY: an open list.
-        unsafe {
-            list.list
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-        };
+        if self.cache.topology(host as i32) {
+            // SAFETY: an open list.
+            unsafe {
+                list.list
+                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
+            };
+        }
     }
 
     /// `OMSetSampleMaskX(mask)`: the mask later draws are made under
@@ -2959,6 +2964,7 @@ impl State {
         slot: u8,
         dword: u32,
         memory: Option<&crate::memory::Ready>,
+        root_srv: bool,
     ) -> u32 {
         use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
@@ -2980,14 +2986,21 @@ impl State {
         }
         if kind == USER_VIEW_BIAS {
             // The view begins on 16 bytes of the copy the address finds
-            // (`root_uav`, `root_srv_table`).
-            // shortcut: found again here, not taken from the list's slot.
+            // (`root_uav`, `root_srv_table`): match SRVs to `find_stream` so
+            // biased stream views do not allocate a second 4 MiB loose window.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    ((s.gpu(address) - base) & 15) as u32
-                }),
+                Some(&Root::View(address)) => {
+                    let shadow = if root_srv {
+                        crate::shadow::find_stream(address)
+                    } else {
+                        crate::shadow::find(address, 1)
+                    };
+                    shadow.map_or(0, |s| {
+                        // SAFETY: a live buffer.
+                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                        ((s.gpu(address) - base) & 15) as u32
+                    })
+                }
                 _ => 0,
             };
         }
@@ -3493,8 +3506,9 @@ impl State {
                                 continue;
                             }
                         }
+                        let root_srv = stage.root_srvs.iter().any(|b| b.slot == u.slot);
                         values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref(), root_srv);
                         continue;
                     }
                     let fresh = made
@@ -3614,6 +3628,7 @@ impl State {
                             slot,
                             0,
                             None,
+                            srv,
                         ));
                     }
                     let kind = if srv { crate::rootcache::Kind::Srv } else { crate::rootcache::Kind::Cbv };
@@ -3838,7 +3853,7 @@ impl State {
             }
             index
         } else {
-            let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+            let shadow = address.and_then(|a| crate::shadow::find_stream(a).map(|s| (a, s)));
             let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
@@ -6202,7 +6217,10 @@ impl State {
             let _ = write!(text, " | {}:", stage.shader.hash);
             for u in &t.host.user_data {
                 let v = match u.root {
-                    RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None),
+                    RootType::Other(kind) => {
+                        let root_srv = stage.root_srvs.iter().any(|b| b.slot == u.slot);
+                        self.host_word(compute, kind, u.slot, u.dword, None, root_srv)
+                    }
                     _ => self.user_value(compute, u.slot, u.root, u.dword),
                 };
                 let _ = write!(text, " u{}={v:#x}", u.index);
@@ -6211,20 +6229,21 @@ impl State {
                     let _ = write!(text, " [heap {index}: {slot}]");
                 }
             }
-            for (&RootViewBinding { slot, .. }, is_cbv) in stage
+            for (&RootViewBinding { slot, .. }, kind_idx) in stage
                 .root_cbvs
                 .iter()
-                .map(|b| (b, true))
-                .chain(stage.root_srvs.iter().chain(&stage.root_uavs).map(|b| (b, false)))
+                .map(|b| (b, 0u8))
+                .chain(stage.root_srvs.iter().map(|b| (b, 1u8)))
+                .chain(stage.root_uavs.iter().map(|b| (b, 2u8)))
             {
                 if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
-                    let host = if is_cbv {
-                        match crate::shadow::find_root_cbv(*address) {
+                    let host = match kind_idx {
+                        0 => match crate::shadow::find_root_cbv(*address) {
                             Some(crate::shadow::RootCbv::Shadow(s)) => Some((s.gpu(*address), s.left(*address))),
                             _ => None,
-                        }
-                    } else {
-                        crate::shadow::find(*address, 1).map(|s| (s.gpu(*address), s.left(*address)))
+                        },
+                        1 => crate::shadow::find_stream(*address).map(|s| (s.gpu(*address), s.left(*address))),
+                        _ => crate::shadow::find(*address, 1).map(|s| (s.gpu(*address), s.left(*address))),
                     };
                     let _ = write!(text, " root{slot}={address:#x} host {host:#x?}");
                 }

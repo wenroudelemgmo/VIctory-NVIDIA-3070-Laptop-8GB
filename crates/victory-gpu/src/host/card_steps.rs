@@ -2866,6 +2866,7 @@ mod tests {
             back,
             own: None,
             texture_back_ranges: textures,
+            barriers: super::super::PooledPreludes::default(),
         })];
         let active = writers(&items);
         assert!(

@@ -182,6 +182,76 @@ fn with_set_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate:
     with_state_on(list, this, std::any::type_name_of_val(&f), f);
 }
 
+#[cfg(windows)]
+thread_local! {
+    /// Active `(list_ptr, state_ptr)` while [`StateHold`] keeps `List::state`
+    /// locked across a chunk of translated commands.
+    static HELD_STATE: std::cell::Cell<(usize, *mut crate::draw::State)> =
+        const { std::cell::Cell::new((0, std::ptr::null_mut())) };
+}
+
+/// Holds a [`List`]'s draw-state mutex across an entire `thin::translate` chunk
+/// so per-call handlers reuse the held lock instead of acquiring and releasing
+/// it for every command in the stream (ported from MiniVI PR #395, GPL-3.0).
+#[cfg(windows)]
+pub(super) struct StateHold {
+    prev: (usize, *mut crate::draw::State),
+}
+
+#[cfg(windows)]
+impl StateHold {
+    /// Locks `this`'s draw-state mutex for the duration of `f`, keeping the
+    /// `MutexGuard` stationary on this stack frame while `HELD_STATE` points
+    /// into it and restoring `HELD_STATE` before unlocking.
+    pub(super) fn scope<R>(this: This, f: impl FnOnce() -> R) -> R {
+        let prev = HELD_STATE.get();
+        if this.is_null() || prev.0 == this as usize {
+            return f();
+        }
+        // SAFETY: `this` names a live `List` for the scope of this call, and
+        // `thin` serializes translation of a recording across chunks.
+        let state = unsafe { &(*this.cast::<List>()).state };
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let ptr: *mut crate::draw::State = &mut *guard;
+        HELD_STATE.set((this as usize, ptr));
+        // Declared after `guard` so `Drop` restores `HELD_STATE` before
+        // `guard` unlocks `List::state` on return or unwind.
+        let _restore = Self { prev };
+        f()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StateHold {
+    fn drop(&mut self) {
+        HELD_STATE.set(self.prev);
+    }
+}
+
+/// Runs `f` with `&mut List::state`, reusing the mutex guard held by
+/// [`StateHold`] on this thread when translating `this`.
+#[cfg(windows)]
+fn with_locked_state<R>(this: This, f: impl FnOnce(&mut crate::draw::State) -> R) -> R {
+    let current = HELD_STATE.get();
+    if current.0 == this as usize && !current.1.is_null() {
+        // Clear TLS across `f` so nested accesses cannot create aliasing `&mut`.
+        struct Restore((usize, *mut crate::draw::State));
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HELD_STATE.set(self.0);
+            }
+        }
+        HELD_STATE.set((0, std::ptr::null_mut()));
+        let _restore = Restore(current);
+        // SAFETY: `StateHold` keeps the mutex locked exclusively on this thread
+        // and no overlapping `&mut State` exists while `HELD_STATE` is cleared.
+        return f(unsafe { &mut *current.1 });
+    }
+    // SAFETY: the title passes one of our lists.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    f(&mut state.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// As [`with_state`], with `list`, the host list of `this` as it was taken.
 /// `method`: the type name of the call's closure, which names the method
 /// (`VICTORY_CALL_STATS=1`, [`crate::copystat::by_method`]).
@@ -195,9 +265,7 @@ fn with_state_on(
     let Some(list) = list else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    with_locked_state(this, |s| f(list, s));
     #[cfg(feature = "diagnostics")]
     {
         crate::copystat::recorded(started);
@@ -409,6 +477,26 @@ fn idle_trim() -> Option<u64> {
     })
 }
 
+/// Whether idle host lists may be destroyed purely for age (`!keep_host_buffers || constrained`).
+/// Adapted from `lobomfz/VIctory-xmem` PR #332 (`0e8e798`, GPL-3.0).
+#[cfg(windows)]
+fn age_trim_for(keep_host_buffers: bool, constrained: bool, idle_secs: Option<u64>) -> Option<u64> {
+    if keep_host_buffers && !constrained {
+        return None;
+    }
+    idle_secs
+}
+
+#[cfg(windows)]
+fn active_idle_trim_secs() -> Option<u64> {
+    let secs = idle_trim()?;
+    age_trim_for(
+        crate::host::keep_host_buffers(),
+        crate::host::card_over_budget_lately(),
+        Some(secs),
+    )
+}
+
 /// How many of the first of `pushed_at` (oldest first) are older than
 /// `max_age` at `now`.
 #[cfg(windows)]
@@ -483,8 +571,9 @@ fn return_idle_host(host: crate::host::HostList) {
     let now = crate::host::now_ms();
     idle.0.push(Idle(host, bytes, now));
     idle.1 += bytes;
-    // Allocators of lists that the last frames did not need can go too.
-    if let Some(secs) = idle_trim() {
+    // Allocators of lists that the last frames did not need can go too,
+    // unless `VICTORY_KEEP_HOST_BUFFERS=1` keeps them warm under budget.
+    if let Some(secs) = active_idle_trim_secs() {
         let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
         let gone: Vec<Idle> = idle.0.drain(..n).collect();
         idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
@@ -562,14 +651,16 @@ fn cut(this: This, wait: ValueWait) {
     if this.is_null() {
         return;
     }
+    let list = this.cast_mut().cast::<List>();
     // SAFETY: the title passes one of our lists; a list is recorded by one
-    // thread at a time and is not submitted while it records.
-    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    let Some(current) = list.host.as_ref() else {
+    // thread at a time and is not submitted while it records. Project only
+    // disjoint fields so any active `StateHold` borrow of `state` stays valid.
+    let Some(current) = (unsafe { (*list).host.as_ref() }) else {
         return;
     };
     if current.untouched() {
-        list.gate.push(wait);
+        // SAFETY: `this` is live and `gate` is disjoint from `state`.
+        unsafe { (*list).gate.push(wait) };
         return;
     }
     let Some(fresh) = fresh_list() else {
@@ -577,24 +668,38 @@ fn cut(this: This, wait: ValueWait) {
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!("no host list for the part after a wait: the wait moves to the part's start"));
-        list.gate.push(wait);
+        // SAFETY: `this` is live and `gate` is disjoint from `state`.
+        unsafe { (*list).gate.push(wait) };
         return;
     };
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-        tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
+        // SAFETY: `this` is live and `earlier` is disjoint from `state`.
+        let parts = unsafe { (*list).earlier.len() } + 2;
+        tracing::info!(parts, "a list is cut at a wait for a memory value");
     }
-    if let Some(done) = list.host.replace(fresh) {
-        let waits = std::mem::replace(&mut list.gate, vec![wait]);
-        list.earlier.push(Part { waits, host: done });
+    cut_to_fresh(this, fresh, vec![wait]);
+}
+
+/// Moves `this`'s closed host list and pending `gate` into `earlier`, installs
+/// `fresh` with `next_gate`, and replays draw state onto the new host list.
+#[cfg(windows)]
+fn cut_to_fresh(this: This, fresh: crate::host::HostList, next_gate: Vec<ValueWait>) {
+    let list = this.cast_mut().cast::<List>();
+    // SAFETY: `this` names a live `List` recorded by one thread at a time;
+    // project only disjoint fields (`host`, `gate`, `earlier`) so any active
+    // `StateHold` borrow of `state` stays valid.
+    unsafe {
+        if let Some(done) = (*list).host.replace(fresh) {
+            let waits = std::mem::replace(&mut (*list).gate, next_gate);
+            (*list).earlier.push(Part { waits, host: done });
+        }
     }
-    // What the title set so far, on the new host list.
-    if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+    // What the title set so far, on the new host list. No `&mut` field borrow
+    // from `list` remains live across `with_locked_state`.
+    if let Some(host) = host_list_held(this) {
+        with_locked_state(this, |s| s.replay(host));
     }
 }
 
@@ -1016,23 +1121,26 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // (a submission takes the parts it runs).
     #[cfg(windows)]
     {
+        let list = this.cast_mut().cast::<List>();
         // SAFETY: the title passes one of our lists, and neither records
-        // into it nor submits it during its reset.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.earlier.clear();
-        list.gate.clear();
-        // Replace a broken host list (whose `Close()` failed) with a fresh one
-        // instead of calling `Reset()` on the terminally invalid D3D12 list.
-        if list.host.as_ref().is_some_and(|h| h.is_broken()) {
-            list.host = None;
-        }
-        // Left without a host list at its submission (`lazy`): it takes one
-        // now, as a submission would have left it.
-        if list.host.is_none()
-            && let Some(fresh) = fresh_list()
-        {
-            fresh.leave_open();
-            list.host = Some(fresh);
+        // into it nor submits it during its reset. Project only disjoint
+        // fields so any active `StateHold` borrow of `state` stays valid.
+        unsafe {
+            (*list).earlier.clear();
+            (*list).gate.clear();
+            // Replace a broken host list (whose `Close()` failed) with a fresh one
+            // instead of calling `Reset()` on the terminally invalid D3D12 list.
+            if (*list).host.as_ref().is_some_and(|h| h.is_broken()) {
+                (*list).host = None;
+            }
+            // Left without a host list at its submission (`lazy`): it takes one
+            // now, as a submission would have left it.
+            if (*list).host.is_none()
+                && let Some(fresh) = fresh_list()
+            {
+                fresh.leave_open();
+                (*list).host = Some(fresh);
+            }
         }
     }
     #[cfg(windows)]
@@ -4321,28 +4429,20 @@ fn value_written(this: This, address: u64, value: u64) {
         {
             return;
         }
+        let list = this.cast_mut().cast::<List>();
         // SAFETY: the title passes one of our lists; a list is recorded by
-        // one thread at a time and is not submitted while it records.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(current) = list.host.as_ref() else {
+        // one thread at a time and is not submitted while it records. Project
+        // only `host` so any active `StateHold` borrow of `state` stays valid.
+        let Some(current) = (unsafe { (*list).host.as_ref() }) else {
             return;
         };
         let Some(fresh) = fresh_list() else {
             return;
         };
         current.close();
-        if let Some(done) = list.host.replace(fresh) {
-            // The part so far keeps its waits; nothing stands before the
-            // next one but this part itself.
-            let waits = std::mem::take(&mut list.gate);
-            list.earlier.push(Part { waits, host: done });
-        }
-        if let Some(host) = list.host.as_ref() {
-            list.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .replay(host);
-        }
+        // The part so far keeps its waits; nothing stands before the next one
+        // but this part itself.
+        cut_to_fresh(this, fresh, Vec::new());
     }
     #[cfg(not(windows))]
     let _ = (this, address, value);
@@ -5292,5 +5392,15 @@ mod bar_scratch_tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(depth), 0);
         assert_eq!(release(uav), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keep_host_buffers_suppresses_idle_age_trim_only_when_unconstrained() {
+        assert_eq!(super::age_trim_for(false, false, Some(30)), Some(30));
+        assert_eq!(super::age_trim_for(false, true, Some(30)), Some(30));
+        assert_eq!(super::age_trim_for(true, false, Some(30)), None);
+        assert_eq!(super::age_trim_for(true, true, Some(30)), Some(30));
+        assert_eq!(super::age_trim_for(true, true, None), None);
     }
 }

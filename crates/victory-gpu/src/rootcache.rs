@@ -108,6 +108,7 @@ pub(crate) struct Cache {
     /// The slots of `vertex` that are current.
     vertex_known: u32,
     index: Option<IndexView>,
+    topology: Option<i32>,
     issued: [u64; 7],
     skipped: [u64; 7],
 }
@@ -146,6 +147,7 @@ impl Cache {
         }
         self.vertex_known = 0;
         self.index = None;
+        self.topology = None;
     }
 
     /// A root signature was set on a side: its arguments are gone.
@@ -248,6 +250,18 @@ impl Cache {
         }
         self.index = Some(view);
         self.count(Kind::Index, true)
+    }
+
+    /// Whether to record `IASetPrimitiveTopology(host_topology)`.
+    pub(crate) fn topology(&mut self, host_topology: i32) -> bool {
+        if !self.seen {
+            return true;
+        }
+        if self.topology == Some(host_topology) {
+            return false;
+        }
+        self.topology = Some(host_topology);
+        true
     }
 }
 

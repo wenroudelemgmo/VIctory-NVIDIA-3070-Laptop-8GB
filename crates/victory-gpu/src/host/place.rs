@@ -315,24 +315,102 @@ pub(super) enum Waits {
     Yes,
 }
 
-/// Whether a step of `runs` reads one of `ranges` on the CPU (fills of
-/// `forwards` read a copy's bytes instead).
-pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>, forwards: &[Forward]) -> bool {
-    join_ranges(&mut ranges, []);
-    runs.iter().enumerate().any(|(n, list)| {
-        list.deferred().steps().iter().enumerate().any(|(i, step)| match step {
-            &Step::Copy(_, src, len) => touches(&ranges, src, src + len),
-            &Step::Fill(_, src, len, _) => !forwarded(forwards, n, i) && touches(&ranges, src, src + len),
-            Step::Texture(staging) => {
-                let (at, len) = staging.memory();
-                touches(&ranges, at, at + len)
+/// Whether a step that reads the destination of a copy at its place on the
+/// CPU waits for flights only where it stands behind that copy
+/// (`VICTORY_PLACED_ORDER_AWARE`, on by default; `0` to disable).
+///
+/// Ported from `vi-rdna4/VIctory-9070XT` (`7b47335`, GPL-3.0) via MiniVI PR #408.
+pub(super) fn order_aware() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_ORDER_AWARE").is_none_or(|v| v != "0"))
+}
+
+static ORDER: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+type InOrder = (Option<(usize, usize)>, Option<(usize, usize)>);
+
+fn read_in_order(steps: &[InOrder], written: &[(usize, usize)]) -> (bool, bool) {
+    let mut ahead: Vec<(usize, usize)> = Vec::new();
+    let mut spared = false;
+    for &(read, kept) in steps {
+        if let Some((from, to)) = read {
+            if ahead.iter().any(|r| from < r.1 && r.0 < to) || touches(written, from, to) {
+                return (true, spared);
             }
-            &Step::Plane((at, len), _) => touches(&ranges, at, at.saturating_add(len)),
-            Step::Host(_, (from, to)) => touches(&ranges, *from, *to),
-            Step::Placed(p) => p.from.is_some() && touches(&ranges, p.src, p.src + p.len),
-            _ => false,
-        })
-    })
+            spared = true;
+        }
+        ahead.extend(kept);
+    }
+    (false, spared)
+}
+
+pub(super) fn log_order(frames: f64) {
+    let order: Vec<f64> = ORDER.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if order_aware() && order.iter().any(|v| *v != 0.0) {
+        tracing::info!(
+            "placed-copy waits per frame (VICTORY_PLACED_ORDER_AWARE): {:.2} spared (reader ahead of copy), {:.2} waited",
+            order[0],
+            order[1],
+        );
+    }
+}
+
+/// Whether a step of `runs` reads one of `ranges` on the CPU (fills of
+/// `forwards` read a copy's bytes instead). With [`order_aware`], a CPU reader
+/// standing strictly ahead of every kept in-place copy whose destination it
+/// reads does not stall waiting for flights (unless flights write those bytes).
+pub(super) fn read_by(
+    runs: &[&HostList],
+    written: &[(usize, usize)],
+    mut ranges: Vec<(usize, usize)>,
+    forwards: &[Forward],
+    count: bool,
+) -> bool {
+    join_ranges(&mut ranges, []);
+    let order = order_aware();
+    let mut steps: Vec<InOrder> = Vec::new();
+    for (n, list) in runs.iter().enumerate() {
+        for (i, step) in list.deferred().steps().iter().enumerate() {
+            let read: Option<(usize, usize)> = match step {
+                &Step::Copy(_, src, len) => Some((src, src + len)),
+                &Step::Fill(_, src, len, _) if !forwarded(forwards, n, i) => Some((src, src + len)),
+                Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    Some((at, at + len))
+                }
+                &Step::Plane((at, len), _) => Some((at, at.saturating_add(len))),
+                Step::Host(_, (from, to)) => Some((*from, *to)),
+                Step::Placed(p) if p.from.is_some() => Some((p.src, p.src + p.len)),
+                _ => None,
+            };
+            let read = read.filter(|r| touches(&ranges, r.0, r.1));
+            if !order {
+                if read.is_some() {
+                    return true;
+                }
+                continue;
+            }
+            let kept = match step {
+                Step::Placed(p) if !matches!(p.waits(written), Waits::No) => Some((p.dst, p.dst + p.len)),
+                _ => None,
+            };
+            if read.is_some() || kept.is_some() {
+                steps.push((read, kept));
+            }
+        }
+    }
+    if !order {
+        return false;
+    }
+    let (read, spared) = read_in_order(&steps, written);
+    if count {
+        if read {
+            ORDER[1].fetch_add(1, Ordering::Relaxed);
+        } else if spared {
+            ORDER[0].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    read
 }
 
 /// Fills of upload memory that read only bytes an earlier copy at its place
@@ -410,6 +488,55 @@ impl Standing {
 /// Whether step `i` of the `n`th list is a fill of `forwards`.
 pub(super) fn forwarded(forwards: &[Forward], n: usize, i: usize) -> bool {
     forwards.iter().any(|f| f.fill == (n, i))
+}
+
+/// Everything recorded so far is done, and seen, before what follows on a raw
+/// host command list (e.g. a pooled barrier prelude).
+///
+/// # Safety
+/// `list` is open.
+pub(super) unsafe fn wait_for_all_list(host: &Host, list: &ID3D12GraphicsCommandList) {
+    let enhanced = enhanced_barriers(host);
+    // SAFETY: the caller's.
+    unsafe {
+        if enhanced && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+            let all = [D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            }];
+            crate::barstat::enhanced(1, 0, 0);
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: all.as_ptr(),
+                },
+            }]);
+            return;
+        }
+        let alias = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                    pResourceBefore: std::mem::ManuallyDrop::new(None),
+                    pResourceAfter: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        let uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        crate::barstat::rb(list, &[alias, uav]);
+    }
 }
 
 /// Everything recorded so far is done, and seen, before what follows.
@@ -1011,5 +1138,22 @@ mod tests {
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn order_aware_placed_reader_ahead_of_copy_does_not_wait() {
+        use super::{InOrder, read_in_order};
+        let reads = |from: usize, to: usize| -> InOrder { (Some((from, to)), None) };
+        let keeps = |from: usize, to: usize| -> InOrder { (None, Some((from, to))) };
+        let written = [(0x10_0000, 0x20_0000)];
+        assert_eq!(read_in_order(&[reads(0x1000, 0x1230), keeps(0x1000, 0x1230)], &written), (false, true));
+        assert_eq!(read_in_order(&[keeps(0x1000, 0x1230), reads(0x1000, 0x1230)], &written), (true, false));
+        assert_eq!(read_in_order(&[reads(0x1000, 0x1230), keeps(0x1000, 0x1230), reads(0x1000, 0x1230)], &written), (true, true));
+        // Still waits if in-flight shaders may write what the reader reads.
+        assert_eq!(read_in_order(&[reads(0x1000, 0x1230), keeps(0x1000, 0x1230)], &[(0x1000, 0x1230)]), (true, false));
+        // A copy reading on CPU stands ahead of its own destination.
+        let both: InOrder = (Some((0x1000, 0x1100)), Some((0x1000, 0x1100)));
+        assert_eq!(read_in_order(&[both], &written), (false, true));
+        assert_eq!(read_in_order(&[both, both], &written), (true, true));
     }
 }

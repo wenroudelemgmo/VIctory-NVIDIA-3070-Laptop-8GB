@@ -1262,11 +1262,87 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .is_some_and(|set| set.contains(&resource))
 }
 
+/// The title's textures in use (staging created, not yet released), indexed
+/// by title start address `(start, resource)` and per-resource start map
+/// (ported from `SandBar-developer/VIctory-SandBar` `e414204` via MiniVI PR #404, GPL-3.0).
+#[allow(clippy::type_complexity)]
+static LIVE: Mutex<(
+    std::collections::BTreeSet<(usize, usize)>,
+    Option<HashMap<usize, usize>>,
+)> = Mutex::new((std::collections::BTreeSet::new(), None));
+
+fn live_add_to(
+    set: &mut std::collections::BTreeSet<(usize, usize)>,
+    starts: &mut Option<HashMap<usize, usize>>,
+    resource: usize,
+    start: usize,
+) {
+    if let Some(old) = starts
+        .get_or_insert_with(HashMap::new)
+        .insert(resource, start)
+    {
+        set.remove(&(old, resource));
+    }
+    set.insert((start, resource));
+}
+
+fn live_remove_from(
+    set: &mut std::collections::BTreeSet<(usize, usize)>,
+    starts: &mut Option<HashMap<usize, usize>>,
+    resource: usize,
+) {
+    if let Some(start) = starts.as_mut().and_then(|m| m.remove(&resource)) {
+        set.remove(&(start, resource));
+    }
+}
+
+fn live_add(resource: usize, start: usize) {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let (set, starts) = &mut *live;
+    live_add_to(set, starts, resource, start);
+}
+
+fn live_remove(resource: usize) {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let (set, starts) = &mut *live;
+    live_remove_from(set, starts, resource);
+}
+
+/// Start address of the first live texture above `address` and strictly below
+/// `limit`: bounds vertex stream loose-memory windows so they do not span into
+/// adjacent title textures (`crate::shadow::find_stream`).
+pub(crate) fn next_texture_after(address: usize, limit: usize) -> Option<usize> {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    next_after(&live.0, address, limit)
+}
+
+fn next_after(
+    set: &std::collections::BTreeSet<(usize, usize)>,
+    address: usize,
+    limit: usize,
+) -> Option<usize> {
+    if address >= limit {
+        return None;
+    }
+    set.range((address.saturating_add(1), 0)..)
+        .next()
+        .map(|&(start, _)| start)
+        .filter(|&start| start < limit)
+}
+
+#[cfg(test)]
+pub(crate) fn test_live_add(resource: usize, start: usize) {
+    live_add(resource, start);
+}
+
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&resource);
+    {
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = map.as_mut() {
+            map.remove(&resource);
+        }
+        live_remove(resource);
     }
     let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
@@ -3663,6 +3739,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         gpu,
     });
     map.insert(resource as usize, s.clone());
+    live_add(resource as usize, memory as usize);
     Some(s)
 }
 
@@ -4695,5 +4772,58 @@ mod backoff_tests {
             assert_eq!(taken.len(), 16, "{start:#x}");
             assert!(taken.windows(2).all(|w| w[1] - w[0] == every * hash_every), "{start:#x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    #[test]
+    fn the_next_texture_above_an_address_ends_its_stream() {
+        let set: std::collections::BTreeSet<(usize, usize)> =
+            [(0x1000, 1), (0x5000, 2), (0x5000, 3), (0x9000, 4)].into();
+        assert_eq!(next_after(&set, 0x2000, 0x10000), Some(0x5000));
+        assert_eq!(next_after(&set, 0x1000, 0x10000), Some(0x5000));
+        assert_eq!(next_after(&set, 0x5000, 0x10000), Some(0x9000));
+        assert_eq!(next_after(&set, 0x5000, 0x9000), None, "not at the limit");
+        assert_eq!(next_after(&set, 0x9000, usize::MAX), None);
+        assert_eq!(next_after(&set, usize::MAX, usize::MAX), None);
+        assert_eq!(next_after(&set, 0xA000, 0x9000), None);
+    }
+
+    #[test]
+    fn live_set_handles_reinsertion_and_forget() {
+        let mut set = std::collections::BTreeSet::new();
+        let mut starts = None;
+        live_add_to(&mut set, &mut starts, 10, 0x4000);
+        live_add_to(&mut set, &mut starts, 11, 0x8000);
+        assert_eq!(next_after(&set, 0x1000, 0x10000), Some(0x4000));
+        live_add_to(&mut set, &mut starts, 10, 0xC000);
+        assert_eq!(next_after(&set, 0x1000, 0x10000), Some(0x8000));
+        assert_eq!(next_after(&set, 0x9000, 0x10000), Some(0xC000));
+        live_remove_from(&mut set, &mut starts, 10);
+        assert_eq!(next_after(&set, 0x9000, 0x10000), None);
+        live_remove_from(&mut set, &mut starts, 11);
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn forget_serializes_live_remove_with_staging_lock() {
+        let resource = 0xDEAD_0404usize;
+        let addr = 0x7200_4000usize;
+        let staging_guard = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = std::thread::spawn(move || {
+            forget(resource);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        live_add(resource, addr);
+        drop(staging_guard);
+        handle.join().expect("forget thread");
+        assert_eq!(
+            next_texture_after(addr - 0x1000, addr + 0x1000),
+            None,
+            "forget must not leave a stale entry in LIVE when racing with staging()"
+        );
     }
 }

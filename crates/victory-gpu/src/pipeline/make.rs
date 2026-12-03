@@ -305,6 +305,10 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
 }
 
 fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
+    if let Some(hash) = super::skipped_shader_in(shaders) {
+        tracing::info!(hash, "pipeline left out by VICTORY_SKIP_PIPELINES");
+        return Some("shader selected by VICTORY_SKIP_PIPELINES");
+    }
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }

@@ -7126,15 +7126,13 @@ impl Shadow {
             }
             return;
         }
+        let len = len.min(self.left(address));
+        let (from, to) = self.inside(address as usize, len as usize);
+        if self.quiet.should_skip(from, to) {
+            return;
+        }
         self.written.store(true, Ordering::Release);
         self.unfiltered();
-        let len = len.min(self.left(address));
-        if self.card.is_some() {
-            let (from, to) = self.inside(address as usize, len as usize);
-            if self.quiet.should_skip(from, to) {
-                return;
-            }
-        }
         if unified_stats() {
             unified_pieces(address, len, false, false, None);
         }
@@ -7219,11 +7217,9 @@ impl Shadow {
                 self.written.store(true, Ordering::Release);
                 self.unfiltered();
                 for (a, b) in ranges {
-                    if self.card.is_some() {
-                        let (from, to) = self.inside(a as usize, (b - a) as usize);
-                        if self.quiet.should_skip(from, to) {
-                            continue;
-                        }
+                    let (from, to) = self.inside(a as usize, (b - a) as usize);
+                    if self.quiet.should_skip(from, to) {
+                        continue;
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(a, b - a, pipeline);
@@ -7232,14 +7228,12 @@ impl Shadow {
             }
             return;
         }
+        let (from, to) = self.inside(address as usize, len as usize);
+        if self.quiet.should_skip(from, to) {
+            return;
+        }
         self.written.store(true, Ordering::Release);
         self.unfiltered();
-        if self.card.is_some() {
-            let (from, to) = self.inside(address as usize, len as usize);
-            if self.quiet.should_skip(from, to) {
-                return;
-            }
-        }
         #[cfg(feature = "diagnostics")]
         crate::host::wide_write(address, len, pipeline);
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -7252,9 +7246,6 @@ impl Shadow {
 
     /// Notes the result of comparing title-address `[from, to)` after GPU execution.
     pub(crate) fn note_quiet_compared_address(&self, from: usize, to: usize, changed_bytes: usize) {
-        if self.card.is_none() {
-            return;
-        }
         let (local_from, local_to) = self.inside(from, to.saturating_sub(from));
         self.quiet.note_compared(local_from, local_to, changed_bytes);
     }
@@ -10421,9 +10412,27 @@ fn found_window(address: u64, len: u64, counts: (u64, u64)) -> Option<Arc<Shadow
 
 /// `loose`, and a window it gives is remembered ([`quick_windows`]) at
 /// `counts`, which were read before the tables were looked at.
-fn loose_remembered(address: u64, len: u64, end: u64, any: bool, counts: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
-    let shadow = loose(address, end, len <= 1, any)?;
-    if let Some(counts) = counts.filter(|_| shadow.window) {
+fn loose_remembered(
+    address: u64,
+    len: u64,
+    end: u64,
+    any: bool,
+    stream: bool,
+    counts: Option<(u64, u64)>,
+) -> Option<Arc<Shadow>> {
+    let (end, unbounded, bounded) = if stream
+        && stream_bound()
+        && window() < WINDOW
+        && let Some(slen) = stream_len(address, reach(), |a, limit| {
+            crate::texture::next_texture_after(a as usize, limit as usize).map(|n| n as u64)
+        })
+    {
+        (address.checked_add(slen)?, slen <= 1, true)
+    } else {
+        (end, len <= 1, false)
+    };
+    let shadow = loose(address, end, unbounded, any)?;
+    if !bounded && let Some(counts) = counts.filter(|_| shadow.window) {
         FOUND_WINDOWS.with(|f| f.borrow_mut().put(address, len, counts, &shadow));
     }
     Some(shadow)
@@ -10506,6 +10515,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     // Out of the tables, by the key the ask that made each copy used; a copy the tables hold
     // under another key is removed by identity.
     {
+        let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = loose_taking();
         for shadow in &gone {
             let key = (shadow.start, shadow.len);
@@ -10555,7 +10565,53 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup(address, len, false, false)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_STREAM_BOUND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_WINDOW_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_STREAM_BOUND=0` disables (default on): bounds root SRV stream
+/// lookups at the next live texture in `crate::texture::next_texture_after`
+/// instead of spanning full cell/tail windows into adjacent textures
+/// (ported from `SandBar-developer/VIctory-SandBar` `e414204` via MiniVI PR #404, GPL-3.0).
+/// Only takes effect with a sub-cell grid (`VICTORY_WINDOW_KB` < 4096).
+fn stream_bound() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_STREAM_BOUND.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STREAM_BOUND").is_none_or(|v| v != "0"))
+}
+
+/// [`find`] for a root shader resource view at `address`, which carries no
+/// length: always checks registered title buffers (`BUFFERS`) with `len = 1`
+/// first, and only applies [`stream_len`] on the `loose` fallback when
+/// [`stream_bound`] and a sub-cell grid (`window() < WINDOW`) are active.
+pub(crate) fn find_stream(address: u64) -> Option<Arc<Shadow>> {
+    lookup(address, 1, false, true)
+}
+
+/// Bounded length for a stream lookup at `address`: reaches up to the next
+/// live texture `next(address, limit)` in `(address, cell_end + reach)` (at
+/// least 64 KiB, clamped not to pass `limit`), or `None` if no texture starts
+/// in that range.
+fn stream_len(
+    address: u64,
+    reach: u64,
+    next: impl Fn(u64, u64) -> Option<u64>,
+) -> Option<u64> {
+    let limit = (address & !(WINDOW - 1)).checked_add(WINDOW + reach)?;
+    let next = next(address, limit)?;
+    Some(
+        next.saturating_sub(address)
+            .max(64 << 10)
+            .min(limit - address),
+    )
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -10584,7 +10640,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() && !take_longer() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    lookup(address, len, true, false)
 }
 
 /// `VICTORY_WINDOW_TAKE=1`: on whole windows, a draw takes a longer window
@@ -10744,13 +10800,13 @@ enum BufferHit {
     Miss,
 }
 
-fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, any: bool, stream: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
     }
     // Read before either table is (a change since makes the answer old).
-    let counts = (quick && quick_windows()).then(table_counts);
+    let counts = (quick && quick_windows() && !(stream && stream_bound() && window() < WINDOW)).then(table_counts);
     if let Some(counts) = counts
         && let Some(shadow) = found_window(address, len, counts)
     {
@@ -10760,7 +10816,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         BufferHit::Found(shadow) => shadow,
         BufferHit::Miss => {
             let end = address.checked_add(len.max(1))?;
-            loose_remembered(address, len, end, any, counts)
+            loose_remembered(address, len, end, any, stream, counts)
         }
     }
 }
@@ -10925,6 +10981,10 @@ const WINDOW: u64 = 4 << 20;
 /// window counts has shown what the finer grids give; the same memory
 /// asked for with different ranges then lies in more than one window.
 fn window() -> u64 {
+    #[cfg(test)]
+    if let Some(w) = TEST_WINDOW_OVERRIDE.get() {
+        return w;
+    }
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
@@ -11343,6 +11403,11 @@ fn note_ask(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
     }
 }
 
+/// Serializes creation (and `in_place_let_go` invalidation) of loose windows so
+/// host allocations happen outside [`LOOSE`]'s write lock without duplicate work.
+/// Adapted from `SandBar-developer/VIctory-SandBar@d0132b2` (GPL-3.0).
+static MAKING: Mutex<()> = Mutex::new(());
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = named_window(address, end, unsized_ask, window(), reach());
@@ -11351,43 +11416,67 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if grow() {
         return grown(address, end, unsized_ask, &note);
     }
+    let use_tails = unsized_ask && tails();
+    let use_holder = any && (fine() || take_longer()) && !unsized_ask;
+    let pick = |map: &BTreeMap<(u64, u64), Arc<Shadow>>, count_taken: bool| {
+        if use_tails {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
+        } else if use_holder {
+            // The windows that begin in the ask's cell at or below the ask (one
+            // that begins in a cell below and reaches this far is passed over:
+            // the ask then makes its own).
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            let held = holder(there, address, end);
+            if count_taken
+                && !fine()
+                && let Some(held) = held
+                && held != named
+                && !map.contains_key(&named)
+            {
+                TAKEN[0].fetch_add(1, Ordering::Relaxed);
+                TAKEN[1].fetch_add(named.1, Ordering::Relaxed);
+            }
+            held.unwrap_or(named)
+        } else {
+            named
+        }
+    };
+    loose_in(&LOOSE, &MAKING, pick, note, made_window)
+}
+
+fn loose_in<F>(
+    map_lock: &'static crate::listcpu::ReadMostly<BTreeMap<(u64, u64), Arc<Shadow>>>,
+    making: &Mutex<()>,
+    pick: impl Fn(&BTreeMap<(u64, u64), Arc<Shadow>>, bool) -> (u64, u64),
+    note: impl Fn(&Shadow),
+    make: F,
+) -> Option<Arc<Shadow>>
+where
+    F: FnOnce(u64, u64) -> Option<Arc<Shadow>>,
+{
     // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
-        let map = LOOSE.read();
-        if let Some(shadow) = map.get(&named) {
+    {
+        let map = map_lock.read();
+        let key = pick(&map, true);
+        if let Some(shadow) = map.get(&key) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
-    let mut map = LOOSE.write();
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
-    } else if any && (fine() || take_longer()) && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        let held = holder(there, address, end);
-        if !fine()
-            && let Some(held) = held
-            && held != named
-            && !map.contains_key(&named)
-        {
-            TAKEN[0].fetch_add(1, Ordering::Relaxed);
-            TAKEN[1].fetch_add(named.1, Ordering::Relaxed);
+    let _making = making.lock().unwrap_or_else(|e| e.into_inner());
+    let (start, len) = {
+        let map = map_lock.read();
+        let key = pick(&map, false);
+        if let Some(shadow) = map.get(&key) {
+            note(shadow);
+            return Some(shadow.clone());
         }
-        held.unwrap_or(named)
-    } else {
-        named
+        key
     };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
-    }
-    let shadow = made_window(start, len)?;
+    let shadow = make(start, len)?;
     note(&shadow);
-    map.insert((start, len), shadow.clone());
+    map_lock.write().insert((start, len), shadow.clone());
     Some(shadow)
 }
 
@@ -13647,5 +13736,167 @@ mod card_staging_tests {
             );
             assert_eq!(wide.ranged[0].2.load(Ordering::Relaxed), 0);
         }
+    }
+
+    fn unbacked_plain_shadow(start: u64, data: *mut u8, len: u64, window: bool) -> Arc<Shadow> {
+        // SAFETY: dummy handle never called in CPU-only unit tests; leaked via `mem::forget`.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none(), data, 0, start, len);
+        shadow.window = window;
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    #[test]
+    fn non_carded_shadow_suppresses_quiet_gpu_writes_after_zero_change_compares_and_wakes() {
+        let mut host = vec![0u8; 2 * PAGE];
+        let start = 0x1_0000_0000u64;
+        let shadow = unbacked_plain_shadow(start, host.as_mut_ptr(), (2 * PAGE) as u64, false);
+        let addr = start as usize + 64;
+        let len = 4096usize;
+        let (from, to) = shadow.inside(addr, len);
+
+        assert!(!shadow.quiet.should_skip(from, to));
+        for _ in 0..crate::quiet::QUIET_AFTER {
+            shadow.note_quiet_compared_address(addr, addr + len, 0);
+        }
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..64 {
+                        let _ = shadow.quiet.should_skip(from, to);
+                    }
+                });
+            }
+        });
+        assert!(
+            shadow.quiet.should_skip(from, to),
+            "non-carded fallback shadow must quiet zero-change GPU write ranges"
+        );
+        shadow.note_quiet_compared_address(addr, addr + len, 4);
+        assert!(!shadow.quiet.should_skip(from, to));
+        for _ in 0..crate::quiet::QUIET_AFTER {
+            shadow.note_quiet_compared(from, to, 0);
+        }
+        assert!(shadow.quiet.should_skip(from, to));
+        shadow.note_quiet_compared(from, to, 1);
+        assert!(!shadow.quiet.should_skip(from, to));
+    }
+
+    #[test]
+    fn loose_in_shares_read_lock_on_hit_and_creates_once_outside_write_lock() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        static TEST_MAP: crate::listcpu::ReadMostly<BTreeMap<(u64, u64), Arc<Shadow>>> =
+            crate::listcpu::ReadMostly::new(BTreeMap::new(), || true, 2);
+        static TEST_MAKING: Mutex<()> = Mutex::new(());
+        let mut backing = vec![0u8; 0x1000];
+        let addr = 0xd_1200_0000u64;
+        let win = (addr, 0x1000u64);
+        let ptr_addr = backing.as_mut_ptr() as usize;
+        let make_calls = Arc::new(AtomicUsize::new(0));
+        let noted = Arc::new(AtomicUsize::new(0));
+
+        let barrier = Arc::new(Barrier::new(8));
+        let results: Vec<Arc<Shadow>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let barrier = barrier.clone();
+                let make_calls = make_calls.clone();
+                let noted = noted.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    loose_in(
+                        &TEST_MAP,
+                        &TEST_MAKING,
+                        |_, _| win,
+                        |_| {
+                            noted.fetch_add(1, Ordering::Relaxed);
+                        },
+                        |start, len| {
+                            make_calls.fetch_add(1, Ordering::SeqCst);
+                            let _probe_read = TEST_MAP.read();
+                            Some(unbacked_plain_shadow(start, ptr_addr as *mut u8, len, true))
+                        },
+                    )
+                    .expect("loose window")
+                }));
+            }
+            handles.into_iter().map(|h| h.join().expect("worker")).collect()
+        });
+        assert_eq!(make_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(noted.load(Ordering::Relaxed), 8);
+        for s in &results {
+            assert!(Arc::ptr_eq(s, &results[0]));
+        }
+
+        let held_read = TEST_MAP.read();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let hit = loose_in(
+                        &TEST_MAP,
+                        &TEST_MAKING,
+                        |_, _| win,
+                        |_| {},
+                        |_, _| panic!("must not recreate cached loose window"),
+                    )
+                    .expect("read-locked hit");
+                    assert!(Arc::ptr_eq(&hit, &results[0]));
+                })
+                .join()
+                .expect("concurrent reader");
+        });
+        drop(held_read);
+        TEST_MAP.write().clear();
+    }
+
+    #[test]
+    fn a_stream_reaches_to_the_next_texture() {
+        let reach = 0;
+        let at = 5 * WINDOW + 0x3000;
+        let limit = 6 * WINDOW + reach;
+        let next = |n: Option<u64>| move |a: u64, l: u64| {
+            assert_eq!((a, l), (at, limit));
+            n
+        };
+        assert_eq!(stream_len(at, reach, next(Some(at + 0x2_0000))), Some(0x2_0000));
+        assert_eq!(stream_len(at, reach, next(Some(at + 0x100))), Some(64 << 10));
+        assert_eq!(stream_len(at, reach, next(None)), None);
+        let near = 6 * WINDOW - 0x1000;
+        assert_eq!(stream_len(near, 0, |_, l| Some(l - 0x800)), Some(0x1000));
+        assert_eq!(stream_len(u64::MAX - 0x100, reach, |_, _| Some(u64::MAX)), None);
+    }
+
+    #[test]
+    fn find_stream_hits_registered_buffer_before_stream_bound_fallback() {
+        let start = 0x7100_0000u64;
+        let len = 0x1000u64;
+        let tex_start = (start + 0x2_0000) as usize;
+        let buf_resource = 0xBEEF_0404usize;
+        let tex_resource = 0xCAFE_0404usize;
+        let expected = unbacked_plain_shadow(start, std::ptr::null_mut(), len, false);
+        {
+            let mut state = buffers();
+            state.insert(buf_resource, start, len);
+            state
+                .map
+                .get_mut(&(start, buf_resource))
+                .expect("registered buffer entry")
+                .shadow = Some(expected.clone());
+        }
+        crate::texture::test_live_add(tex_resource, tex_start);
+        let prev_bound = TEST_STREAM_BOUND.replace(Some(true));
+        let prev_window = TEST_WINDOW_OVERRIDE.replace(Some(256 << 10));
+        let hit1 = find_stream(start + 0x100);
+        let hit2 = find_stream(start + 0x100);
+        TEST_WINDOW_OVERRIDE.set(prev_window);
+        TEST_STREAM_BOUND.set(prev_bound);
+        crate::texture::forget(tex_resource);
+        let _ = buffers().remove(buf_resource, start);
+        assert!(Arc::ptr_eq(&hit1.expect("first hit"), &expected));
+        assert!(Arc::ptr_eq(&hit2.expect("second hit"), &expected));
     }
 }

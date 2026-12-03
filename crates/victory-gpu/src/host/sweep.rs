@@ -119,6 +119,7 @@ fn sweep_once(now: u64) {
         if idle_reclaim() {
             crate::list::trim_idle(now);
         }
+        trim_preludes_on_pressure(false);
         trim_spare_uploads();
         trim_spare_chunks();
         crate::texback::sweep_read_backs();
