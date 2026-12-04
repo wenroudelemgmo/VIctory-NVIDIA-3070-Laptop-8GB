@@ -578,7 +578,7 @@ pub(crate) fn wants_view() -> bool {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=34, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
+#define RS "RootConstants(num32BitConstants=35, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -596,9 +596,16 @@ cbuffer Set : register(b0) {
     float floor_share;
     float mem_share; float mem_fade; float mem_dt; float mem_jump;
     float rx; float ry; float rz; float ux; float uy; float uz; float fx; float fy; float fz;
-    float cam_tx; float cam_ty; uint cam_ok;
+    float cam_tx; float cam_ty; uint cam_ok; uint stencil_ready;
 };
 Texture2D<float> depth : register(t0);
+#ifdef STENCIL
+Texture2D<uint2> scene_stencil : register(t1);
+bool interior_pixel(int2 p) {
+    int2 q = clamp(p, int2(0, 0), int2(width, height) - 1);
+    return (scene_stencil.Load(int3(q, 0)).g & 8u) != 0u;
+}
+#endif
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
 // light at each of the 25 places of a cell the keep reads (x; y: written).
@@ -611,6 +618,7 @@ Texture2D<float> depth : register(t0);
 #define AROUND (MEM + 4)
 #define TALLIED (MEM + 5)
 #define BINS (MEM + 16)
+#define INTERIOR (BINS + 256)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -619,6 +627,25 @@ RWStructuredBuffer<float> depths : register(u3);
 // Floor stats for host readback (`VICTORY_AMBIENT_FLOOR`).
 RWStructuredBuffer<uint> stats : register(u4);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// Fraction around a point from the stencil samples retained for this resolve.
+float interior_fraction(float2 uv) {
+    float2 grid = uv * float2(CX, CY) - 0.5;
+    int2 cell = int2(floor(grid));
+    float2 f = frac(grid);
+    float cover = 0.0;
+    [unroll]
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(cell + int2(k & 1, k >> 1), int2(0, 0), int2(CX - 1, CY - 1));
+        float w = (k & 1 ? f.x : 1.0 - f.x) * (k >> 1 ? f.y : 1.0 - f.y);
+        cover += w * cells[INTERIOR + uint(q.y * CX + q.x)].x;
+    }
+    return cover;
+}
+
+float interior_weight(float2 uv) {
+    return smoothstep(0.55, 0.85, interior_fraction(uv));
+}
 
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -846,8 +873,22 @@ void remember(uint t : SV_GroupIndex) {
 [numthreads(8, 4, 1)]
 void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
-    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+    float2 center = (float2(at.xy) + 0.5) * size / float2(CX, CY);
+    float3 p = seen(int2(center), size);
+    uint cell = at.y * CX + at.x;
+    cells[CELLS + 1 + cell] = float4(p, p.z * p.z);
+#ifdef STENCIL
+    float cover = 0.0;
+    [unroll]
+    for (int y = -1; y <= 1; y++) {
+        [unroll]
+        for (int x = -1; x <= 1; x++) {
+            int2 q = int2(center + float2(x, y) * size / float2(CX * 3, CY * 3));
+            cover += interior_pixel(q) ? (1.0 / 9.0) : 0.0;
+        }
+    }
+    cells[INTERIOR + cell] = float4(p.z < 900.0 ? cover : 0.0, 0, 0, 0);
+#endif
 }
 #endif
 
@@ -860,6 +901,10 @@ void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     bool valid = (at.x < PX && at.y < PY);
     float2 size = float2(width, height);
     float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0.0, 0.0, 1.0);
+#ifdef STENCIL
+    float interior = (valid && p.z < 900.0 && interior_pixel(int2((float2(at.xy) + 0.5) * size / float2(PX, PY))))
+        ? interior_weight((float2(at.xy) + 0.5) / float2(PX, PY)) : 0.0;
+#endif
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float r2_q = 0.25 * r2;
     float whole = 0;
@@ -868,6 +913,9 @@ void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     for (uint base = 0; base < CELLS; base += 128) {
         g_pos[gi] = cells[CELLS + 1 + base + gi];
         g_col[gi] = cells[base + gi];
+#ifdef STENCIL
+        g_col[gi].w = cells[INTERIOR + base + gi].x;
+#endif
         GroupMemoryBarrierWithGroupSync();
         if (valid) {
             [unroll(8)]
@@ -877,6 +925,10 @@ void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 float3 d = c.xyz - p;
                 float dd = dot(d, d);
                 float w = c.w / (dd + r2);
+#ifdef STENCIL
+                // Near a doorway the old estimate fades back in smoothly.
+                w *= lerp(1.0, lerp(0.05, 1.0, g_col[j].w), interior);
+#endif
                 float3 wdir = d * (w * rsqrt(dd + r2_q));
                 whole += w;
                 toward += wdir;
@@ -923,7 +975,8 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float3 c = bad ? finite_nonneg3(raw) : raw;
     float has = dot(c, LUMA);
     if (has > cap) {
-        scattered[at] = c * (cap / max(has, 1e-6));
+        float weight = stencil_ready ? interior_weight((float2(at.xy) + 0.5) / float2(w, h)) : 1.0;
+        scattered[at] = lerp(c, c * (cap / max(has, 1e-6)), weight);
     } else if (bad) {
         scattered[at] = c;
     }
@@ -980,7 +1033,8 @@ void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     float has = energy(c);
     if (has <= 0.0) return;
 
-    float2 g = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
+    float2 uv = (float2(at.xy) + 0.5) / float2(w, h);
+    float2 g = uv * float2(PX, PY) - 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
     float3 seen_there = 0;
@@ -994,7 +1048,7 @@ void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // Out of doors (open sky seen in the frame), any froxel column that sees
     // sky behind trees/foliage is open air, not a dark indoor room: do not let
     // shadowed tree silhouettes clamp sky froxels into 32x16 rectangular blocks.
-    float2 cg = (float2(at.xy) + 0.5) / float2(w, h) * float2(CX, CY) - 0.5;
+    float2 cg = uv * float2(CX, CY) - 0.5;
     int2 c0 = int2(round(cg));
     float sky_w = 0.0, tot_w = 0.0;
     for (int dy = -1; dy <= 1; dy++) {
@@ -1033,7 +1087,8 @@ void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             float3 room_tint = est * (target_luma / est_luma);
             clamped = lerp(clamped, room_tint, saturate(1.0 - scale));
         }
-        alpha_light[at] = clamped;
+        float weight = stencil_ready ? interior_weight(uv) : 1.0;
+        alpha_light[at] = lerp(c, clamped, weight);
     }
 }
 #endif
@@ -1117,6 +1172,10 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     found *= level;
     found = finite_nonneg3(found);
     float3 was = finite_nonneg3(reflected[at.xy]);
+    if (chroma_scrub != 0) {
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+    }
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -1262,9 +1321,20 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = remembered(found, all, n);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
-    if (floor_share > 0.0) found = max(found, cells[FLOOR].rgb * floor_share * saturate(cells[FLOOR].a) * level * open);
+    float close = saturate(cells[FLOOR].a);
+#ifdef STENCIL
+    if (floor_share > 0.0 && interior_pixel(p) && c.z < 14.0) {
+        float confidence = interior_weight((float2(p) + 0.5) / size);
+        // Keep the original floor on bright surfaces. Only extend the falloff
+        // in dark interiors and taper it to zero at the extended distance.
+        float dark = 1.0 - smoothstep(0.10, 0.28, max(dot(was, LUMA), dot(found, LUMA)));
+        float extended = 0.5 * (1.0 - smoothstep(7.0, 14.0, c.z));
+        close = max(close, confidence * dark * extended);
+    }
+#endif
+    if (floor_share > 0.0) found = max(found, cells[FLOOR].rgb * floor_share * close * level * open);
     if (floor_share > 0.0 && floor_least > 0.0)
-        found = max(found, float3(1.0, 0.98, 0.94) * floor_least * saturate(cells[FLOOR].a) * open);
+        found = max(found, float3(1.0, 0.98, 0.94) * floor_least * close * open);
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -1335,7 +1405,7 @@ void raise(uint3 at : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID) {
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
 /// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 34;
+const WORDS: usize = 35;
 const MOST: usize = 9;
 /// Air, alpha, or reflection parameter, or the distance knee for `mean`.
 const ROLE_PARAMETER: usize = 10;
@@ -1343,7 +1413,7 @@ const LEAST: usize = 13;
 
 /// Bytes of the cells' buffer, points' buffer, and kept-depth buffer.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1 + 16 + 256) * 16;
+const CELL_BYTES: u64 = (3 * CELLS + 1 + 25 * CELLS + 1 + 16 + 256) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 /// Kept depth buffer: one float per texel up to 2560x1440.
 const DEPTH_BYTES: u64 = 2560 * 1440 * 4;
@@ -1356,6 +1426,7 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
+    stencil: Option<[ID3D12PipelineState; 3]>,
     keep_depth: ID3D12PipelineState,
     air: ID3D12PipelineState,
     alpha: ID3D12PipelineState,
@@ -1425,6 +1496,11 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
+    let stencil = (|| -> windows::core::Result<_> {
+        Ok([pipeline("PLACE\n#define STENCIL", s!("place"))?,
+            pipeline("GATHER\n#define STENCIL", s!("gather"))?,
+            pipeline("RAISE\n#define STENCIL", s!("raise"))?])
+    })().inspect_err(|e| tracing::warn!(error = %e, "no stencil-aware ambient passes")).ok();
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -1434,6 +1510,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         place,
         gather,
         raise,
+        stencil,
         keep_depth,
         air,
         alpha,
@@ -1663,6 +1740,8 @@ pub(crate) struct Views {
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Optional scene stencil plane (`Texture2D<uint2>`) matching `depth_size`.
+    pub(crate) stencil: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -1863,6 +1942,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
         *to = v.to_bits();
     }
+    words[12] = u32::from(chroma_scrub());
     let l = &list.list;
     // SAFETY: an open list with the heap of the view set; the title's program
     // has just written the image through this view, so its texture is in the
@@ -2034,6 +2114,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     } else {
         false
     };
+    static STENCIL_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let stencil = views.stencil.zip(pass.stencil.as_ref())
+        .filter(|_| role == Role::Resolve && constant == 0.0);
+    if role == Role::Resolve && stencil.is_none() {
+        STENCIL_FRAME.store(u64::MAX, Ordering::Release);
+    }
+    words[34] = u32::from(STENCIL_FRAME.load(Ordering::Acquire) == frame);
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -2058,7 +2145,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
-        let depth_key = views.depth.ptr ^ (u64::from(kept) << 63);
+        if let Some((handle, _)) = stencil {
+            l.SetComputeRootDescriptorTable(7, handle);
+        }
+        let depth_key = views.depth.ptr ^ (u64::from(kept) << 63) ^ (u64::from(stencil.is_some()) << 62);
         let need_gather = || {
             let gathered = GATHERED_FRAME.load(Ordering::Acquire);
             gathered == u64::MAX
@@ -2067,8 +2157,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 || GATHERED_DEPTH_PTR.load(Ordering::Relaxed) != depth_key
         };
         let gather = || {
-            run_scoped(&pass.place, 8, 9, 1, &pass.cells);
-            run_scoped(&pass.gather, 10, 12, 1, &pass.points);
+            let (place, gather) = stencil.map_or((&pass.place, &pass.gather), |(_, pso)| (&pso[0], &pso[1]));
+            run_scoped(place, 8, 9, 1, &pass.cells);
+            run_scoped(gather, 10, 12, 1, &pass.points);
+            STENCIL_FRAME.store(if stencil.is_some() { frame } else { u64::MAX }, Ordering::Release);
             GATHERED_DEPTH_SIZE.store(size_word, Ordering::Relaxed);
             GATHERED_DEPTH_PTR.store(depth_key, Ordering::Relaxed);
             GATHERED_FRAME.store(frame, Ordering::Release);
@@ -2100,7 +2192,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if constant == 0.0 && need_gather() {
                     gather();
                 }
-                run_global(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                let raise = stencil.map_or(&pass.raise, |(_, pso)| &pso[2]);
+                run_global(raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 if u64::from(views.depth_size[0]) * u64::from(views.depth_size[1]) * 4 <= DEPTH_BYTES {
                     run_scoped(
                         &pass.keep_depth,
@@ -2160,6 +2253,10 @@ mod tests {
             ("GATHER", s!("gather")),
             ("RAISE", s!("raise")),
             ("RAISE", s!("keep_depth")),
+            ("PLACE\n#define STENCIL", s!("place")),
+            ("GATHER\n#define STENCIL", s!("gather")),
+            ("RAISE\n#define STENCIL", s!("raise")),
+            ("ALPHA", s!("bound_alpha")),
             ("AIR", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
             ("GUARD_REFLECT", s!("guard_reflect")),
@@ -2408,6 +2505,25 @@ mod tests {
         assert!(gathered_points_fresh(41, 42));
         assert!(!gathered_points_fresh(40, 42));
         assert!(!gathered_points_fresh(43, 42));
+    }
+
+    #[test]
+    fn stencil_aware_floor_extends_only_confident_dark_interiors() {
+        let smoothstep = |lo: f32, hi: f32, v: f32| {
+            let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let boost = |bit: bool, fraction, distance, luma| {
+            if !bit { return 0.0; }
+            smoothstep(0.55, 0.85, fraction) * (1.0 - smoothstep(0.10, 0.28, luma))
+                * 0.5 * (1.0 - smoothstep(7.0, 14.0, distance))
+        };
+        assert!(boost(true, 0.9, 8.7, 0.08) > boost(true, 0.9, 11.4, 0.08));
+        assert!(boost(true, 0.9, 11.4, 0.08) > 0.0);
+        assert_eq!(boost(false, 1.0, 8.7, 0.08), 0.0);
+        assert_eq!(boost(true, 0.4, 8.7, 0.08), 0.0);
+        assert_eq!(boost(true, 1.0, 8.7, 0.30), 0.0);
+        assert_eq!(boost(true, 1.0, 14.0, 0.08), 0.0);
     }
 
     #[test]

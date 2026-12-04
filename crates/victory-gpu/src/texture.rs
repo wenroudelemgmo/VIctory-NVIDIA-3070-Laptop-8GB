@@ -46,6 +46,7 @@ struct CpuStaging {
     data: *mut u8,
     bytes: u64,
     populated: std::sync::atomic::AtomicBool,
+    stream_write: std::sync::atomic::AtomicU64,
 }
 
 // SAFETY: the mapping belongs to the resource, and refreshes serialize their
@@ -1585,7 +1586,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // buffer, and the copy goes on the list's prelude ([`PreludeUpload`]).
     // (`VICTORY_THIN_UPLOAD_ORDER` takes this path too so uploads a texture pass
     // records can be claimed by the next submission ahead of lists that read them.)
-    if (prelude_uploads() || hoist::on()) && !baking {
+    if (prelude_uploads() || hoist::on() || (picking.is_some() && crate::ds_hold::coming_waits())) && !baking {
         if no_wait() && fill_unlocked() {
             let there = match picking {
                 Some(there) if there != u64::MAX => there,
@@ -1625,8 +1626,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.expected.store(there, Relaxed);
     }
     let Some(cpu) = staging.pin_direct() else {
+        UPLOAD_STAGED.set(false);
+        crate::descriptor::host::retry_upload(staging.memory as u64);
         return;
     };
+    let staged_write = cpu.cpu.stream_write.load(Relaxed);
     record_upload(list, resource, texture, &staging, staging.copy_source(&cpu.cpu), staging.copy_base(&cpu.cpu));
     list.hold(Box::new(cpu));
     // On the card's way: the list's prelude detiles the staging buffer into
@@ -1641,6 +1645,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let staging = staging.clone();
         let sent_copy = copy.clone();
         list.defer_host(move || {
+            if staging.streaming_raced(staged_write) {
+                staging.retry_streaming();
+                return;
+            }
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
             sent_copy.note_sent();
@@ -1662,13 +1670,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // memory, which the card drops).
     let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
     let Some(on_demand) = on_demand else {
-        // Once per submission however many of its lists sample the texture.
-        list.defer_texture(staging);
-        // Then what the list's copy puts in the host copy is known.
+        // The list retains the exact populated buffer it recorded.
         list.defer_host(move || noted.note_held());
         return;
     };
-    list.defer_texture(staging.clone());
     list.defer_host(move || {
         let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
         staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
@@ -1802,6 +1807,23 @@ impl PreludeUpload {
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
+        Some((cpu, first_upload))
+    }
+
+    /// Validate the frozen source again at the publication point of both
+    /// normal and hoisted preludes, before the descriptor's fence is stamped.
+    pub(crate) fn publish_for_submission(&self, cpu: &StagedCpu, first_upload: bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.staging.streaming_raced(cpu.0.stream_write.load(Relaxed)) {
+            if first_upload {
+                self.staging.uploaded.store(false, Relaxed);
+            }
+            self.staging.retry_streaming();
+            return false;
+        }
+        if keep_gpu_written() && prelude_recheck() && is_host_written(self.resource) {
+            return false;
+        }
         self.copy.note_sent();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
@@ -1816,7 +1838,7 @@ impl PreludeUpload {
         // noted.
         match &self.on_demand {
             Some(on_demand) => {
-                let waiting = on_demand.uploaded(self.staging.detiled.load(Relaxed), self.staging.memory as u64);
+                let waiting = on_demand.uploaded(cpu.1, self.staging.memory as u64);
                 self.staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
                 // A texture picked by index has no staging buffer after this
                 // upload: its slots are made due again by the texture pass.
@@ -1830,7 +1852,7 @@ impl PreludeUpload {
             }
         }
         crate::host::retire((cpu.clone(), self.staging.clone(), self.copy.clone()));
-        Some((cpu, first_upload))
+        true
     }
 
     pub(crate) fn record_detile_with(&self, list: &ID3D12GraphicsCommandList, submission: u64, cpu: &StagedCpu) -> bool {
@@ -2512,13 +2534,20 @@ impl Staging {
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
+        let _ = self.refresh_noted_short();
+    }
+
+    /// Like [`Staging::refresh`], returning `true` when the refresh already
+    /// queued a [`crate::descriptor::host::read_short`] retry.
+    pub(crate) fn refresh_noted_short(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
-        let read = self.refresh_now();
+        let (read, short_noted) = self.refresh_now();
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        short_noted
     }
 
     fn movie_plane(&self) -> bool {
@@ -2586,19 +2615,58 @@ impl Staging {
         })
     }
 
-    /// Returns the bytes of title memory read.
-    fn refresh_now(&self) -> usize {
-        let whole = std::time::Instant::now();
-        let read = self.refresh_timed();
-        REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-        read
+    pub(crate) fn streaming_raced(&self, before: u64) -> bool {
+        crate::ds_hold::coming_waits() && crate::ds_hold::active_or_raced_since(
+            self.memory as usize, (self.memory as usize).saturating_add(self.read), before,
+        )
     }
 
-    fn refresh_timed(&self) -> usize {
-        let size = self.read;
+    fn retry_streaming(&self) {
+        crate::ds_hold::RACES_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
+        crate::descriptor::host::retry_upload(self.memory as u64);
+    }
+
+    /// Holds the staging state across the read and validates the streaming
+    /// sequence before a consumer can claim the filled bytes.
+    fn refresh_now(&self) -> (usize, bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let whole = std::time::Instant::now();
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
-        let last = &mut *last;
+        let before = crate::ds_hold::write_seq();
+        let reset = |last: &mut Last| {
+            last.asked = 0;
+            last.hash = None;
+            last.partial = None;
+        };
+        let cpu = || self.cpu.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = crate::ds_hold::coming_waits()
+            && crate::ds_hold::active(start, start.saturating_add(self.read));
+        if pending || cpu().as_ref().is_some_and(|cpu| self.streaming_raced(cpu.stream_write.load(Relaxed))) {
+            reset(&mut last);
+        }
+        let read = if pending { 0 } else { self.refresh_timed(&mut last) };
+        let raced = pending || self.streaming_raced(before);
+        if raced {
+            reset(&mut last);
+            if let Some(cpu) = cpu().as_ref() {
+                cpu.populated.store(false, Relaxed);
+            }
+        } else if let Some(cpu) = cpu().as_ref() {
+            cpu.stream_write.store(before, Relaxed);
+        }
+        drop(last);
+        if raced {
+            self.retry_streaming();
+        }
+        REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, Relaxed);
+        (read, raced)
+    }
+
+    fn refresh_timed(&self, last: &mut Last) -> usize {
+        let size = self.read;
+        let start = self.memory as usize;
         use std::sync::atomic::Ordering::{Acquire, Relaxed};
         let missing = self.cpu.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
             .map_or_else(|| self.dirty.load(Acquire), |cpu| !cpu.populated.load(Relaxed));
@@ -2993,19 +3061,25 @@ impl Staging {
         Some(CpuStaging {
             _piece: piece, buffer, base, data, bytes: self.bytes,
             populated: std::sync::atomic::AtomicBool::new(false),
+            stream_write: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
     /// Direct lists record the eventual copy source before the refresh, and
     /// keep the allocation with their refresh state as in the original path.
     fn pin_direct(self: &Arc<Self>) -> Option<DirectCpu> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.refresh();
         let _last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let mut slot = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_none() {
-            *slot = Some(Arc::new(self.allocate_cpu()?));
-            self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        let slot = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
+        let cpu = slot.as_ref().filter(|cpu| cpu.populated.load(Relaxed))?;
+        if self.streaming_raced(cpu.stream_write.load(Relaxed)) {
+            drop(slot);
+            drop(_last);
+            self.retry_streaming();
+            return None;
         }
-        Some(DirectCpu { staging: self.clone(), cpu: slot.as_ref()?.clone() })
+        Some(DirectCpu { staging: self.clone(), cpu: cpu.clone() })
     }
 
     /// Freeze the bytes seen by this upload. Subsequent refreshes allocate a
@@ -3015,6 +3089,12 @@ impl Staging {
         let _last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let mut slot = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
         let filled = slot.as_ref().filter(|cpu| cpu.populated.load(Relaxed))?;
+        if self.streaming_raced(filled.stream_write.load(Relaxed)) {
+            drop(slot);
+            drop(_last);
+            self.retry_streaming();
+            return None;
+        }
         if self.uploaded.load(Relaxed) && !self.dirty.load(Relaxed) {
             return None;
         }
@@ -3023,6 +3103,7 @@ impl Staging {
             // SAFETY: two disjoint staging allocations of the same size, with no
             // refresh touching these bytes while last and cpu are held.
             unsafe { std::ptr::copy_nonoverlapping(filled.data, snapshot.data, self.bytes as usize) };
+            snapshot.stream_write.store(filled.stream_write.load(Relaxed), Relaxed);
             snapshot.populated.store(true, Relaxed);
             Arc::new(snapshot)
         } else {
@@ -3036,7 +3117,9 @@ impl Staging {
         let _last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let mut slot = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|cpu| {
-            Arc::strong_count(cpu) == 1 && cpu.populated.load(std::sync::atomic::Ordering::Relaxed)
+            Arc::strong_count(cpu) == 1
+                && cpu.populated.load(std::sync::atomic::Ordering::Relaxed)
+                && !self.streaming_raced(cpu.stream_write.load(std::sync::atomic::Ordering::Relaxed))
         })
         {
             slot.take()
@@ -3072,8 +3155,15 @@ impl Staging {
     fn detile(&self, last: &mut Last, tiled: &[u8]) {
         use std::sync::atomic::Ordering::Relaxed;
         let mut slot = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_none() {
-            *slot = self.allocate_cpu().map(Arc::new);
+        if slot.as_ref().is_none_or(|cpu| Arc::strong_count(cpu) > 1) {
+            let Some(cpu) = self.allocate_cpu() else {
+                *slot = None;
+                last.asked = 0;
+                last.hash = None;
+                last.partial = None;
+                return;
+            };
+            *slot = Some(Arc::new(cpu));
         }
         let Some(cpu) = slot.as_ref() else {
             last.asked = 0;

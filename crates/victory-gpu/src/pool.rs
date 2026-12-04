@@ -1075,14 +1075,6 @@ pub(crate) fn fits_free(len: u64) -> bool {
     len <= ALIGN && small_placement() && small_apart() && fits_free_in(&SMALL, len, SMALL_ALIGN)
 }
 
-/// The widest free range of the texture blocks now (both pools): a texture no
-/// wider is placed without a new block. Unlike [`texture_room`], pieces that
-/// rest are not in it, nor is free space split into ranges too small to use.
-pub(crate) fn texture_widest_free() -> u64 {
-    let widest = |p: &Pool<_>| p.blocks.iter().flatten().filter(|b| b.draining_since.is_none()).flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
-    widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
-}
-
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn memory() -> [u64; 2] {
@@ -1219,11 +1211,21 @@ impl StagingGrowth {
         &mut self,
         bytes: u64,
         now: u64,
+        make: impl FnMut(u64) -> windows::core::Result<T>,
+    ) -> Result<(T, u64), (u64, windows::core::Error)> {
+        self.make_from(bytes, now, staging_block_bytes(), make)
+    }
+
+    fn make_from<T>(
+        &mut self,
+        bytes: u64,
+        now: u64,
+        base: u64,
         mut make: impl FnMut(u64) -> windows::core::Result<T>,
     ) -> Result<(T, u64), (u64, windows::core::Error)> {
         let minimum = bytes.next_multiple_of(64 << 10);
         let mut size = if now >= self.retry_full_at {
-            staging_block_bytes().max(minimum)
+            base.max(minimum)
         } else if self.preferred >= minimum {
             self.preferred
         } else {
@@ -1363,6 +1365,14 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     }
 }
 
+fn small_wanted(value: &str, discrete_nvidia: bool) -> bool {
+    match value.trim() {
+        "" | "auto" => discrete_nvidia,
+        "0" => false,
+        _ => true,
+    }
+}
+
 /// Whether textures of 64 KiB and less are placed at multiples of 4 KiB in
 /// their block, where the host allows it (as before; `VICTORY_POOL_SMALL=0`:
 /// at multiples of 64 KiB, as every other texture).
@@ -1388,14 +1398,17 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 fn small_placement() -> bool {
     // `VICTORY_HOT_AB` file: new placements only (each piece keeps the alignment it was made with).
     if let Some(v) = crate::hot::over("VICTORY_POOL_SMALL") {
-        return v != "0";
+        return small_wanted(&v, crate::host::made_host().is_some_and(|host| host.discrete_nvidia()));
     }
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let set = std::env::var("VICTORY_POOL_SMALL").unwrap_or_default();
+        small_wanted(&set, crate::host::made_host().is_some_and(|host| host.discrete_nvidia()))
+    })
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
@@ -1789,7 +1802,7 @@ pub(crate) fn local_growth(bytes: u64, committed: bool) -> Option<LocalGrowth> {
     let memory = crate::host::made_host().and_then(|h| h.video_memory());
     if let Some([budget, used, ..]) = memory
         && !growth_fits(
-            crate::resource::pool_gate_ceiling(budget),
+            crate::resource::local_growth_ceiling(budget),
             used,
             bytes,
             crate::shadow::card_room_kept(),
@@ -1831,6 +1844,7 @@ fn log_local_growth() {
 /// Result of trying the texture pools before a committed allocation.
 pub(crate) enum Pooled {
     Made(ID3D12Resource),
+    StaticLimit,
     /// Both placements are at their bounds. Leave the texture due for retry.
     Deferred,
     Unpooled,
@@ -1841,7 +1855,7 @@ impl Pooled {
     fn into_option(self) -> Option<ID3D12Resource> {
         match self {
             Self::Made(texture) => Some(texture),
-            Self::Deferred | Self::Unpooled => None,
+            Self::StaticLimit | Self::Deferred | Self::Unpooled => None,
         }
     }
 }
@@ -1901,6 +1915,68 @@ fn make_texture_heap(device: &ID3D12Device, size: u64, parked: bool, bounded: bo
     Some(heap)
 }
 
+/// Queries the requested texture layout once using the same rules for
+/// admission and placement. Only a driver-confirmed 4 KiB result enters SMALL.
+pub(crate) fn texture_allocation(
+    device: &ID3D12Device,
+    mut desc: D3D12_RESOURCE_DESC,
+    pooled: bool,
+) -> Option<(D3D12_RESOURCE_DESC, D3D12_RESOURCE_ALLOCATION_INFO)> {
+    if pooled && small_placement() && desc.SampleDesc.Count <= 1 {
+        desc.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+        // SAFETY: read-only query on a valid resource description.
+        let small = unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
+        if small.Alignment == desc.Alignment && small.SizeInBytes != 0 && small.SizeInBytes != u64::MAX {
+            return Some((desc, small));
+        }
+    }
+    desc.Alignment = 0;
+    // SAFETY: the default alignment is valid for this description.
+    let info = unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
+    (info.SizeInBytes != 0 && info.SizeInBytes != u64::MAX).then_some((desc, info))
+}
+
+pub(crate) struct TextureRequest {
+    pub(crate) bytes: u64,
+    pub(crate) growth: u64,
+    pub(crate) fits: bool,
+}
+
+pub(crate) fn request(
+    device: &ID3D12Device,
+    desc: D3D12_RESOURCE_DESC,
+    eligible: bool,
+) -> Option<TextureRequest> {
+    let pooled = eligible && on();
+    let (_, info) = texture_allocation(device, desc, pooled)?;
+    let bytes = info.SizeInBytes;
+    let align = info.Alignment.max(1);
+    let can_place = pooled && bytes <= texture_block();
+    let fits = can_place && {
+        let (pool, _) = pool_for(align, small_apart());
+        let mut pool = lock(pool);
+        pool.rested(now());
+        fitting_piece(&pool, bytes, align, Ripe::now())
+    };
+    let growth = if can_place && !fits && info.Alignment < u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
+        let (_, committed) = texture_allocation(device, desc, false)?;
+        texture_block().min(committed.SizeInBytes)
+    } else {
+        bytes
+    };
+    Some(TextureRequest { bytes, growth, fits })
+}
+
+fn fitting_piece<B: Clone>(pool: &Pool<B>, len: u64, align: u64, ripe: Ripe) -> bool {
+    pool.blocks.iter().flatten().any(|block| {
+        block.draining_since.is_none()
+            && (ripe.is(block) || ripe.ahead > 0)
+            && block.free.0.iter().any(|(&start, &size)| {
+                start.next_multiple_of(align).saturating_add(len) <= start.saturating_add(size)
+            })
+    })
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block.
 ///
 /// # Safety
@@ -1913,21 +1989,10 @@ pub(crate) unsafe fn texture(
     if !on() {
         return Pooled::Unpooled;
     }
-    // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
-    // each otherwise.
-    // SAFETY: the caller's description.
-    let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
-        d.Alignment = 0;
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    }
-    if info.SizeInBytes == u64::MAX || info.SizeInBytes == 0 {
+    // SAFETY: the caller supplies a valid resource description.
+    let Some((d, info)) = texture_allocation(device, unsafe { *desc }, true) else {
         return Pooled::Unpooled;
-    }
+    };
     // For the census ([`stats_on`]): what its piece would be at multiples of
     // 4 KiB, if it does not lie at those and the host would have it there.
     let small = if stats_on() && info.Alignment > u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
@@ -1941,6 +2006,9 @@ pub(crate) unsafe fn texture(
         0
     };
     let (len, align) = (info.SizeInBytes, info.Alignment.max(1));
+    if !crate::resource::texture_budget_allows_allocation(len) {
+        return Pooled::StaticLimit;
+    }
     let (card, is_small) = pool_for(align, small_apart());
     let block = texture_block();
     {
@@ -2172,6 +2240,20 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_small_auto_and_matching_alignment() {
+        assert!(small_wanted("auto", true));
+        assert!(!small_wanted("auto", false));
+        assert!(!small_wanted("0", true));
+        assert!(small_wanted("1", false));
+        let mut pool = Pool::new(0);
+        pool.block = 64 << 10;
+        pool.add((), 64 << 10, 0);
+        assert!(matches!(pool.cut(4096, 4096, 0, Ripe::ALL), Some(Some(_))));
+        assert!(fitting_piece(&pool, 4096, 4096, Ripe::ALL));
+        assert!(!fitting_piece(&pool, 4096, 64 << 10, Ripe::ALL));
+    }
 
     #[test]
     fn pool_gate_checks_growth_without_denial_of_an_existing_piece() {
@@ -2662,7 +2744,7 @@ mod tests {
         let mut pool = Pool::new(0);
         let mut growth = StagingGrowth { preferred: BLOCK, retry_full_at: 0 };
         let (first, size, _) = pool.take_sized(8 * mib, 512, 0, Ripe::ALL, || {
-            growth.make(8 * mib, 0, |size| {
+            growth.make_from(8 * mib, 0, BLOCK, |size| {
                 attempts.push(size);
                 if size > 16 * mib { Err(E_OUTOFMEMORY.into()) } else { Ok(size) }
             }).ok()
@@ -2680,8 +2762,8 @@ mod tests {
         pool.reclaim(REST, 0, true);
         assert_eq!(pool.blocks(), 0);
         assert_eq!(pool.free_bytes, 0);
-        assert_eq!(growth.make(8 * mib, 100, Ok).unwrap().1, 16 * mib);
-        assert_eq!(growth.make(8 * mib, 500, Ok).unwrap().1, BLOCK);
+        assert_eq!(growth.make_from(8 * mib, 100, BLOCK, Ok).unwrap().1, 16 * mib);
+        assert_eq!(growth.make_from(8 * mib, 500, BLOCK, Ok).unwrap().1, BLOCK);
     }
 
     #[test]
@@ -2691,7 +2773,7 @@ mod tests {
         let mib = 1 << 20;
         let mut attempts = Vec::new();
         let mut growth = StagingGrowth { preferred: BLOCK, retry_full_at: 0 };
-        let (size, error) = growth.make::<()>(17 * mib, 0, |size| {
+        let (size, error) = growth.make_from::<()>(17 * mib, 0, BLOCK, |size| {
             attempts.push(size);
             Err(E_OUTOFMEMORY.into())
         }).unwrap_err();
@@ -2699,7 +2781,7 @@ mod tests {
         assert_eq!(attempts, [64 * mib, 32 * mib, 17 * mib]);
 
         attempts.clear();
-        let (size, error) = growth.make::<()>(mib, 0, |size| {
+        let (size, error) = growth.make_from::<()>(mib, 0, BLOCK, |size| {
             attempts.push(size);
             Err(E_INVALIDARG.into())
         }).unwrap_err();

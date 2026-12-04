@@ -1334,7 +1334,7 @@ mod host {
         LOAD_LIBRARY_SEARCH_USER_DIRS, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
         GetModuleHandleExA, GetModuleHandleExW,
     };
-    use windows_sys::Win32::System::Threading::{ExitProcess, TerminateProcess};
+    use windows_sys::Win32::System::Threading::TerminateProcess;
 
     /// Search-path flags that widen resolution beyond `System32` or conflict
     /// with `LOAD_LIBRARY_SEARCH_SYSTEM32`.
@@ -1440,7 +1440,7 @@ mod host {
 
     pub(super) fn exit_process(code: u32) -> ! {
         // SAFETY: see above; ends this process.
-        unsafe { ExitProcess(code) }
+        victory_gpu::exit_clean(code)
     }
 
     pub(super) fn abort() -> ! {

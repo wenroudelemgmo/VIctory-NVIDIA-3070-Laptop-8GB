@@ -196,6 +196,7 @@ enum Then {
 pub(crate) struct Job {
     staging: Arc<Staging>,
     resource: usize,
+    stream_write: std::sync::atomic::AtomicU64,
     recorded: std::sync::atomic::AtomicBool,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
@@ -351,6 +352,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let job = Arc::new(Job {
         staging,
         resource: resource as usize,
+        stream_write: std::sync::atomic::AtomicU64::new(0),
         recorded: std::sync::atomic::AtomicBool::new(false),
         copy,
         asked: std::time::Instant::now(),
@@ -548,8 +550,12 @@ impl Worker {
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
-            uploads.retain(|(job, _)| !super::keep_gpu_written() || !super::host_wrote(job.resource));
+            uploads.retain(|(job, cpu)| {
+                (!super::keep_gpu_written() || !super::host_wrote(job.resource))
+                    && !job.staging.streaming_raced(cpu.stream_write.load(Relaxed))
+            });
             for (job, cpu) in &uploads {
+                job.stream_write.store(cpu.stream_write.load(Relaxed), Relaxed);
                 job.record(&self.list, cpu);
                 job.recorded.store(true, Release);
             }
@@ -621,7 +627,11 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
     let mut flipped = false;
     for job in &jobs {
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
-        if ok && job.recorded.load(Acquire) {
+        let ready = ok && job.recorded.load(Acquire)
+            && (!super::keep_gpu_written() || !super::host_wrote(job.resource))
+            && !job.staging.streaming_raced(job.stream_write.load(Relaxed));
+        job.recorded.store(ready, Release);
+        if ready {
             flipped = true;
             job.staging.uploaded.store(true, Relaxed);
             job.staging.dirty.store(false, Relaxed);
@@ -636,6 +646,7 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
             job.staging.dirty.store(true, Relaxed);
             // Fall back to the direct queue and keep the waiting descriptor.
             job.copy.ahead.store(LISTED, Release);
+            crate::descriptor::host::retry_upload(job.staging.memory as u64);
             *job.then.lock().unwrap_or_else(|e| e.into_inner()) = Then::Failed;
         }
     }

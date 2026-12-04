@@ -4665,7 +4665,11 @@ impl State {
         }
         let _in_pass = InPass(crate::descriptor::IN_TEXTURE_PASS.replace(true));
         let entered = std::time::Instant::now();
-        let mut memory = crate::host::host().and_then(|h| h.video_memory());
+        let video_memory = || {
+            let sample = crate::host::host().and_then(|h| h.video_memory_with_raw_budget());
+            (sample.map(|(memory, _)| memory), sample.map(|([_, used, ..], raw)| (raw, used)))
+        };
+        let (mut memory, mut raw_local) = video_memory();
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
         static PER_FRAME_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -4698,7 +4702,7 @@ impl State {
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
         let park = crate::pool::park_on();
-        if !room {
+        if !room || raw_local.is_some_and(|(budget, used)| budget != 0 && used >= budget / 100 * 88) {
             request_idle_reclaim();
         }
         // Bytes uploaded by this pass since the card was last asked
@@ -4721,12 +4725,11 @@ impl State {
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let pressured = crate::residency::pressured();
         let vram_budget = memory.map(|[budget, ..]| budget);
-        // With `VICTORY_DUE_INDEX=1` and `VICTORY_TEXSPK_PASS_MS` set, skip the
+        // With a shared frame cap, skip the
         // queue prep and due snapshot when this frame's pass time ceiling is
         // already spent (even under catch-up scaling), while still flipping
         // views whose uploads finished.
-        if crate::descriptor::host::due_index()
-            && frame_pass
+        if frame_pass
             && let Some(cap) = texspk_pass_ms()
             && PASS_FRAME.load(Ordering::Relaxed) == frame
         {
@@ -4742,8 +4745,12 @@ impl State {
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
-            if room {
+            let reuse = fill_free_pieces() && raw_local.is_some_and(|(budget, used)| used < budget)
+                && crate::pool::texture_room() >= (64 << 10);
+            if room || reuse {
                 host.texture_slots_room(frame);
+            }
+            if room {
                 // And the textures made small for want of room get their
                 // levels, a part each pass (their copies are made at the
                 // next pass; the queue asks for room every 32 MiB).
@@ -4783,6 +4790,13 @@ impl State {
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+        if frame_pass && texspk_pass_ms().is_some() && known.iter().any(Option::is_some) {
+            let mut ordered: Vec<_> = due.into_iter().zip(known).collect();
+            // The bounded queue already orders sampled slots first. Preserve
+            // that order, then put waiting uploads before speculative rechecks.
+            ordered.sort_by_key(|(_, known)| known.is_some());
+            (due, known) = ordered.into_iter().unzip();
+        }
         if due.is_empty() {
             drop(hoisting.take());
         }
@@ -4873,6 +4887,11 @@ impl State {
         // A frame's runs of the pass (its own and the early ones, not those
         // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
         // ([`texspk_pass_ms`]).
+        let span = if frame_pass {
+            span.min(std::time::Duration::from_millis(heap_textures_piece_ms()))
+        } else {
+            span
+        };
         let span = match texspk_pass_ms() {
             Some(cap) if frame_pass => {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
@@ -4895,7 +4914,7 @@ impl State {
         if sync.is_none() {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
-        let mut served = true;
+        let mut served = on_time < 4096;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH), rechecks: Vec::new() };
         let mut claim_cache: std::collections::VecDeque<(usize, Option<crate::descriptor::host::TextureRecheck<'_>>)> =
             std::collections::VecDeque::new();
@@ -4908,7 +4927,11 @@ impl State {
             };
             let (index, write) = due[pos];
             let knew = known[pos];
-            let at_time = began.elapsed() > span;
+            let elapsed = if frame_pass { entered.elapsed() } else { began.elapsed() };
+            // A first-consumer upload gets one turn even if preparing this
+            // slice spent its time. Rechecks still obey the soft time cap.
+            let urgent = frame_pass && pos == 0 && knew.is_none();
+            let at_time = elapsed > span && !urgent;
             if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
                 served = false;
@@ -5046,7 +5069,6 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
-            let mut placed_len = 1u64;
             let mut is_texture = false;
             let mut first_upload = false;
             // The view the slot holds now, read once for the looks below.
@@ -5061,7 +5083,6 @@ impl State {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
                 let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
-                placed_len = len;
                 let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -5093,10 +5114,6 @@ impl State {
                     }
                     partly = Some(mapped);
                 }
-            } else if let Some(View::Shader(object, _)) = &held
-                && let Some(len) = crate::resource::object_texture_bytes(*object as This)
-            {
-                placed_len = len.max(1);
             }
             // A texture object the host renders to or writes holds the
             // host's own contents: nothing to bring up to date, and this
@@ -5112,7 +5129,6 @@ impl State {
                     continue;
                 }
                 is_texture = true;
-                placed_len = crate::resource::texture_bytes(object as This).unwrap_or(1);
             }
             // From here on a host texture is made: not without room. The
             // slot stays due.
@@ -5136,39 +5152,16 @@ impl State {
                 let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 let has_its_texture = relocating || reupload_when_full() && made;
                 if !has_its_texture {
-                    // If the texture fits inside a free hole of an existing in-use
-                    // texture block (`pool::fits_free`), place it there immediately
-                    // under `only_free_pieces`: it consumes zero additional VRAM.
-                    // (`VICTORY_FILL_FREE_PIECES=0` disables.)
-                    let mut fits = fill_free_pieces() && crate::resource::within_texture_budget(placed_len)
-                        && memory.is_some_and(|[budget, used, ..]| used < budget)
-                        && rest(6, || crate::pool::fits_free(placed_len.next_multiple_of(64 << 10)));
-                    if fits {
-                        only_free = Some(crate::pool::only_free_pieces());
-                        let n = HEAP_TEXTURES_IN_FREE_PIECES.fetch_add(1, Ordering::Relaxed) + 1;
-                        if n == 1 || n.is_multiple_of(10_000) {
-                            tracing::info!(
-                                so_far = n,
-                                piece_gone = HEAP_TEXTURES_IN_FREE_PIECES_MISSED.load(Ordering::Relaxed),
-                                slot = index,
-                                "a texture is made in a free piece of the blocks although the card has no room for new ones"
-                            );
-                        }
-                    }
-                    // A slot with no host texture at all is the black face:
-                    // `reupload_when_full` cannot help it. Admit a bounded
-                    // number of first uploads just over the line, up to the
-                    // hard 80% ceiling that keeps the target/buffer reserves.
-                    let reserve = placed_len;
+                    let request = rest(6, || held.as_ref().and_then(crate::resource::texture_request));
+                    let reserve = request.as_ref().map_or(0, |request| request.bytes);
                     let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
-                    let admission = if !fits && visible {
-                        rest(6, || crate::resource::room_for_first_upload(memory, reserve))
-                    } else {
-                        crate::resource::FirstUploadRoom::Refused
-                    };
-                    if matches!(admission, crate::resource::FirstUploadRoom::Existing) {
+                    let admission = request.as_ref().map_or(crate::resource::FirstUploadRoom::Refused, |request| {
+                        rest(6, || crate::resource::room_for_first_upload(memory, raw_local, request, fill_free_pieces(), visible))
+                    });
+                    let fits = matches!(admission, crate::resource::FirstUploadRoom::Existing);
+                    if fits {
                         only_free = Some(crate::pool::existing_pieces());
-                        fits = true;
+                        HEAP_TEXTURES_IN_FREE_PIECES.fetch_add(1, Ordering::Relaxed);
                     } else if matches!(admission, crate::resource::FirstUploadRoom::Allowed) {
                         let has_commit = rest(6, || crate::residency::admit_texture_pass(required));
                         match first_upload_reserve(reserve, memory, has_commit) {
@@ -5190,6 +5183,7 @@ impl State {
                         && !first_upload
                         && !crate::resource::small_room(memory)
                         && fill_free_pieces()
+                        && raw_local.is_some_and(|(budget, used)| used < budget)
                         && rest(6, || crate::pool::fits_free(64 << 10));
                     let small = !fits
                         && !first_upload
@@ -5358,6 +5352,7 @@ impl State {
             // The free piece was gone (raced away or larger after alignment):
             // hold back retryably as on a full card, never marking Done/refused.
             if only_free.take().is_some() && texture.is_none() {
+                crate::resource::note_pool_piece_missed();
                 HEAP_TEXTURES_IN_FREE_PIECES_MISSED.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::HELD);
                 tells.tell(index, write, Told::Held(frame + most));
@@ -5562,9 +5557,9 @@ impl State {
             if first_upload || (room && since_asked >= 32 << 20) {
                 since_asked = 0;
                 // The next first-upload check and its window use this same budget sample.
-                (memory, room) = rest(6, || {
-                    let current = crate::host::host().and_then(|h| h.video_memory());
-                    (current, crate::resource::room(current))
+                (memory, raw_local, room) = rest(6, || {
+                    let (current, raw) = video_memory();
+                    (current, raw, crate::resource::room(current))
                 });
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -5587,7 +5582,7 @@ impl State {
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
         if frame_pass && texspk_pass_ms().is_some() {
-            PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
+            PASS_FRAME_NANOS.fetch_add(entered.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         served
     }
@@ -6032,6 +6027,7 @@ impl State {
                 && crate::ambient::without_depth(list, &Views {
                     image,
                     depth: image,
+                stencil: None,
                     size: [of.Width as u32, of.Height],
                     slices: 1,
                     depth_size: [of.Width as u32, of.Height],
@@ -6125,9 +6121,21 @@ impl State {
             };
             crate::list::ensure_state(list, resource as This, state);
         }
+        // Use the stencil plane of the same live depth texture. A different
+        // depth/stencil target can have the same dimensions during a cut.
+        let stencil = if role == Role::Resolve {
+            depth_title.and_then(|resource| {
+                let texture = crate::resource::host_resource(resource as This)?;
+                let heap_at = self.heaps[0];
+                heap.ambient_stencil(list, heap_at, &texture, &seen)
+            })
+        } else {
+            None
+        };
         let ran = crate::ambient::after(list, role, &Views {
             image,
             depth,
+            stencil,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
@@ -6695,7 +6703,10 @@ impl State {
             let cbvs_fresh = group.has_cbv
                 && !(crate::heap_twin::cbv_direct()
                     && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if cbvs_direct(group, table)));
-            let needs_snapshot = cbvs_fresh
+            let uav_snapshot = should_snapshot_uav_table(
+                group.has_uav, group.indexed.is_empty(), group.max_dword, snapshot_uav_tables(),
+            );
+            let needs_snapshot = cbvs_fresh || uav_snapshot
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -9024,8 +9035,8 @@ static PASS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static PASS_FRAME_NANOS: AtomicU64 = AtomicU64::new(0);
 
 /// The milliseconds a frame's runs of the pass over textures picked by index
-/// take together at most (`VICTORY_TEXSPK_PASS_MS=<n>`, 1 to 1000; unset or
-/// 0: each run within `VICTORY_TEXTURE_STAGE_MS` alone, as before). The
+/// take together at most (`VICTORY_TEXSPK_PASS_MS=<n>`, 8 by default;
+/// 0: leave each run to its own time limit). The
 /// slots left wait for the next frame's runs, as those past a run's time do
 /// now; runs before a bake keep their own budget.
 ///
@@ -9045,9 +9056,33 @@ fn texspk_pass_ms() -> Option<u64> {
         std::env::var("VICTORY_TEXSPK_PASS_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
+            .or(Some(8))
             .filter(|&ms| ms > 0)
             .map(|ms| ms.min(1000))
     })
+}
+
+/// Maximum duration of one normal texture pass within the shared frame cap.
+fn heap_textures_piece_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_TEXTURES_PIECE_MS").ok()
+            .and_then(|v| v.trim().parse().ok()).unwrap_or(4).clamp(1, 1000)
+    })
+}
+
+/// Maximum descriptor-table width (in 32-byte slots) snapshotted at record time
+/// for unordered access views (`VICTORY_SNAPSHOT_UAV_TABLES`).
+/// Ported from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+const UAV_SNAPSHOT_MOST: u32 = 256;
+
+fn snapshot_uav_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SNAPSHOT_UAV_TABLES").is_none_or(|v| v != "0"))
+}
+
+fn should_snapshot_uav_table(has_uav: bool, indexed_empty: bool, max_dword: u32, enabled: bool) -> bool {
+    enabled && has_uav && indexed_empty && max_dword / 8 < UAV_SNAPSHOT_MOST
 }
 
 /// A run's time within the frame's cap of `cap_ms` milliseconds when the

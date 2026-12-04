@@ -3132,6 +3132,7 @@ void main() {
 
         // Plan check: stage 1 takes the two UAV-overlapping fills (0 and 2)
         // with 0 refusals and leaves the middle CPU-filled slot (1) on CPU.
+        crate::watch::landed_direct(&[(uav_base, uav_title.len())]);
         let written = [(uav_base, uav_base + uav_title.len())];
         let lists = does_of(&written, &[&list]);
         let (does, steps) = (&lists.does, &lists.steps);
@@ -3285,6 +3286,7 @@ void main() {
                     .env(ENV_MODE, mode)
                     .env("VICTORY_RELAY", "2")
                     .env("VICTORY_CARD_STEPS", "2")
+                    .env("VICTORY_FILL_TITLE", "0")
                     .env("VICTORY_SCRATCH_SHARED", shared)
                     .output()
                     .unwrap();

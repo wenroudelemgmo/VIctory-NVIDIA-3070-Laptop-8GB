@@ -7426,6 +7426,13 @@ fn recycled(
     recycle::keep(kind, class, &buffer, data);
     Some((buffer, data))
 }
+mod ending;
+
+/// Gives Streamline a bounded clean exit before Windows detaches its DLLs.
+pub fn exit_clean(code: u32) -> ! {
+    ending::exit(code)
+}
+
 mod send;
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 mod sweep;
@@ -10498,6 +10505,7 @@ impl Host {
                 claimed.append(&mut uploads);
                 uploads = claimed;
             }
+            uploads.retain(|(upload, cpu, first)| upload.publish_for_submission(cpu, *first));
             if crate::descriptor::host::show_uploaded() {
                 for (upload, ..) in &uploads {
                     upload
@@ -15256,7 +15264,7 @@ impl Host {
     }
 
     /// Whether this device is a discrete NVIDIA adapter (`0x10DE`, non-UMA).
-    fn discrete_nvidia(&self) -> bool {
+    pub(crate) fn discrete_nvidia(&self) -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
             let Some(adapter) = self.adapter.as_ref() else {
@@ -16231,7 +16239,8 @@ impl Meter {
         }
         static WORLD_SINCE: OnceLock<std::time::Instant> = OnceLock::new();
         let since = WORLD_SINCE.get_or_init(std::time::Instant::now);
-        if since.elapsed().as_secs() >= after_s {
+        static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if since.elapsed().as_secs() >= after_s && !EXITING.swap(true, Ordering::Relaxed) {
             tracing::info!(
                 after_s,
                 drawn,
@@ -16247,7 +16256,7 @@ impl Meter {
                 tracing::info!(failed, "instrumented build: LLVM PGO profile write result (0 = ok)");
             }
             std::thread::sleep(std::time::Duration::from_millis(400));
-            std::process::exit(0);
+            ending::request(0);
         }
     }
 
@@ -16573,11 +16582,12 @@ impl Meter {
                     }
                 }
                 let first_full = crate::draw::HEAP_TEXTURES_FIRST_FULL.swap(0, Ordering::Relaxed);
-                let [allow, explicit, no_memory, allowance_off, filled, whole] =
+                let [allow, static_limit, no_memory, allowance_off, filled, whole, dynamic_reserve, no_fitting_piece, raw_over_budget] =
                     crate::resource::first_upload_reasons();
                 tracing::info!(
                     "first host textures admitted just over the room line in the last 5 seconds: {first_full}; \
-                     first-upload room decisions: {allow} allowed, {explicit} refused by an explicit byte limit, {no_memory} without memory info, \
+                     first-upload room decisions: {allow} allowed, static_limit={static_limit}, dynamic_reserve={dynamic_reserve}, \
+                     no_fitting_piece={no_fitting_piece}, raw_over_budget={raw_over_budget}, {no_memory} without memory info, \
                      {allowance_off} with the allowance off, {filled} at the texture-copy ceiling, {whole} at the whole-card budget"
                 );
                 let [looks, mapped, same, staged, all, made, views] =
@@ -16994,6 +17004,9 @@ impl Host {
         };
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presentation = send::lock_presenter(self);
+        if crate::streamline::shutting_down() {
+            return None;
+        }
         let Presentation { presenter, retry } = &mut *presentation;
         if presenter.is_none() {
             *presenter = match retry.attempt(Instant::now(), || self.presenter(width, height, format))? {
@@ -17432,13 +17445,25 @@ impl Host {
         }
     }
 
-    /// Lets the swap chain and what presents with it go, once everything
-    /// sent has run (`victory upscaler-check`: before Streamline is shut
-    /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
-        settle_now(WHY_SYNC);
-        if present_aside::on() {
-            present_aside::wait();
+        self.drop_presenter_before_shutdown(true, || {}, || {});
+    }
+
+    /// Turn Frame Generation off while the proxy is live, then drain sent
+    /// lists before releasing the swap chain.
+    pub(crate) fn drop_presenter_before_shutdown(
+        &self, healthy: bool, disable: impl FnOnce(), after_settle: impl FnOnce(),
+    ) {
+        {
+            let _presenter = send::lock_presenter(self);
+            disable();
+        }
+        if healthy {
+            settle_now(WHY_SYNC);
+            if present_aside::on() {
+                present_aside::wait();
+            }
+            after_settle();
         }
         *send::lock_presenter(self) = Presentation::default();
     }
@@ -18034,7 +18059,7 @@ impl Host {
     /// instead, ~150,000 slots were held back a 5 s line for a minute of the
     /// cutscene). Looked at twice a second.
     fn sweep_every_ms(&self) -> u64 {
-        const PRESSED_MS: u64 = 1500;
+        const PRESSED_MS: u64 = 250;
         static EVERY: OnceLock<u64> = OnceLock::new();
         let every = *EVERY.get_or_init(|| {
             std::env::var("VICTORY_SWEEP_EVERY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15_000)
@@ -18067,7 +18092,10 @@ impl Host {
                     used.saturating_sub(crate::pool::texture_room()) >= crate::resource::room_line(budget)
                 })
             };
-            let pressed = crate::residency::pressured() || card;
+            let raw_pressure = memory.is_some_and(|[budget, used, ..]| {
+                budget != 0 && used >= budget / 100 * 88
+            });
+            let pressed = crate::residency::pressured() || card || raw_pressure;
             if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
                 tracing::info!(pressed, every_ms = if pressed { PRESSED_MS } else { every }, "sweeps behind flights");
             }
@@ -18076,6 +18104,10 @@ impl Host {
     }
 
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+        self.video_memory_with_raw_budget().map(|(memory, _)| memory)
+    }
+
+    pub(crate) fn video_memory_with_raw_budget(&self) -> Option<([u64; 4], u64)> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -18110,7 +18142,7 @@ impl Host {
         }
         // (`VICTORY_VRAM_BUDGET_MB`: explicit cap; otherwise subtract FrameGen headroom when active)
         let budget = effective_video_budget(own.Budget);
-        Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        Some(([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage], own.Budget))
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

@@ -128,6 +128,7 @@ const TRANSLATOR_ENV_KEYS: &[&str] = &[
     "VICTORY_FAST_MATH",
     "VICTORY_NATIVE_FP16",
     "VICTORY_OPT_INTERP_LIVE",
+    "VICTORY_LDS_BATCH",
 ];
 
 /// Opt-in comma-separated 16-hex shader hashes forced to local 32-lane waves
@@ -282,6 +283,11 @@ fn append_setting_value(bytes: &mut Vec<u8>, value: Option<&std::ffi::OsStr>) {
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
     build()
+}
+
+/// The build-time fingerprint of the shader translator (`env!("VICTORY_TRANSLATOR")`).
+pub(crate) fn translator_id() -> &'static str {
+    env!("VICTORY_TRANSLATOR")
 }
 
 /// Puts the translation of `container` into the cache before any title asks

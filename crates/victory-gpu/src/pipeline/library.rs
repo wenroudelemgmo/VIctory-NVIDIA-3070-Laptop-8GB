@@ -716,6 +716,23 @@ fn load_cache(root: &Path, scoped: Option<PathBuf>) -> (Blob, Option<PathBuf>, b
     }
 }
 
+/// Scope every base, delta and pending blob to its translator build. Keeping
+/// old libraries is opt-in and uses the existing adapter and legacy lookup.
+fn load_build_cache(root: &Path, scoped: PathBuf, keep_old: bool) -> (Blob, Option<PathBuf>, bool) {
+    if keep_old {
+        return load_cache(root, Some(scoped));
+    }
+    let build = scoped.join(crate::shader_cache::translator_id());
+    match read_scoped(&build) {
+        Ok(Some(blob)) => (blob, Some(build), true),
+        Ok(None) => (Blob::None, Some(build), false),
+        Err(error) => {
+            tracing::warn!(%error, path = %build.display(), "host pipeline cache could not be read");
+            (Blob::None, None, false)
+        }
+    }
+}
+
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
@@ -727,7 +744,9 @@ fn library() -> Option<&'static Library> {
                 if scoped.is_none() {
                     tracing::warn!("host adapter could not be identified; pipeline library writes are disabled");
                 }
-                load_cache(root, scoped)
+                scoped.map_or((Blob::None, None, false), |scoped| {
+                    load_build_cache(root, scoped, crate::asked_for!("VICTORY_LIBRARY_KEEP_OLD"))
+                })
             });
             let delta_blob = if loaded_scoped && !blob.bytes().is_empty() {
                 cache.as_deref().map_or(Blob::None, read_delta_scoped)
@@ -2124,6 +2143,32 @@ mod tests {
         assert!(blob.bytes().is_empty());
         assert_eq!(save_to, Some(scoped));
         assert!(found);
+    }
+
+    #[test]
+    fn current_build_cache_isolated_from_old_base_delta_and_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let adapter = root.path().join("adapter");
+        std::fs::create_dir(&adapter).unwrap();
+        for file in [LIBRARY_FILE, NEXT_FILE, DELTA_FILE, DELTA_NEXT_FILE] {
+            std::fs::write(adapter.join(file), b"another translator").unwrap();
+        }
+        let (blob, folder, scoped) = load_build_cache(root.path(), adapter.clone(), false);
+        assert!(blob.bytes().is_empty());
+        assert!(!scoped);
+        let folder = folder.unwrap();
+        assert!(read_delta_scoped(&folder).bytes().is_empty());
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(NEXT_FILE), b"current base").unwrap();
+        std::fs::write(folder.join(DELTA_NEXT_FILE), b"current delta").unwrap();
+        let (blob, _, scoped) = load_build_cache(root.path(), adapter.clone(), false);
+        assert!(scoped);
+        assert_eq!(blob.bytes(), b"current base");
+        assert_eq!(read_delta_scoped(&folder).bytes(), b"current delta");
+        assert_eq!(
+            load_build_cache(root.path(), adapter, true).0.bytes(),
+            b"another translator",
+        );
     }
 
     #[test]

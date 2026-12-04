@@ -923,16 +923,133 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     }
 }
 
+/// CPU occlusion depth image (`CS_InitDepthPyramidWithCpuOcclusion3x3`: 128x72
+/// `R32_FLOAT`): a view that would fall back to null while its texture waits
+/// reads 0 (an occluder at the camera), causing GPU occlusion culling to drop
+/// most of the scene for a frame. With `VICTORY_OCCLUSION_FAR` (on by default;
+/// `0` disables), it binds a 128x72 `R32_FLOAT` stand-in filled with far depth
+/// instead so texel-indexed and sampled reads both see no occluders that frame.
+/// Ported from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+const OCCLUSION_SIZE: (u64, u32) = (128, 72);
+const OCCLUSION_FAR_DEPTH: f32 = 1.0e6;
+
+fn occlusion_far() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OCCLUSION_FAR").is_none_or(|v| v != "0"))
+}
+
+static OCCLUSION_NULLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn note_occlusion_null(far: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = OCCLUSION_NULLS[usize::from(!far)].fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            far = OCCLUSION_NULLS[0].load(Relaxed),
+            null = OCCLUSION_NULLS[1].load(Relaxed),
+            "pending CPU occlusion image views: given far-depth stand-in vs left null (VICTORY_OCCLUSION_FAR)"
+        );
+    }
+}
+
+/// Whether `view` (with host DXGI `format` and view `dimension`) matches the
+/// 128x72 `R32_FLOAT` 2D CPU occlusion image.
+fn is_occlusion_image(view: &View, format: u32, dimension: u32) -> bool {
+    const TEXTURE2D: u32 = 4;
+    if dimension != TEXTURE2D || DXGI_FORMAT(format as i32) != DXGI_FORMAT_R32_FLOAT {
+        return false;
+    }
+    let size = match view {
+        View::Placed(false, resource, _) if resource[0] != 1 => crate::resource::placed_size(resource),
+        View::Shader(resource, _) if *resource != 0 => crate::resource::texture_size(*resource as crate::object::This),
+        _ => None,
+    };
+    size == Some(OCCLUSION_SIZE)
+}
+
+static FAR_OCCLUSION: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+
+fn far_occlusion() -> Option<&'static ID3D12Resource> {
+    FAR_OCCLUSION.get_or_init(make_far_occlusion).as_ref()
+}
+
+fn make_far_occlusion() -> Option<ID3D12Resource> {
+    let host = host()?;
+    let device = &host.device;
+    let (width, height) = (OCCLUSION_SIZE.0 as u32, OCCLUSION_SIZE.1);
+    // 128 texels * 4 B = 512 B per row (256-byte aligned).
+    let pitch = 4 * width;
+    let (from, data) = host.upload_buffer(u64::from(pitch) * u64::from(height))?;
+    // SAFETY: mapped upload buffer of `pitch * height` bytes; synchronous copy wait before return.
+    unsafe {
+        for texel in 0..(width * height) as usize {
+            std::ptr::copy_nonoverlapping(OCCLUSION_FAR_DEPTH.to_le_bytes().as_ptr(), data.add(4 * texel), 4);
+        }
+        let mut made: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(width),
+                    Height: height,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+            .ok()?;
+        let made = made?;
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
+            .ok()?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&made),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&from),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R32_FLOAT,
+                        Width: width,
+                        Height: height,
+                        Depth: 1,
+                        RowPitch: pitch,
+                    },
+                },
+            },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+        list.Close().ok()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        crate::host::before_send(&queue);
+        queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
+        queue.Signal(&fence, 1).ok()?;
+        fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
+        Some(made)
+    }
+}
+
 /// Makes the descriptor of a neutral stand-in ([`neutral_of`]) for a slot
 /// of `view` at `at`, if the view is a 2D texture's or an array's (with
 /// [`neutral_all_kinds`] also a 1D, 3D or cube texture's, of a stand-in of
 /// that kind); else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     let format = view_dxgi_format(view);
-    if !gray_fits(format) || is_integer_format(format) {
-        null_for(view, at);
-        return None;
-    }
     const TEXTURE1D: u32 = 2;
     const TEXTURE1D_ARRAY: u32 = 3;
     const TEXTURE2D: u32 = 4;
@@ -946,6 +1063,27 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
         View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
         _ => 0,
     };
+    if is_occlusion_image(view, format.0 as u32, dimension) {
+        let far = if occlusion_far() { far_occlusion().zip(host()) } else { None };
+        note_occlusion_null(far.is_some());
+        if let Some((texture, host)) = far {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            };
+            // SAFETY: a slot of our heap, a live texture.
+            unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+            return Some(texture.clone());
+        }
+    }
+    if !gray_fits(format) || is_integer_format(format) {
+        null_for(view, at);
+        return None;
+    }
     let all = neutral_all_kinds();
     let srv = |dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -1122,6 +1260,8 @@ pub(crate) fn levels_waiting(start: u64) {
 /// that is shown and cannot be read would be uploaded again every frame.
 static SHORT: Mutex<(std::collections::BTreeSet<u64>, std::collections::BTreeMap<u64, u32>)> =
     Mutex::new((std::collections::BTreeSet::new(), std::collections::BTreeMap::new()));
+/// Lock-free count of entries in `SHORT.1` so `read_all` takes no lock on the common path.
+static SHORT_TRACKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Fillings in a row of one texture that got less than was mapped, after
 /// which its slots wait for the next notice of its memory.
@@ -1135,13 +1275,24 @@ pub(crate) fn read_short(start: u64) {
     if *times <= SHORT_IN_A_ROW {
         short.0.insert(start);
     }
+    SHORT_TRACKED.store(short.1.len(), std::sync::atomic::Ordering::Release);
+}
+
+/// The staged copy was never submitted or published. Retry from the
+/// descriptor queue's current write generation even after repeated aborts.
+pub(crate) fn retry_upload(start: u64) {
+    SHORT.lock().unwrap_or_else(|e| e.into_inner()).0.insert(start);
 }
 
 /// The placed texture at `start` was filled with all that was mapped.
 pub(crate) fn read_all(start: u64) {
+    if SHORT_TRACKED.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let mut short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
-    if !short.1.is_empty() {
-        short.1.remove(&start);
+    if short.1.remove(&start).is_some() {
+        short.0.remove(&start);
+        SHORT_TRACKED.store(short.1.len(), std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -2010,7 +2161,7 @@ fn host_texture_left_out() {
 /// 77.8/108.9/268.7 ms (0 spikes >= 300 ms vs 2).
 pub(crate) fn due_index() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_DUE_INDEX"))
+    *ON.get_or_init(|| crate::toggled!("VICTORY_DUE_INDEX"))
 }
 
 /// Which global census bucket (`c[2]`, `c[3]`, `c[5]`) an [`Entry`] contributes
@@ -2181,11 +2332,12 @@ impl DueBuckets {
         true
     }
 
+    #[cfg(test)]
     fn collect_due_and_census(
         &self,
         frame: u64,
         checked_map: &FastMap<u32, Checked>,
-        held: &FastMap<u32, u64>,
+        held: &std::collections::BTreeMap<u32, u64>,
         due: &mut Due,
         mut sampled_wake: impl FnMut(u32) -> bool,
     ) -> [u64; 6] {
@@ -2232,29 +2384,7 @@ impl DueBuckets {
         c
     }
 
-    fn copy_due_snapshot(
-        &self,
-        frame: u64,
-        held: &FastMap<u32, u64>,
-        due_entries: &mut Vec<Entry>,
-        wake_candidates: &mut Vec<Entry>,
-    ) -> [u64; 6] {
-        due_entries.clear();
-        wake_candidates.clear();
-        for (_, bucket) in self.by_due.range(..=frame) {
-            due_entries.extend_from_slice(bucket);
-        }
-        for (&index, &write) in held {
-            if let Some(e) = self.entry(index)
-                && e.write == write
-                && e.due > frame
-            {
-                wake_candidates.push(*e);
-            }
-        }
-        [self.len as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2]]
-    }
-
+    #[cfg(test)]
     fn census(&self, frame: u64) -> [u64; 6] {
         let mut c = [self.len as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2]];
         for (_, bucket) in self.by_due.range(..=frame) {
@@ -2306,7 +2436,9 @@ pub(crate) struct TextureQueue {
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
-    held: FastMap<u32, u64>,
+    held: std::collections::BTreeMap<u32, u64>,
+    due_cursor: (u64, usize),
+    held_cursor: u32,
     writes: u64,
     /// What the queue holds, for reading without the lock (the host heap
     /// keeps the same; none in tests made without a heap).
@@ -2452,12 +2584,14 @@ impl TextureQueue {
     /// slots in the first gameplay area kept it 1-5 ms a pass, and the
     /// title's recording threads, whose every descriptor copy notes its slot
     /// here, waited that long behind it (run timeline, 2026-11-26).
+    #[cfg(test)]
     fn collect_due_and_census(&self, frame: u64, due: &mut Due) -> [u64; 6] {
         self.collect_due_and_census_with(frame, due, |index| {
             crate::sampled::sampled_lately(index, 30) == Some(true)
         })
     }
 
+    #[cfg(test)]
     fn collect_due_and_census_with(
         &self,
         frame: u64,
@@ -2510,32 +2644,82 @@ impl TextureQueue {
         c
     }
 
-    /// Copies entries for lock-free due scanning ([`queue_snapshot`]).
-    /// Returns `Some(base_census)` for `due_buckets` (where `entries` holds only
-    /// `due <= frame` and `wake_entries` holds `held` candidates with `due > frame`),
-    /// or `None` for flat storage (where `entries` holds all entries and `held_out`
-    /// holds the `held` map).
-    fn copy_snapshot(
-        &self,
+    /// Visit at most one bounded portion of the outstanding work. The cursor
+    /// advances even when the pass runs out of staging time, so a bucket of
+    /// old or perpetually blocked entries cannot hide the rest of the queue.
+    fn bounded_due(
+        &mut self,
         frame: u64,
-        entries: &mut Vec<Entry>,
-        wake_entries: &mut Vec<Entry>,
-        held_out: &mut FastMap<u32, u64>,
-    ) -> Option<[u64; 6]> {
-        if let Some(buckets) = &self.due_buckets {
-            return Some(buckets.copy_due_snapshot(frame, &self.held, entries, wake_entries));
+        max: usize,
+        due: &mut Due,
+        mut sampled_wake: impl FnMut(u32) -> bool,
+    ) -> [u64; 6] {
+        let capacity = self.due_buckets.as_ref().map_or(self.entries.len(), |buckets| buckets.len);
+        let counts = self.due_buckets.as_ref().map_or([0; 3], |buckets| buckets.counts);
+        let mut census = [capacity as u64, 0, counts[0], counts[1], 0, counts[2]];
+        if max == 0 {
+            return census;
         }
-        entries.clear();
-        entries.extend_from_slice(&self.entries);
-        wake_entries.clear();
-        held_out.clear();
-        held_out.extend(self.held.iter().map(|(&k, &v)| (k, v)));
-        None
-    }
-
-    /// The [`Checked`] record of slot `index`, if it has one.
-    fn checked_record(&self, index: u32) -> Option<Checked> {
-        self.checked.get(&index).copied()
+        let mut pick = |e: &Entry| {
+            census[1] += 1;
+            if e.flags & FLAG_CHECKED == 0 {
+                census[4] = census[4].max(frame.saturating_sub(e.written));
+            }
+            if e.looks == 0 && e.flags & (FLAG_MAPPED | FLAG_CHECKED | FLAG_SOON) == 0 {
+                due.fresh.push((e.index, e.write));
+            } else {
+                let mut pos = NO_CHECKED;
+                if e.flags & FLAG_CHECKED != 0 && let Some(&checked) = self.checked.get(&e.index) {
+                    pos = due.checked.len() as u32;
+                    due.checked.push(checked);
+                }
+                due.again.push((e.index, e.write, pos));
+            }
+        };
+        let mut woken = 0;
+        let mut next_held = None;
+        for (&index, &write) in self.held.range(self.held_cursor..).take(max.div_ceil(8)) {
+            next_held = index.checked_add(1);
+            if let Some(e) = self.entry(index)
+                && e.write == write && e.due > frame && sampled_wake(index)
+            {
+                pick(e);
+                woken += 1;
+            }
+        }
+        let remaining = max - woken;
+        let (mut from, mut offset) = self.due_cursor;
+        if from > frame {
+            (from, offset) = (0, 0);
+        }
+        if let Some(buckets) = &self.due_buckets {
+            let mut left = remaining;
+            let mut next = (0, 0);
+            for (&at, entries) in buckets.by_due.range(from..=frame) {
+                let begin = if at == from { offset.min(entries.len()) } else { 0 };
+                let end = begin.saturating_add(left).min(entries.len());
+                for e in &entries[begin..end] {
+                    pick(e);
+                }
+                left -= end - begin;
+                if left == 0 {
+                    next = if end == entries.len() { (at.saturating_add(1), 0) } else { (at, end) };
+                    break;
+                }
+            }
+            self.due_cursor = next;
+        } else {
+            let start = offset.min(self.entries.len());
+            let end = start.saturating_add(remaining).min(self.entries.len());
+            for e in &self.entries[start..end] {
+                if e.due <= frame {
+                    pick(e);
+                }
+            }
+            self.due_cursor = (0, if end == self.entries.len() { 0 } else { end });
+        }
+        self.held_cursor = next_held.unwrap_or(0);
+        census
     }
 
     #[cfg(test)]
@@ -2544,89 +2728,6 @@ impl TextureQueue {
         let c = self.collect_due_and_census(frame, &mut due);
         (due, c)
     }
-}
-
-/// Whether the texture pass scans a copied snapshot of the queue's entries
-/// outside the queue mutex (`VICTORY_QUEUE_SNAPSHOT=0` disables; on by default).
-/// Eliminates multi-second lock contention on `noting a slot's record` when the
-/// backlog grows during long sessions (ported from readmet3xt-lab/foxhound,
-/// extended to support `VICTORY_DUE_INDEX=1` buckets too).
-fn queue_snapshot() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_SNAPSHOT").is_none_or(|v| v != "0"))
-}
-
-fn fill_checked(due: &mut Due, wanted: &[(u32, u32)], mut checked: impl FnMut(u32) -> Option<Checked>) {
-    for &(pos, index) in wanted {
-        if let Some(record) = checked(index) {
-            due.again[pos as usize].2 = due.checked.len() as u32;
-            due.checked.push(record);
-        }
-    }
-}
-
-fn push_snapshot_due(e: &Entry, frame: u64, c: &mut [u64; 6], due: &mut Due, wanted: &mut Vec<(u32, u32)>) {
-    let mapped = e.flags & FLAG_MAPPED != 0;
-    let again = e.flags & FLAG_CHECKED != 0;
-    c[1] += 1;
-    if !again {
-        c[4] = c[4].max(frame.saturating_sub(e.written));
-    }
-    if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
-        if again {
-            wanted.push((due.again.len() as u32, e.index));
-        }
-        due.again.push((e.index, e.write, NO_CHECKED));
-    } else {
-        due.fresh.push((e.index, e.write));
-    }
-}
-
-fn scan_due_buckets_snapshot(
-    due_entries: &[Entry],
-    wake_entries: &[Entry],
-    mut c: [u64; 6],
-    frame: u64,
-    due: &mut Due,
-    wanted: &mut Vec<(u32, u32)>,
-    mut sampled_wake: impl FnMut(u32) -> bool,
-) -> [u64; 6] {
-    for e in due_entries {
-        push_snapshot_due(e, frame, &mut c, due, wanted);
-    }
-    for e in wake_entries {
-        if sampled_wake(e.index) {
-            push_snapshot_due(e, frame, &mut c, due, wanted);
-        }
-    }
-    c
-}
-
-fn scan_due_snapshot(
-    entries: &[Entry],
-    held: &FastMap<u32, u64>,
-    frame: u64,
-    due: &mut Due,
-    wanted: &mut Vec<(u32, u32)>,
-    mut sampled_wake: impl FnMut(u32) -> bool,
-) -> [u64; 6] {
-    let mut c = [entries.len() as u64, 0, 0, 0, 0, 0];
-    for e in entries {
-        let mapped = e.flags & FLAG_MAPPED != 0;
-        let again = e.flags & FLAG_CHECKED != 0;
-        if mapped {
-            c[3] += 1;
-        } else if again {
-            c[5] += 1;
-        } else if e.looks > 0 {
-            c[2] += 1;
-        }
-        let wake = e.due > frame && held.get(&e.index) == Some(&e.write) && sampled_wake(e.index);
-        if e.due <= frame || wake {
-            push_snapshot_due(e, frame, &mut c, due, wanted);
-        }
-    }
-    c
 }
 
 impl TextureQueue {
@@ -2911,14 +3012,17 @@ impl TextureQueue {
         if self.held.is_empty() {
             return 0;
         }
-        let held = std::mem::take(&mut self.held);
-        self.marks.set_held(false);
         let mut back = 0;
-        for (index, write) in held {
+        for _ in 0..self.held.len().min(512) {
+            let Some((&index, &write)) = self.held.range(self.held_cursor..).next()
+                .or_else(|| self.held.first_key_value()) else { break };
+            self.held.remove(&index);
+            self.held_cursor = index.checked_add(1).unwrap_or(0);
             if self.update_same(index, write, |e| e.due = e.due.min(frame)) {
                 back += 1;
             }
         }
+        self.marks.set_held(!self.held.is_empty());
         back
     }
 
@@ -3018,6 +3122,7 @@ impl TextureQueue {
     /// cutscene's 19,277 "waiting for their memory" were such slots,
     /// coolfox-20261126-223059 17:02:04, where 1,700 looks in all had found
     /// memory not there.)
+    #[cfg(test)]
     fn census(&self, frame: u64) -> [u64; 6] {
         if let Some(buckets) = &self.due_buckets {
             return buckets.census(frame);
@@ -4304,43 +4409,12 @@ impl HostHeap {
     /// the lock (the pass asked it slot by slot, under the lock each time);
     /// and the queue's counts ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
-        if max == 0 {
-            let census = self.queue(super::queue_site::DUE).census(frame);
-            return (Vec::new(), Vec::new(), census);
-        }
-        let hints = self.due_hints.each_ref().map(|h| h.load(Ordering::Relaxed));
+        let max = max.min(4096);
+        let hints = self.due_hints.each_ref().map(|h| h.load(Ordering::Relaxed).min(max));
         let mut due = Due::with_capacity(hints[0], hints[1], hints[2]);
-        let census = if queue_snapshot() {
-            thread_local! {
-                static SNAPSHOT: std::cell::RefCell<(Vec<Entry>, Vec<Entry>, FastMap<u32, u64>, Vec<(u32, u32)>)> =
-                    std::cell::RefCell::new((Vec::new(), Vec::new(), FastMap::default(), Vec::new()));
-            }
-            SNAPSHOT.with(|cell| {
-                let mut snap = cell.borrow_mut();
-                let (entries, wake_entries, held, wanted) = &mut *snap;
-                let bucket_base = {
-                    let textures = self.queue(super::queue_site::DUE);
-                    textures.copy_snapshot(frame, entries, wake_entries, held)
-                };
-                wanted.clear();
-                let census = match bucket_base {
-                    Some(base) => scan_due_buckets_snapshot(entries, wake_entries, base, frame, &mut due, wanted, |index| {
-                        crate::sampled::sampled_lately(index, 30) == Some(true)
-                    }),
-                    None => scan_due_snapshot(entries, held, frame, &mut due, wanted, |index| {
-                        crate::sampled::sampled_lately(index, 30) == Some(true)
-                    }),
-                };
-                if !wanted.is_empty() {
-                    let textures = self.queue(super::queue_site::DUE);
-                    fill_checked(&mut due, wanted, |index| textures.checked_record(index));
-                }
-                census
-            })
-        } else {
-            let textures = self.queue(super::queue_site::DUE);
-            textures.collect_due_and_census(frame, &mut due)
-        };
+        let census = self.queue(super::queue_site::DUE).bounded_due(frame, max, &mut due, |index| {
+            crate::sampled::sampled_lately(index, 30) == Some(true)
+        });
         let next_hint = |n: usize| if n == 0 { 0 } else { n.saturating_add((n >> 3).max(16)) };
         self.due_hints[0].store(next_hint(due.again.len()), Ordering::Relaxed);
         self.due_hints[1].store(next_hint(due.fresh.len()), Ordering::Relaxed);
@@ -6620,6 +6694,48 @@ impl HostHeap {
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, kind) };
     }
 
+    /// Snapshots the stencil plane of this resolve's depth resource into a
+    /// list-owned slot. A typed/depth-only resource has no legal stencil SRV.
+    pub(crate) fn ambient_stencil(
+        &self, list: &crate::host::HostList, heap: usize, texture: &ID3D12Resource, depth: &D3D12_RESOURCE_DESC,
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let format = match depth.Format {
+            DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+            DXGI_FORMAT_R24G8_TYPELESS => DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+            _ => return None,
+        };
+        if depth.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || depth.SampleDesc.Count != 1 || depth.MipLevels != 1 || depth.DepthOrArraySize != 1
+            || !depth.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+            || depth.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        {
+            return None;
+        }
+        struct Slot(usize, u64, u32);
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                super::release_dynamic(self.0, self.1, self.2, 1, true);
+            }
+        }
+        let gpu = host()?;
+        let index = self.dynamic(1)?;
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, PlaneSlice: 1, ..Default::default() },
+            },
+        };
+        // SAFETY: an unused list-owned slot and a live shader-readable
+        // single-sample typeless depth/stencil resource.
+        unsafe { gpu.device.CreateShaderResourceView(texture, Some(&desc), self.cpu(index)) };
+        list.keep(texture);
+        list.hold(Box::new(Slot(heap, self.id(), index)));
+        Some(self.gpu_handle(index))
+    }
+
+
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         // Lists already sent read the slot as it is: new memory a view
         // could show is waited for first (`VICTORY_RESIDENT_LATER`).
@@ -7412,12 +7528,48 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
             let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
             Some((data as u64, len))
         }
-        View::Placed(_, resource, desc) if resource[0] == 1 => Some((
-            u64::from(desc[10]) | u64::from(desc[11]) << 32,
-            u64::from(resource[4]) | u64::from(resource[5]) << 32,
-        )),
+        View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            Some((
+                u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                if width == 0 { placed_width(view) } else { width },
+            ))
+        }
         _ => None,
     }
+}
+
+/// Fallback byte width for a placed buffer whose resource description has
+/// width 0, derived from the view's own element range (`VICTORY_PLACED_BY_VIEW`,
+/// on by default; `0` disables). Prevents batch-cull UAV output buffers with
+/// zero-width resource descriptions from becoming null and dropping culled
+/// props/foliage. Ported from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+fn placed_width(view: &View) -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    let View::Placed(unordered, resource, desc) = view else {
+        return 0;
+    };
+    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let width = buffer_range(view)
+        .filter(|&(start, bytes)| bytes != 0 && start >= base)
+        .map_or(0, |(start, bytes)| start - base + bytes);
+    use std::sync::atomic::Ordering::Relaxed;
+    let seen = SEEN[usize::from(width != 0)].fetch_add(1, Relaxed) + 1;
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_BY_VIEW").is_none_or(|v| v != "0"));
+    if seen.is_power_of_two() {
+        tracing::info!(
+            unordered,
+            address = format_args!("{base:#x}"),
+            width,
+            on,
+            without_elements = SEEN[0].load(Relaxed),
+            with_elements = SEEN[1].load(Relaxed),
+            "placed buffer views with zero resource width (VICTORY_PLACED_BY_VIEW): resource {resource:?}, view {:?}",
+            &desc[..10]
+        );
+    }
+    if on { width } else { 0 }
 }
 
 /// Whether a buffer view is brought up to date in the host copy its slot
@@ -8390,6 +8542,9 @@ fn make_twinned(
             let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+            // A description without a width whose view has elements: fall back
+            // to the view's own range (`placed_width`).
+            let len = if len == 0 { placed_width(view) } else { len };
             // An empty title buffer: nothing to view, and no host copy to
             // look for (#70: such views were in flight at device removals).
             if len == 0 {
@@ -11698,6 +11853,40 @@ void main() {
     /// `remove`, `done`, `later`, `hold`, `room`, `partly`, `recheck`
     /// (`print == 0` and `print != 0`), `changed`, and `QueueBatch::apply`.
     #[test]
+    fn due_slice_bounds_work_and_keeps_recheck_with_its_write() {
+        let mut queue = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(10_000)), true);
+        for slot in 0..6000 {
+            queue.written(slot, 1, 2, false);
+        }
+        let write = queue.entry(0).unwrap().write;
+        queue.recheck(0, write, 2, (0x1000, 4096), 73, 1, 1);
+        for slot in 6000..9000 {
+            queue.written(slot, 1, 3, false);
+            let write = queue.entry(slot).unwrap().write;
+            queue.hold(slot, write, 50);
+        }
+        let mut tested = 0;
+        let mut due = Due::default();
+        let census = queue.bounded_due(10, 32, &mut due, |_| {
+            tested += 1;
+            true
+        });
+        assert!(tested <= 4);
+        assert_eq!(census[0], 9000);
+        let (first, known) = due.ordered_with(32, |slot| slot >= 6000);
+        assert_eq!(first.len(), 32);
+        assert!(first[0].0 >= 6000);
+        let position = first.iter().position(|&slot| slot == (0, write)).unwrap();
+        assert_eq!(known[position], Some((0x1000, 4096, 73, 1, 1)));
+
+        let mut next = Due::default();
+        queue.bounded_due(10, 32, &mut next, |_| false);
+        let (second, _) = next.ordered(32);
+        assert_eq!(second.len(), 32);
+        assert!(second.iter().all(|slot| !first.contains(slot)));
+    }
+
+    #[test]
     fn due_buckets_matches_flat_texture_queue() {
         let marks_flat = std::sync::Arc::new(QueueMarks::new(128));
         let marks_idx = std::sync::Arc::new(QueueMarks::new(128));
@@ -12295,7 +12484,8 @@ void main() {
         LIST_VIEWS.with(|views| {
             let views = views.borrow();
             let entry = &views.as_ref().unwrap().made[&rec];
-            assert_eq!(entry.twin, victory_shader::emit::raw_views() != 0);
+            assert!(entry.twin);
+            assert_eq!(entry.twin_made, victory_shader::emit::raw_views() != 0);
         });
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
@@ -13045,7 +13235,14 @@ fn views_entry_alive(i: u32, generation: u32) -> bool {
     views
         .list
         .get(i as usize)
-        .is_some_and(|(_, current)| *current == generation)
+        .is_some_and(|slot| {
+            if slot.live && slot.generation == generation {
+                slot.touch(crate::frame::current());
+                true
+            } else {
+                false
+            }
+        })
 }
 
 fn mirror_cache_with_key_checked<R>(

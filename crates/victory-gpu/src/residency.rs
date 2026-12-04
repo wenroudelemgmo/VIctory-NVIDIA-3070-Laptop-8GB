@@ -179,7 +179,8 @@ fn volume_space(root: &str) -> Option<(u64, u64)> {
 
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
-static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static REAL_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static COMMIT_FLOOR_DIVISOR: AtomicU64 = AtomicU64::new(1);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -204,7 +205,7 @@ pub(crate) fn upload_refused() -> bool {
     crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
 }
 
-fn sample_commit(now: u64) -> u64 {
+fn sample_commit(now: u64) -> (u64, u64) {
     let next = NEXT_COMMIT_SAMPLE.load(Ordering::Relaxed);
     if now >= next
         && NEXT_COMMIT_SAMPLE
@@ -212,9 +213,12 @@ fn sample_commit(now: u64) -> u64 {
             .is_ok()
         && let Some(status) = memory_status()
     {
-        AVAILABLE_COMMIT.store(available_commit(&status), Ordering::Relaxed);
+        let divisor = if commit_growth(&status) >= 2 * GIB { 2 } else { 1 };
+        COMMIT_FLOOR_DIVISOR.store(divisor, Ordering::Relaxed);
+        REAL_COMMIT.store(status.ullAvailPageFile, Ordering::Release);
     }
-    AVAILABLE_COMMIT.load(Ordering::Relaxed)
+    let real = REAL_COMMIT.load(Ordering::Acquire);
+    (real, COMMIT_FLOOR_DIVISOR.load(Ordering::Relaxed))
 }
 
 /// Whether the shared GPU memory budget is under 10 GiB (7.2 GB on a
@@ -257,7 +261,8 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_upload_reserve(sample_commit(now), bake)
+    let (real, divisor) = sample_commit(now);
+    has_upload_reserve(real.saturating_mul(divisor), bake)
 }
 
 /// Whether the staging allocator may commit a brand-new OS upload buffer
@@ -268,7 +273,8 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    let (real, divisor) = sample_commit(now);
+    has_growth_reserve(real.saturating_mul(divisor), bake)
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -437,7 +443,7 @@ pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
         || SHARED_CRITICAL.load(Ordering::Relaxed)
-        || sample_commit(now) < 1536 * MIB
+        || sample_commit(now).0 < 1536 * MIB
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The

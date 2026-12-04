@@ -473,6 +473,9 @@ mod tests {
             // `reset()` recycles `between` (4 MiB) and outgrown `ind1m` (1 MiB), keeping `ind2m` on `list`.
             wait_submissions_idle();
             list.reset();
+            if super::bury_lag() > 0 {
+                drain_retired_uavs(STARTED.load(Ordering::Acquire));
+            }
             assert!(spare_has(ptrs[0], 1 << 20));
             assert!(spare_has(ptrs[2], 4 << 20));
             assert!(!spare_has(ptrs[1], 2 << 20));
@@ -480,6 +483,9 @@ mod tests {
             // Dropping `list` recycles `card_budget`, `ind2m` (2 MiB), and `batch_buf` into `UAV_SPARE`.
             wait_submissions_idle();
             drop(list);
+            if super::bury_lag() > 0 {
+                drain_retired_uavs(STARTED.load(Ordering::Acquire));
+            }
             assert!(spare_has(ptrs[1], 2 << 20));
             ptrs
         };
@@ -536,6 +542,9 @@ mod tests {
             assert_eq!(host.log_messages(), None, "D3D12 debug layer clean on pooled reuse");
             assert!(UAV_SPARE_STATS[0].load(Ordering::Relaxed) >= hits_before + 3);
             wait_submissions_idle();
+        }
+        if super::bury_lag() > 0 {
+            drain_retired_uavs(STARTED.load(Ordering::Acquire));
         }
 
         // Pressure trim evicts all pooled buffers cleanly.

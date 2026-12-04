@@ -894,7 +894,7 @@ fn card_admission(size: u64, len: u64) -> Result<(), crate::residency::Fallback>
     if !host.card_ready() {
         return Err(Fallback::HostUnavailable);
     }
-    let hundredths = if card_room_kept_on() { 97 } else { 80 };
+    let hundredths = if card_room_kept_on() { 92 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * hundredths
     {

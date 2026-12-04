@@ -744,6 +744,9 @@ fn only_what_differs_goes_up() {
     if std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0") {
         assert_eq!(again, []);
         assert_eq!(written, [(2 * PAGE + 128, 2 * PAGE + 132), (2 * PAGE + 136, 2 * PAGE + 144)]);
+    } else if std::env::var_os("VICTORY_TAKE_BLOCKS").is_none_or(|v| v != "0") {
+        assert_eq!(again, []);
+        assert_eq!(written, [(2 * PAGE, 2 * PAGE + 4096)]);
     } else {
         assert_eq!(again, [(PAGE, 2 * PAGE)]);
         assert_eq!(written, [(2 * PAGE, 3 * PAGE)]);
