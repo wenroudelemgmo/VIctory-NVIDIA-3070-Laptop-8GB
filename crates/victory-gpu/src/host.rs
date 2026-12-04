@@ -5109,8 +5109,8 @@ struct Sent {
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
-    /// Pooled barrier preludes held until the GPU submission completes.
-    barriers: PooledPreludes,
+    /// Pooled static barrier lists held until the GPU submission completes.
+    barriers: parts::PooledBarriers,
     /// Published ([`split_send`]): what the thread that sends it does.
     handoff: Option<Box<Handoff>>,
 }
@@ -5644,8 +5644,8 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
-    /// Pooled barrier preludes held until the flight lands on the GPU.
-    barriers: PooledPreludes,
+    /// Pooled static barrier lists held until the flight lands on the GPU.
+    barriers: parts::PooledBarriers,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -7397,7 +7397,7 @@ mod prelude;
 pub(crate) use prelude::{PRELUDES_ALIVE, PRELUDES_GONE, trim_preludes_on_pressure};
 #[cfg(feature = "diagnostics")]
 pub(crate) use prelude::{PRELUDES_TAKEN, preludes_spare};
-use prelude::{PooledPreludes, give_prelude_one, give_preludes, prelude_pool, take_prelude, take_prelude_from_pool};
+use prelude::{give_prelude_one, prelude_pool, take_prelude_from_pool};
 mod pacing;
 mod prio;
 mod recycle;
@@ -9418,7 +9418,7 @@ impl Host {
                         detached.release_scratch();
                         detached.host().recycle_read_backs();
                     }
-                    give_preludes(std::mem::take(&mut flight.barriers));
+                    parts::give_barriers(std::mem::take(&mut flight.barriers));
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
@@ -9929,7 +9929,7 @@ impl Host {
             h.lists.push(Some(behind));
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
-        let mut barriers = PooledPreludes::default();
+        let mut barriers = parts::PooledBarriers::default();
         let part_cuts: Vec<usize> = h
             .parts
             .iter()
@@ -10099,7 +10099,7 @@ impl Host {
                             detached.release_tables();
                             detached.release_scratch();
                         }
-                        give_preludes(std::mem::take(&mut flight.barriers));
+                        parts::give_barriers(std::mem::take(&mut flight.barriers));
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
@@ -10645,7 +10645,7 @@ impl Host {
                 own,
                 texture_back_ranges,
                 writes,
-                barriers: PooledPreludes::default(),
+                barriers: parts::PooledBarriers::default(),
                 handoff: Some(Box::new(handoff)),
             };
             batch.give_back();
@@ -10689,7 +10689,7 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let mut barriers = PooledPreludes::default();
+            let mut barriers = parts::PooledBarriers::default();
             let part_cuts: Vec<usize> = parts
                 .iter()
                 .filter(|&&n| n > 0)

@@ -83,7 +83,7 @@ pub(crate) fn card_over_budget_lately() -> bool {
     }
     let over = host_buffers_constrained(
         host().and_then(|h| h.video_memory()),
-        crate::residency::pressured(),
+        crate::residency::critical_commit(),
     );
     LAST.store((tenth << 1) | u64::from(over), Ordering::Relaxed);
     over

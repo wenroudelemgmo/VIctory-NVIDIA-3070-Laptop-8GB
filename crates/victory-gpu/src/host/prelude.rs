@@ -19,7 +19,13 @@ fn preludes_kept() -> usize {
 }
 
 fn prelude_pressure_keep(critical: bool) -> usize {
-    if critical { 0 } else { 16 }
+    if critical {
+        0
+    } else if crate::residency::small_host_ram() {
+        48
+    } else {
+        128
+    }
 }
 
 /// Drops excess idle prelude command allocators/lists under host RAM pressure
@@ -78,11 +84,6 @@ pub(super) fn take_prelude_from_pool() -> Option<(Prelude, u64)> {
     taken
 }
 
-/// Takes a prelude from [`PRELUDES`] or creates a fresh one on `host`.
-pub(super) fn take_prelude(host: &Host) -> Option<(Prelude, u64)> {
-    take_prelude_from_pool().or_else(|| host.make_prelude().map(|p| (p, now_ms())))
-}
-
 /// Returns a single prelude back to [`PRELUDES`] (or drops overflow outside the lock).
 pub(super) fn give_prelude_one(prelude: (Prelude, u64)) {
     if !prelude_pool() {
@@ -91,7 +92,9 @@ pub(super) fn give_prelude_one(prelude: (Prelude, u64)) {
         PRELUDES_GONE.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let cap = if crate::residency::pressured() {
+    let cap = if crate::residency::critical_commit() {
+        0
+    } else if crate::residency::pressured() {
         prelude_pressure_keep(false)
     } else {
         preludes_kept()
@@ -104,38 +107,5 @@ pub(super) fn give_prelude_one(prelude: (Prelude, u64)) {
         drop(prelude);
         PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         PRELUDES_GONE.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// Owns pooled barrier preludes across an in-flight GPU submission so their
-/// command allocators remain alive until the fence finishes, and guarantees
-/// [`PRELUDES_ALIVE`]/[`PRELUDES_GONE`] accounting if dropped early.
-#[derive(Default)]
-pub(super) struct PooledPreludes(pub(super) Vec<(Prelude, u64)>);
-
-impl PooledPreludes {
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub(super) fn push(&mut self, item: (Prelude, u64)) {
-        self.0.push(item);
-    }
-}
-
-impl Drop for PooledPreludes {
-    fn drop(&mut self) {
-        if !self.0.is_empty() {
-            let n = self.0.len() as u64;
-            PRELUDES_ALIVE.fetch_sub(n, Ordering::Relaxed);
-            PRELUDES_GONE.fetch_add(n, Ordering::Relaxed);
-        }
-    }
-}
-
-/// Returns barrier preludes after their GPU submission has completed.
-pub(super) fn give_preludes(mut list: PooledPreludes) {
-    for prelude in std::mem::take(&mut list.0) {
-        give_prelude_one(prelude);
     }
 }

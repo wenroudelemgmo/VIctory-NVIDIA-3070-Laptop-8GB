@@ -115,11 +115,15 @@ fn sweep_once(now: u64) {
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     send::tick();
     let pressured = crate::residency::pressured();
+    let critical = crate::residency::critical_commit();
     if pressured {
-        if idle_reclaim() {
+        if idle_reclaim() && (critical || !keep_host_buffers() || card_over_budget_lately()) {
             crate::list::trim_idle(now);
         }
-        trim_preludes_on_pressure(false);
+        trim_preludes_on_pressure(critical);
+        if critical {
+            parts::trim_barriers();
+        }
         trim_spare_uploads();
         trim_spare_chunks();
         crate::texback::sweep_read_backs();

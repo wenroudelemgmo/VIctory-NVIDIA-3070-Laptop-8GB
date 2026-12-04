@@ -88,66 +88,126 @@ pub(super) fn parts_line(frames: f64, submissions: f64) {
     }
 }
 
+/// Pre-recorded static global enhanced-barrier command list + its allocator.
+/// Recorded once and never reset; each instance is owned exclusively by one
+/// in-flight GPU submission until its fence completes, then returned to
+/// [`BARRIER_POOL`].
+type StaticBarrier = (ID3D12CommandAllocator, ID3D12CommandList);
+
+static BARRIER_POOL: Mutex<Vec<StaticBarrier>> = Mutex::new(Vec::new());
+
+/// Maximum idle pre-recorded static barrier lists retained in [`BARRIER_POOL`].
+const BARRIERS_KEPT: usize = 64;
+
+/// Owns static barrier lists across an in-flight GPU submission so their
+/// command allocators remain alive until the fence finishes.
+#[derive(Default)]
+pub(super) struct PooledBarriers(Vec<StaticBarrier>);
+
+impl PooledBarriers {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Returns static barrier lists to [`BARRIER_POOL`] after their GPU submission
+/// has completed (dropping overflow or under critical commit pressure).
+pub(super) fn give_barriers(mut list: PooledBarriers) {
+    let items = std::mem::take(&mut list.0);
+    if items.is_empty() {
+        return;
+    }
+    if crate::residency::critical_commit() {
+        sweep_free::drop_aside_all(items);
+        return;
+    }
+    let mut overflow = Vec::new();
+    {
+        let mut pool = BARRIER_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        for item in items {
+            if pool.len() < BARRIERS_KEPT {
+                pool.push(item);
+            } else {
+                overflow.push(item);
+            }
+        }
+    }
+    if !overflow.is_empty() {
+        sweep_free::drop_aside_all(overflow);
+    }
+}
+
+/// Releases all idle static barrier lists under critical memory pressure.
+pub(super) fn trim_barriers() {
+    let dropped: Vec<StaticBarrier> = {
+        let mut pool = BARRIER_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *pool)
+    };
+    if !dropped.is_empty() {
+        sweep_free::drop_aside_all(dropped);
+    }
+}
+
+fn make_static_barrier(host: &Host) -> Option<StaticBarrier> {
+    // SAFETY: plain COM creation + single static global enhanced barrier record + close.
+    let made: windows::core::Result<StaticBarrier> = unsafe {
+        (|| {
+            let allocator: ID3D12CommandAllocator =
+                host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList =
+                host.device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            let _list7: ID3D12GraphicsCommandList7 = list.cast()?;
+            place::wait_for_all_list(host, &list);
+            list.Close()?;
+            let cmd: ID3D12CommandList = list.cast()?;
+            Ok((allocator, cmd))
+        })()
+    };
+    match made {
+        Ok(b) => Some(b),
+        Err(e) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    error = %e,
+                    "a barrier between joined parts did not record: they go in calls of their own"
+                );
+            });
+            None
+        }
+    }
+}
+
+fn take_static_barrier(host: &Host) -> Option<StaticBarrier> {
+    if let Some(b) = BARRIER_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        return Some(b);
+    }
+    make_static_barrier(host)
+}
+
 impl Host {
-    /// Records pooled global enhanced-barrier command lists before each interior
-    /// part cut in `at` when `VICTORY_PARTS_ONE_CALL=1`, returning `Ok(merged)`
-    /// on success or `Err(lists)` to fall back to separate `ExecuteCommandLists` calls.
+    /// Borrows pre-recorded static global enhanced-barrier command lists before
+    /// each interior part cut in `at` when `VICTORY_PARTS_ONE_CALL=1`, returning
+    /// `Ok(merged)` on success or `Err(lists)` to fall back to separate
+    /// `ExecuteCommandLists` calls.
     fn parts_in_one(
         &self,
         lists: Vec<Option<ID3D12CommandList>>,
         at: &[usize],
-        barriers_out: &mut PooledPreludes,
+        barriers_out: &mut PooledBarriers,
     ) -> Result<Vec<Option<ID3D12CommandList>>, Vec<Option<ID3D12CommandList>>> {
         if !place::enhanced_barriers(self) {
             return Err(lists);
         }
         let mut barrier_lists = Vec::with_capacity(at.len());
-        let rollback = |out: &mut PooledPreludes| give_preludes(std::mem::take(out));
         for _ in at {
-            let Some((mut prelude, mut made)) = take_prelude(self) else {
-                rollback(barriers_out);
+            let Some(barrier) = take_static_barrier(self) else {
+                give_barriers(std::mem::take(barriers_out));
                 return Err(lists);
             };
-            if prelude.1.cast::<ID3D12GraphicsCommandList7>().is_err() {
-                barriers_out.push((prelude, made));
-                rollback(barriers_out);
-                return Err(lists);
-            }
-            let fresh = allocator_refresh(&mut prelude.0, &mut made, &ALLOCATOR_TRIMS[1]);
-            // SAFETY: a pooled list the card is done with; its allocator is reset or fresh.
-            let recorded = unsafe {
-                (if fresh { Ok(()) } else { prelude.0.Reset() }).and_then(|()| {
-                    prelude.1.Reset(&prelude.0, None)?;
-                    place::wait_for_all_list(self, &prelude.1);
-                    prelude.1.Close()
-                })
-            };
-            let list = prelude.1.cast::<ID3D12CommandList>().ok();
-            match (recorded, list) {
-                (Ok(()), Some(list)) => {
-                    barriers_out.push((prelude, made));
-                    barrier_lists.push(list);
-                }
-                (Err(e), _) => {
-                    drop(prelude);
-                    PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
-                    PRELUDES_GONE.fetch_add(1, Ordering::Relaxed);
-                    rollback(barriers_out);
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| {
-                        tracing::warn!(
-                            error = %e,
-                            "a barrier between joined parts did not record: they go in calls of their own"
-                        );
-                    });
-                    return Err(lists);
-                }
-                (Ok(()), None) => {
-                    barriers_out.push((prelude, made));
-                    rollback(barriers_out);
-                    return Err(lists);
-                }
-            }
+            barrier_lists.push(barrier.1.clone());
+            barriers_out.0.push(barrier);
         }
         let mut iter = barrier_lists.into_iter();
         Ok(with_barriers(lists, at, || iter.next()))
@@ -158,7 +218,7 @@ impl Host {
         lists: Vec<Option<ID3D12CommandList>>,
         part_cuts: &[usize],
         card_check: Option<&ID3D12CommandList>,
-        barriers: &mut PooledPreludes,
+        barriers: &mut PooledBarriers,
     ) -> PreparedParts {
         let check_at = check_cut::card_check_cut(&lists, card_check);
         // Only merge interior part cuts strictly ahead of `card_check` so
