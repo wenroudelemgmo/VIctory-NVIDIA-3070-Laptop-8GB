@@ -29,6 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
+use std::time::Instant;
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -96,11 +97,15 @@ impl Journal {
 /// the asking it took the page at): the parts to take again, a bit for each
 /// 4 KiB, in the same order.
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
-    if pages.is_empty() {
+    parts_written_for(pages.iter().copied())
+}
+
+pub(crate) fn parts_written_for(pages: impl ExactSizeIterator<Item = (usize, u64)>) -> Vec<u16> {
+    if pages.len() == 0 {
         return Vec::new();
     }
     let j = journal();
-    pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
+    pages.map(|(page, taken)| j.parts_since(page, taken)).collect()
 }
 
 pub(crate) fn page_parts_written(page: usize, taken: u64) -> u16 {
@@ -486,35 +491,41 @@ impl PageEpochs {
         true
     }
 
-    #[allow(dead_code)]
     fn collect_range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
         self.collect_after(first, last, 0)
     }
 
     /// Collects only newer writes so a clean range needs no result allocation (Darner 595c42ea7).
     fn collect_after(&self, first: usize, last: usize, since: u64) -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        self.any_matching(first, last, since, |page, epoch| {
+            out.push((page, epoch));
+            false
+        });
+        out
+    }
+
+    fn any_after(&self, first: usize, last: usize, since: u64) -> bool {
+        self.any_matching(first, last, since, |_, _| true)
+    }
+
+    /// Walks the allocated shards in page order and stops at the first match.
+    /// As in Hybrid 33560aa02, only the caller asking for records allocates.
+    fn any_matching(
+        &self,
+        first: usize,
+        last: usize,
+        since: u64,
+        mut matches: impl FnMut(usize, u64) -> bool,
+    ) -> bool {
         use std::sync::atomic::Ordering::Acquire;
         if first >= last || last > Self::MAX_PAGES {
-            return Vec::new();
+            return false;
         }
         if last == first + 1 {
-            let l0 = first >> Self::L0_SHIFT;
-            let mid_ptr = self.0[l0].load(Acquire);
-            if mid_ptr.is_null() {
-                return Vec::new();
-            }
-            // SAFETY: non-null and permanently allocated.
-            let mid = unsafe { &*mid_ptr };
-            let leaf_ptr = mid[(first >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
-            if leaf_ptr.is_null() {
-                return Vec::new();
-            }
-            // SAFETY: non-null and permanently allocated.
-            let leaf = unsafe { &*leaf_ptr };
-            let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
-            return if w > since { vec![(first, w)] } else { Vec::new() };
+            let w = self.page_epoch(first);
+            return w > since && matches(first, w);
         }
-        let mut out = Vec::new();
         let mut page = first;
         while page < last {
             let l0 = page >> Self::L0_SHIFT;
@@ -538,60 +549,7 @@ impl PageEpochs {
                 let leaf = unsafe { &*leaf_ptr };
                 while page < l1_end {
                     let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
-                    if w > since {
-                        out.push((page, w));
-                    }
-                    page += 1;
-                }
-            }
-        }
-        out
-    }
-
-    fn any_after(&self, first: usize, last: usize, since: u64) -> bool {
-        use std::sync::atomic::Ordering::Acquire;
-        if first >= last || last > Self::MAX_PAGES {
-            return false;
-        }
-        if last == first + 1 {
-            let l0 = first >> Self::L0_SHIFT;
-            let mid_ptr = self.0[l0].load(Acquire);
-            if mid_ptr.is_null() {
-                return false;
-            }
-            // SAFETY: non-null and permanently allocated.
-            let mid = unsafe { &*mid_ptr };
-            let leaf_ptr = mid[(first >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
-            if leaf_ptr.is_null() {
-                return false;
-            }
-            // SAFETY: non-null and permanently allocated.
-            let leaf = unsafe { &*leaf_ptr };
-            return leaf[first & (Self::L2_LEN - 1)].load(Acquire) > since;
-        }
-        let mut page = first;
-        while page < last {
-            let l0 = page >> Self::L0_SHIFT;
-            let mid_ptr = self.0[l0].load(Acquire);
-            if mid_ptr.is_null() {
-                page = ((l0 + 1) << Self::L0_SHIFT).min(last);
-                continue;
-            }
-            // SAFETY: non-null and permanently allocated.
-            let mid = unsafe { &*mid_ptr };
-            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
-            while page < l0_end {
-                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
-                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
-                let leaf_ptr = mid[l1].load(Acquire);
-                if leaf_ptr.is_null() {
-                    page = l1_end;
-                    continue;
-                }
-                // SAFETY: non-null and permanently allocated.
-                let leaf = unsafe { &*leaf_ptr };
-                while page < l1_end {
-                    if leaf[page & (Self::L2_LEN - 1)].load(Acquire) > since {
+                    if w > since && matches(page, w) {
                         return true;
                     }
                     page += 1;
@@ -966,6 +924,18 @@ fn refusals<T>(f: impl FnOnce(&mut std::collections::HashSet<(usize, usize)>) ->
     })
 }
 
+/// The frequency and weight for aggregate hot-query timing (Lap a7ee2d9b9).
+pub(crate) const TIMING_SAMPLE: u64 = 16;
+
+pub(crate) fn sampled_timing() -> Option<Instant> {
+    thread_local! {
+        static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let calls = CALLS.get().wrapping_add(1);
+    CALLS.set(calls);
+    calls.is_multiple_of(TIMING_SAMPLE).then(Instant::now)
+}
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
@@ -983,9 +953,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         let mut granularity = 0;
         let sample_cost = crate::askcost::on();
-        let cost_started = sample_cost.then(std::time::Instant::now);
-        #[cfg(feature = "diagnostics")]
-        let started = cost_started.unwrap_or_else(std::time::Instant::now);
+        let started = (sample_cost || cfg!(feature = "diagnostics")).then(Instant::now);
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -997,15 +965,14 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 &mut granularity,
             )
         } != 0;
-        if let Some(t0) = cost_started
-            && !failed
-        {
-            crate::askcost::sample((last - first) as u64, count as u64, t0.elapsed().as_nanos() as u64);
+        let elapsed = started.map_or(0, |at| at.elapsed().as_nanos() as u64);
+        if sample_cost && !failed {
+            crate::askcost::sample((last - first) as u64, count as u64, elapsed);
         }
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
-            tally(11, started.elapsed().as_nanos() as u64);
+            tally(11, elapsed);
         }
         if failed {
             if keep_refusals() {
@@ -1022,8 +989,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(12, count as u64);
             use crate::copystat::{C, add};
             add(C::Watches, 1);
-            add(C::WatchUs, started.elapsed().as_micros() as u64);
-            slow(started.elapsed().as_micros() as u64);
+            add(C::WatchUs, elapsed / 1_000);
+            slow(elapsed / 1_000);
             tally(0, 1);
             tally(1, ((last - first) * (PAGE >> 10)) as u64);
         }
@@ -1703,26 +1670,34 @@ fn ahead_contains(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
     }
 }
 
-/// What [`writes`] would say of `[start, end)` from the journal alone, if
-/// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
-/// pages written since tracking began and the asking that last found each
-/// written, with the number of the asking that stands (as [`writes`] gives
-/// it). `None` if the kernel would have to be asked.
-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+/// Tests recorded page epochs where the journal already covers the range.
+/// `None` means the kernel would have to be asked.
+pub(crate) fn asked_any(start: usize, end: usize, mut matches: impl FnMut(usize, u64) -> bool) -> Option<bool> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    let of = |j: &Journal| {
-        if j.sync_epochs {
-            WRITTEN_EPOCHS.collect_range(first, last)
-        } else {
-            j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()
-        }
+    asked_epoch(&j, first, last)?;
+    Some(if j.sync_epochs {
+        WRITTEN_EPOCHS.any_matching(first, last, 0, matches)
+    } else {
+        j.written.range(first..last).any(|(&p, &w)| matches(p, w))
+    })
+}
+
+fn asked_epoch(j: &Journal, first: usize, last: usize) -> Option<u64> {
+    ahead_asking(&j.ahead, first, last).or_else(|| owned(first, last).then(next_asking))
+}
+
+#[cfg(test)]
+fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = journal();
+    let epoch = asked_epoch(&j, first, last)?;
+    let pages = if j.sync_epochs {
+        WRITTEN_EPOCHS.collect_range(first, last)
+    } else {
+        j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()
     };
-    if let Some(asked_at) = ahead_asking(&j.ahead, first, last) {
-        return Some((asked_at, of(&j)));
-    }
-    // Its owner tells its writes: an asking of its own, with nothing asked.
-    owned(first, last).then(|| (next_asking(), of(&j)))
+    Some((epoch, pages))
 }
 
 /// Whether [`writes`] of `[start, end)` would wait for another thread's
@@ -6170,6 +6145,26 @@ mod parts_tests {
         let one = [AtomicU64::new(11)];
         assert!(!table.all_within(high, high + 1, &one, 0, false));
         assert!(table.all_within(high, high + 1, &one, 12, false));
+    }
+
+    #[test]
+    fn page_epoch_walk_stops_at_a_match_and_collects_in_order() {
+        let table = PageEpochs::new();
+        let high = 1 << PageEpochs::L0_SHIFT;
+        table.set(high + 1, 9);
+        table.set(1, 8);
+        table.set(2, 7);
+        let mut visited = 0;
+        assert!(table.any_matching(0, high + 2, 7, |page, epoch| {
+            visited += 1;
+            assert_eq!((page, epoch), (1, 8));
+            true
+        }));
+        assert_eq!(visited, 1);
+        assert_eq!(table.collect_after(0, high + 2, 7), [(1, 8), (high + 1, 9)]);
+        assert!(!table.any_after(0, high + 2, 9));
+        assert!(!table.any_after(1, 0, 0));
+        assert!(table.collect_range(0, PageEpochs::MAX_PAGES + 1).is_empty());
     }
 }
 

@@ -17,6 +17,7 @@ use super::*;
 pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 
 /// What is being found, until it is.
+#[derive(Default)]
 pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);
 
 /// Since the last frame line: microseconds lists waited at their close (or submission).
@@ -67,12 +68,35 @@ impl Sweeps {
         work: impl FnOnce() -> Vec<Refresh> + Send + 'static,
     ) -> (bool, std::sync::Arc<Coming>) {
         let mut newest = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (started, pass) = Self::register(&mut newest, frame);
+        if started {
+            begin(pass.clone(), work);
+        }
+        (started, pass)
+    }
+
+    /// Inline heap passes also need a ticket when thin lists may submit out
+    /// of recording order (Darner 12285298f). Only a list using this heap
+    /// can wait on its pass.
+    pub(crate) fn for_frame_here(
+        &self,
+        frame: u64,
+        work: impl FnOnce() -> Vec<Refresh>,
+    ) -> (bool, std::sync::Arc<Coming>) {
+        let (started, pass) = Self::register(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()), frame);
+        if started {
+            pass.found(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default());
+        }
+        (started, pass)
+    }
+
+    fn register(newest: &mut Option<(u64, std::sync::Arc<Coming>)>, frame: u64) -> (bool, std::sync::Arc<Coming>) {
         if let Some((started, pass)) = newest.as_ref()
             && *started >= frame
         {
             return (false, pass.clone());
         }
-        let pass = begin(work);
+        let pass = std::sync::Arc::new(Coming::default());
         *newest = Some((frame, pass.clone()));
         (true, pass)
     }
@@ -87,15 +111,13 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// `work` begins on the thread for it, one after another; here and now if
 /// there is no such thread.
-fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std::sync::Arc<Coming> {
+fn begin(coming: std::sync::Arc<Coming>, work: impl FnOnce() -> Vec<Refresh> + Send + 'static) {
     static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = OnceLock::new();
-    let coming = std::sync::Arc::new(Coming(Mutex::new(None), std::sync::Condvar::new()));
-    let told = coming.clone();
     let job: Job = Box::new(move || {
         // (However it ends, the list that waits goes on.)
         let _aside = crate::timeline::span("beside: the heap's views");
         let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default();
-        told.found(found);
+        coming.found(found);
     });
     let thread = THREAD.get_or_init(|| {
         let (send, jobs) = std::sync::mpsc::channel::<Job>();
@@ -121,7 +143,6 @@ fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std::sync::Arc
         }
         None => job(),
     }
-    coming
 }
 
 #[cfg(test)]
@@ -131,7 +152,7 @@ mod tests {
     #[test]
     fn what_is_found_is_waited_for_and_a_panic_lets_the_list_go_on() {
         let (go, wait) = std::sync::mpsc::channel::<()>();
-        let coming = begin(move || {
+        let (_, coming) = Sweeps::default().for_frame(0, move || {
             let _ = wait.recv();
             Vec::new()
         });
@@ -139,8 +160,24 @@ mod tests {
         go.send(()).unwrap();
         assert!(coming.take().is_empty());
         coming.wait();
-        assert!(begin(|| panic!("a panic of the work")).take().is_empty());
-        assert!(begin(Vec::new).take().is_empty());
+        let sweeps = Sweeps::default();
+        assert!(sweeps.for_frame(0, || panic!("a panic of the work")).1.take().is_empty());
+        assert!(sweeps.for_frame(1, Vec::new).1.take().is_empty());
+    }
+
+    #[test]
+    fn inline_pass_is_published_before_work_for_dependent_lists() {
+        let sweeps = Sweeps::default();
+        let other_heap = Sweeps::default();
+        let (started, finished) = sweeps.for_frame_here(1, || {
+            let (started, pending) = sweeps.for_frame_here(1, || panic!("repeat pass"));
+            assert!(!started);
+            assert!(pending.0.lock().unwrap().is_none());
+            assert!(other_heap.for_frame_here(1, Vec::new).1.take().is_empty());
+            Vec::new()
+        });
+        assert!(started);
+        assert!(finished.take().is_empty());
     }
 
     #[test]

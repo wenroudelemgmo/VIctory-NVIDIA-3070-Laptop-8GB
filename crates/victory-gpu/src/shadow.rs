@@ -6083,6 +6083,7 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
     out
 }
 
+#[cfg(test)]
 fn stale_pages_in_atomic(
     base: usize,
     copied: &[AtomicU64],
@@ -7064,6 +7065,7 @@ impl Shadow {
     /// shortcut: what shaders wrote is found by keeping the range's bytes
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         self.gpu_writes_with_quiet(list, address, len, true);
     }
@@ -7773,7 +7775,7 @@ impl Shadow {
     /// title bytes behind: a range shaders may be writing holds a page the
     /// title wrote since the copy last took it. The answer comes from the
     /// write-watch journal alone, as the submission's one asking left it
-    /// (`crate::watch::asked`); where the journal cannot say (memory not
+    /// (`crate::watch::asked_any`); where the journal cannot say (memory not
     /// write-watched, a range not asked about) it is yes. A page the copy
     /// never took whole counts as written if the title ever wrote it.
     ///
@@ -7803,9 +7805,18 @@ impl Shadow {
         let base = start / PAGE;
         let all_copied = self.uncopied_pages.load(Ordering::Acquire) == 0;
         let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in_atomic(base, &self.copied, all_copied, a, e, &written).is_empty(),
-            None => true,
+        busy.into_iter().any(|(a, e)| {
+            let first = (a / PAGE).max(base) - base;
+            let last = e.div_ceil(PAGE).min(base + self.copied.len()) - base;
+            if !all_copied && self.copied.get(first..last).is_some_and(|pages| {
+                pages.iter().any(|p| p.load(Ordering::Acquire) == 0)
+            }) {
+                return true;
+            }
+            crate::watch::asked_any(a, e, |page, epoch| {
+                page.checked_sub(base).and_then(|i| self.copied.get(i))
+                    .is_some_and(|taken| epoch > taken.load(Ordering::Acquire))
+            }).unwrap_or(true)
         })
     }
 
@@ -7874,24 +7885,16 @@ impl Shadow {
             }
             // For write-watched copies, optionally query 4 KiB dirty bitmasks once so
             // unchanged sub-pages are skipped (guarded views report WHOLE).
-            let page_parts: Vec<u16> = if merge_parts() && self.watched.load(Ordering::Relaxed) == 1 {
-                let known: Vec<(usize, u64)> = stale.iter().copied().filter(|&(_, t)| t != 0).collect();
-                if known.is_empty() {
-                    Vec::new()
-                } else {
-                    let got = crate::watch::parts_written(&known);
-                    let mut out = Vec::with_capacity(stale.len());
-                    let mut gi = 0usize;
-                    for &(_, t) in &stale {
-                        if t == 0 {
-                            out.push(u16::MAX);
-                        } else {
-                            out.push(got[gi]);
-                            gi += 1;
-                        }
+            let page_parts: Vec<u16> = if merge_parts() && self.watched.load(Ordering::Relaxed) == 1
+                && stale.iter().any(|&(_, t)| t != 0)
+            {
+                let mut parts = crate::watch::parts_written(&stale);
+                for (&(_, taken), parts) in stale.iter().zip(&mut parts) {
+                    if taken == 0 {
+                        *parts = u16::MAX;
                     }
-                    out
                 }
+                parts
             } else {
                 Vec::new()
             };

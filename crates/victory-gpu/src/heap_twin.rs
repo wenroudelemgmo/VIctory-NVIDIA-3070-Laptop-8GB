@@ -352,13 +352,16 @@ fn copy_runs(pages: &[usize], parts: &[u16], from: usize, to: usize) -> Vec<(usi
 }
 
 fn sync_run(t: &Twin, from: usize, to: usize, since: u64) -> Option<u64> {
-    let asking = std::time::Instant::now();
+    let asking = crate::watch::sampled_timing();
     let Some((now, pages)) = crate::watch::writes_after(from, to, false, since) else {
         STATS[3].fetch_add(1, Relaxed);
         return None;
     };
-    let parts = crate::watch::parts_written(&pages.iter().map(|&(p, _)| (p, since)).collect::<Vec<_>>());
-    STATS[4].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
+    let parts = crate::watch::parts_written_for(pages.iter().map(|&(p, _)| (p, since)));
+    if let Some(at) = asking {
+        let us = at.elapsed().as_nanos() as u64 * crate::watch::TIMING_SAMPLE / 1_000;
+        STATS[4].fetch_add(us, Relaxed);
+    }
     let pages: Vec<usize> = pages.iter().map(|&(p, _)| p).collect();
     let mut copied = 0u64;
     for (a, b) in copy_runs(&pages, &parts, from, to) {
@@ -420,7 +423,7 @@ pub(crate) fn log(frames: f64) {
     }
     let s = STATS.each_ref().map(|s| s.swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "the twin of the title's graphics heap (VICTORY_HEAP_TWIN=1), per frame: {:.1} syncs ({:.1} left out, covered), {:.0} parts of 4 KiB copied ({:.1} MB), {:.2} ms ({:.2} asking the write watch); {:.1} askings the kernel could not answer; {:.1} found covered once waited for; ahead: {:.1} syncs, {:.2} ms",
+        "the twin of the title's graphics heap (VICTORY_HEAP_TWIN=1), per frame: {:.1} syncs ({:.1} left out, covered), {:.0} parts of 4 KiB copied ({:.1} MB), {:.2} ms ({:.2} asking the write watch, sampled); {:.1} askings the kernel could not answer; {:.1} found covered once waited for; ahead: {:.1} syncs, {:.2} ms",
         s[0],
         s[5],
         s[1],

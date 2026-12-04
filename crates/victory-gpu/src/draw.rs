@@ -4009,6 +4009,12 @@ impl State {
             if !began {
                 return Some(gpu);
             }
+        } else if crate::list::thin::on() {
+            let (began, pass) = host.buffer_pass.for_frame_here(frame, || heap_buffer_pass(heap, host, frame));
+            list.refreshes_coming(pass);
+            if !began {
+                return Some(gpu);
+            }
         } else {
             if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
                 return Some(gpu);

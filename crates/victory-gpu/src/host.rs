@@ -4368,6 +4368,9 @@ enum Step {
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    /// Texture passes opened when this list closed. An unknown list waits for
+    /// all passes open at submission.
+    upload_mark: Option<u64>,
     framegen_camera: crate::streamline::fsr::camera::Recording,
     /// The list's steps, in order (through [`Deferred::steps`], which puts
     /// the refreshes gathered so far in front of whatever comes next).
@@ -4599,6 +4602,7 @@ impl Deferred {
         self.budget_zeroed = false;
         self.indirect_readable = 0;
         self.framegen_camera = Default::default();
+        self.upload_mark = None;
         self.detiles.clear();
         self.placed_written.clear();
         self.placed_cbv = None;
@@ -10461,8 +10465,12 @@ impl Host {
         }
         next("submit: the lists' steps");
         batch.forwards = place::forwards(&air, runs);
-        let mut hoisted = if crate::texture::hoist::on() {
-            crate::texture::hoist::take()
+        let mut hoisted = if !runs.is_empty() && crate::texture::hoist::on() {
+            // The internal card-steps list does not record texture reads.
+            let mark = runs[usize::from(own.is_some())..].iter().try_fold(0u64, |latest, list| {
+                Some(latest.max(list.deferred().upload_mark?))
+            });
+            crate::texture::hoist::take(mark)
         } else {
             Vec::new()
         };
@@ -11374,6 +11382,9 @@ impl HostList {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
+        }
+        if crate::texture::hoist::on() {
+            self.deferred().upload_mark = Some(crate::texture::hoist::opened());
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
@@ -16215,7 +16226,7 @@ impl Meter {
         }) else {
             return;
         };
-        if drawn < 1000 {
+        if drawn < 50_000 {
             return;
         }
         static WORLD_SINCE: OnceLock<std::time::Instant> = OnceLock::new();

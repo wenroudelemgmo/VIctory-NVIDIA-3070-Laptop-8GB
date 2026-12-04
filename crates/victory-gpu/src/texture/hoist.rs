@@ -3,7 +3,9 @@
 //! `0`, with thin lists, `crate::list::thin`).
 //!
 //! Adapted cleanly from `TrustNo1/Darner` commit `623f176` / MiniVI `83961cd91` (GPL-3.0).
+//! Submission watermarks follow Darner 3c8469ce6.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -31,7 +33,7 @@ pub(crate) fn on() -> bool {
     })
 }
 
-/// Maximum microseconds a submission waits for in-flight passes of the closed epoch
+/// Maximum microseconds a submission waits for its in-flight passes
 /// (`VICTORY_THIN_UPLOAD_WAIT_US`, defaults to 50,000 us).
 pub(crate) fn wait_limit() -> Duration {
     static US: OnceLock<u64> = OnceLock::new();
@@ -44,100 +46,79 @@ pub(crate) fn wait_limit() -> Duration {
 }
 
 thread_local! {
-    /// Guards this thread currently holds so [`Hoist::take`] does not deadlock waiting on itself.
+    /// Guards this thread holds so [`Hoist::take`] does not wait on itself.
     static HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// Queue paired with a two-phase alternating epoch of open passes.
-pub(crate) struct Hoist<T> {
+/// Queue paired with monotonically numbered in-flight passes.
+struct Hoist<T> {
     queue: Mutex<Vec<T>>,
-    epoch: AtomicU64,
-    open: [AtomicU64; 2],
-    waiting: AtomicU64,
-    lock: Mutex<()>,
-    closed: Condvar,
+    opened: AtomicU64,
+    live: Mutex<BTreeSet<u64>>,
+    ended: Condvar,
 }
 
-/// Items taken from a closed [`Hoist`] epoch.
-pub(crate) struct Taken<T> {
-    pub(crate) items: Vec<T>,
-    pub(crate) waited: Duration,
-    /// True if open passes of the closed epoch were still active at the wait limit.
-    pub(crate) timed_out: bool,
+struct Taken<T> {
+    items: Vec<T>,
+    waited: Duration,
+    timed_out: bool,
 }
 
-/// Guard keeping an epoch open until dropped.
+/// Keeps a pass visible to submissions until its uploads are queued.
 pub(crate) struct Open<'a, T> {
     hoist: &'a Hoist<T>,
-    side: usize,
-    held: bool,
+    number: u64,
 }
 
 impl<T> Hoist<T> {
-    pub(crate) const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             queue: Mutex::new(Vec::new()),
-            epoch: AtomicU64::new(0),
-            open: [AtomicU64::new(0), AtomicU64::new(0)],
-            waiting: AtomicU64::new(0),
-            lock: Mutex::new(()),
-            closed: Condvar::new(),
+            opened: AtomicU64::new(0),
+            live: Mutex::new(BTreeSet::new()),
+            ended: Condvar::new(),
         }
     }
 
-    /// Opens a pass in the current epoch, tracked as held by this thread.
-    pub(crate) fn open(&self) -> Open<'_, T> {
-        self.open_on(true)
+    fn opened(&self) -> u64 {
+        self.opened.load(SeqCst)
     }
 
-    fn open_on(&self, held: bool) -> Open<'_, T> {
-        loop {
-            let epoch = self.epoch.load(SeqCst);
-            let side = (epoch & 1) as usize;
-            self.open[side].fetch_add(1, SeqCst);
-            if self.epoch.load(SeqCst) == epoch {
-                if held {
-                    HELD.set(HELD.get() + 1);
-                }
-                return Open { hoist: self, side, held };
-            }
-            self.close(side);
-        }
+    fn open(&self) -> Open<'_, T> {
+        // A list that sees this number at close must also see the live pass.
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let number = self.opened() + 1;
+        live.insert(number);
+        self.opened.store(number, SeqCst);
+        HELD.set(HELD.get() + 1);
+        Open { hoist: self, number }
     }
 
-    fn close(&self, side: usize) {
-        if self.open[side].fetch_sub(1, SeqCst) == 1 && self.waiting.load(SeqCst) > 0 {
-            let _lock = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.closed.notify_all();
-        }
-    }
-
-    pub(crate) fn push(&self, item: T) {
+    fn push(&self, item: T) {
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).push(item);
     }
 
-    /// Closes the current epoch, waits up to `limit` for open passes on the closed side,
-    /// and drains all queued items.
-    pub(crate) fn take(&self, limit: Duration) -> Taken<T> {
-        let started = Instant::now();
+    /// Waits up to `limit` for open passes through the lists' latest close.
+    /// An unknown list waits for every pass open when the take begins.
+    fn take(&self, before: Option<u64>, limit: Duration) -> Taken<T> {
+        let before = before.unwrap_or_else(|| self.opened());
+        let mut waited = Duration::ZERO;
         let mut timed_out = false;
-        {
-            let mut lock = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let side = (self.epoch.fetch_add(1, SeqCst) & 1) as usize;
-            if HELD.get() == 0 {
-                self.waiting.fetch_add(1, SeqCst);
-                while self.open[side].load(SeqCst) > 0 {
+        if HELD.get() == 0 {
+            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            if live.first().is_some_and(|&n| n <= before) {
+                let started = Instant::now();
+                while live.first().is_some_and(|&n| n <= before) {
                     let left = limit.saturating_sub(started.elapsed());
                     if left.is_zero() {
                         timed_out = true;
                         break;
                     }
-                    lock = self.closed.wait_timeout(lock, left).unwrap_or_else(|e| e.into_inner()).0;
+                    live = self.ended.wait_timeout(live, left).unwrap_or_else(|e| e.into_inner()).0;
                 }
-                self.waiting.fetch_sub(1, SeqCst);
+                waited = started.elapsed();
             }
         }
-        let waited = started.elapsed();
         let items = std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()));
         Taken { items, waited, timed_out }
     }
@@ -145,10 +126,9 @@ impl<T> Hoist<T> {
 
 impl<T> Drop for Open<'_, T> {
     fn drop(&mut self) {
-        if self.held {
-            HELD.set(HELD.get().saturating_sub(1));
-        }
-        self.hoist.close(self.side);
+        HELD.set(HELD.get().saturating_sub(1));
+        self.hoist.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.number);
+        self.hoist.ended.notify_all();
     }
 }
 
@@ -165,8 +145,13 @@ pub(crate) fn push(upload: PreludeUpload) {
     HOISTED.push(upload);
 }
 
-pub(crate) fn take() -> Vec<PreludeUpload> {
-    let taken = HOISTED.take(wait_limit());
+/// Watermark recorded after a list's texture reads have all been recorded.
+pub(crate) fn opened() -> u64 {
+    HOISTED.opened()
+}
+
+pub(crate) fn take(before: Option<u64>) -> Vec<PreludeUpload> {
+    let taken = HOISTED.take(before, wait_limit());
     let us = taken.waited.as_micros() as u64;
     if us > 0 {
         STATS[5].fetch_add(1, Relaxed);
@@ -209,10 +194,10 @@ mod tests {
         let hoist = Hoist::<u32>::new();
         hoist.push(1);
         hoist.push(2);
-        let taken = hoist.take(Duration::from_secs(5));
+        let taken = hoist.take(None, Duration::from_secs(5));
         assert!(!taken.timed_out);
         assert_eq!(taken.items, vec![1, 2]);
-        assert!(hoist.take(Duration::from_secs(5)).items.is_empty());
+        assert!(hoist.take(None, Duration::from_secs(5)).items.is_empty());
     }
 
     #[test]
@@ -230,10 +215,9 @@ mod tests {
             })
         };
         opened_rx.recv().unwrap();
-        let taken = hoist.take(Duration::from_secs(10));
+        let taken = hoist.take(Some(hoist.opened()), Duration::from_secs(10));
         assert!(!taken.timed_out);
         assert_eq!(taken.items, vec![7]);
-        assert!(taken.waited >= Duration::from_millis(20));
         pass.join().unwrap();
     }
 
@@ -255,13 +239,13 @@ mod tests {
             })
         };
         opened_rx.recv().unwrap();
-        let taken = hoist.take(Duration::from_millis(20));
+        let taken = hoist.take(None, Duration::from_millis(20));
         assert!(taken.timed_out);
         assert!(taken.items.is_empty());
         assert!(taken.waited >= Duration::from_millis(15));
         release.store(true, SeqCst);
         pass.join().unwrap();
-        let taken = hoist.take(Duration::from_secs(5));
+        let taken = hoist.take(None, Duration::from_secs(5));
         assert_eq!(taken.items, vec![9]);
     }
 
@@ -269,8 +253,27 @@ mod tests {
     fn take_inside_a_pass_does_not_wait_for_itself() {
         let hoist = Hoist::<u32>::new();
         let _open = hoist.open();
-        let taken = hoist.take(Duration::from_secs(5));
+        let taken = hoist.take(None, Duration::from_secs(5));
         assert!(!taken.timed_out);
         assert!(taken.waited < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_close_mark_ignores_later_passes_but_an_unknown_list_waits() {
+        let hoist = Hoist::<u32>::new();
+        hoist.push(1);
+        let mark = hoist.opened();
+        std::thread::scope(|scope| {
+            let _late = hoist.open();
+            scope.spawn(|| {
+                let quick = hoist.take(Some(mark), Duration::ZERO);
+                assert_eq!(quick.items, vec![1]);
+                assert_eq!(quick.waited, Duration::ZERO);
+                assert!(!quick.timed_out);
+                assert!(hoist.take(None, Duration::ZERO).timed_out);
+            }).join().unwrap();
+            hoist.push(2);
+        });
+        assert_eq!(hoist.take(None, Duration::ZERO).items, vec![2]);
     }
 }

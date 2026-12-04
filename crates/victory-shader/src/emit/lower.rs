@@ -46,6 +46,7 @@ mod minmax;
 mod cube_array;
 use cube_array::cube_arrays;
 mod trips;
+mod lds_batch;
 
 type Why = &'static str;
 
@@ -651,6 +652,9 @@ struct Lower<'a> {
     meet_uav: Option<V>,
     /// The last LDS access in this block since a meet: `false` a read, `true` a write.
     lds_run: Option<bool>,
+    /// The preceding ordered LDS access, and the host half that made it.
+    lds_batch: Option<(usize, usize, u32)>,
+    lds_halves: HashMap<(usize, usize), u32>,
     /// Set when a meet cannot be placed; [`Lower::run`] then refuses the shader.
     meet_refuse: Option<&'static str>,
     /// IR blocks both halves of a console wave run ([`all_lane_blocks`]).
@@ -2099,6 +2103,13 @@ impl<'a> Lower<'a> {
             lds_writes: 0,
             meet_uav: None,
             lds_run: None,
+            lds_batch: None,
+            lds_halves: match x.native.io {
+                StageIo::Cs(cs) if split_lds && halves.is_some() && !half_meet && lds_batch::on() => {
+                    lds_batch::one_half(p, x.st, x.io, cs.threads, pairs.is_some())
+                }
+                _ => HashMap::new(),
+            },
             meet_refuse: None,
             wave_all,
             group_all,
@@ -7674,9 +7685,15 @@ impl<'a> Lower<'a> {
             self.exchange_first(inst);
         }
         let effect = has_memory_or_export_side_effect(inst) || name == "s_barrier";
+        let lds_access = matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute") || name == "ds_nop");
+        let half = self.lds_halves.get(&(b, i)).copied();
+        let batched = half.is_some_and(|h| self.lds_batch.is_some_and(|(pb, pi, ph)| pb == b && pi < i && ph == h));
+        if effect || matches!(inst.fields, Fields::Ds { .. } | Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Smem { .. } | Fields::Image { .. }) {
+            self.lds_batch = None;
+        }
         if self.split_lds
-            && matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_swizzle") || name.contains("permute") || name == "ds_nop")
+            && lds_access
             && !self.lds_unordered.contains(&(b, i))
         {
             if self.lds_looped.contains(&(b, i)) {
@@ -7744,10 +7761,15 @@ impl<'a> Lower<'a> {
                         &self.s.m,
                         addr_v,
                     );
-                    if !skip {
+                    if !skip && !batched {
                         self.meet();
                     }
-                    self.split_lds_phase = next_phase;
+                    if !skip || batched {
+                        self.lds_batch = half.map(|h| (b, i, h));
+                    }
+                    // The address-based pass must not assume a fresh meeting when
+                    // this access instead shared the one that began the run.
+                    self.split_lds_phase = if batched && !skip { SplitLdsPhase::Unknown } else { next_phase };
                 }
             }
         } else if matches!(
