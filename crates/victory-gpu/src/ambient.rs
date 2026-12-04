@@ -975,8 +975,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float3 c = bad ? finite_nonneg3(raw) : raw;
     float has = dot(c, LUMA);
     if (has > cap) {
-        float weight = stencil_ready ? interior_weight((float2(at.xy) + 0.5) / float2(w, h)) : 1.0;
-        scattered[at] = lerp(c, c * (cap / max(has, 1e-6)), weight);
+        scattered[at] = c * (cap / max(has, 1e-6));
     } else if (bad) {
         scattered[at] = c;
     }
@@ -1087,8 +1086,7 @@ void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             float3 room_tint = est * (target_luma / est_luma);
             clamped = lerp(clamped, room_tint, saturate(1.0 - scale));
         }
-        float weight = stencil_ready ? interior_weight(uv) : 1.0;
-        alpha_light[at] = lerp(c, clamped, weight);
+        alpha_light[at] = clamped;
     }
 }
 #endif

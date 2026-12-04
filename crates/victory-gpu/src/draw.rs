@@ -4790,7 +4790,7 @@ impl State {
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
-        if frame_pass && texspk_pass_ms().is_some() && known.iter().any(Option::is_some) {
+        if frame_pass && known.iter().any(Option::is_some) {
             let mut ordered: Vec<_> = due.into_iter().zip(known).collect();
             // The bounded queue already orders sampled slots first. Preserve
             // that order, then put waiting uploads before speculative rechecks.
@@ -4886,8 +4886,9 @@ impl State {
 
         // A frame's runs of the pass (its own and the early ones, not those
         // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
-        // ([`texspk_pass_ms`]).
-        let span = if frame_pass {
+        // ([`texspk_pass_ms`]). Do not clamp world-load catch-up bursts down
+        // to the calm-frame piece ceiling.
+        let span = if frame_pass && !catchup_active {
             span.min(std::time::Duration::from_millis(heap_textures_piece_ms()))
         } else {
             span
@@ -4927,11 +4928,10 @@ impl State {
             };
             let (index, write) = due[pos];
             let knew = known[pos];
-            let elapsed = if frame_pass { entered.elapsed() } else { began.elapsed() };
-            // A first-consumer upload gets one turn even if preparing this
-            // slice spent its time. Rechecks still obey the soft time cap.
+            // Measure loop time from `began` (after `before(0..2)` prep) so
+            // prep work cannot starve the upload loop down to a single slot.
             let urgent = frame_pass && pos == 0 && knew.is_none();
-            let at_time = elapsed > span && !urgent;
+            let at_time = began.elapsed() > span && !urgent;
             if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
                 served = false;
@@ -5582,7 +5582,7 @@ impl State {
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
         if frame_pass && texspk_pass_ms().is_some() {
-            PASS_FRAME_NANOS.fetch_add(entered.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
         }
         served
     }
@@ -9056,7 +9056,7 @@ fn texspk_pass_ms() -> Option<u64> {
         std::env::var("VICTORY_TEXSPK_PASS_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .or(Some(8))
+            .or(Some(24))
             .filter(|&ms| ms > 0)
             .map(|ms| ms.min(1000))
     })
@@ -9067,7 +9067,7 @@ fn heap_textures_piece_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
         std::env::var("VICTORY_HEAP_TEXTURES_PIECE_MS").ok()
-            .and_then(|v| v.trim().parse().ok()).unwrap_or(4).clamp(1, 1000)
+            .and_then(|v| v.trim().parse().ok()).unwrap_or(12).clamp(1, 1000)
     })
 }
 

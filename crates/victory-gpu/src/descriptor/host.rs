@@ -2438,6 +2438,8 @@ pub(crate) struct TextureQueue {
     /// held as.
     held: std::collections::BTreeMap<u32, u64>,
     due_cursor: (u64, usize),
+    due_cursor_frame: u64,
+    fresh_cursor: (u64, usize),
     held_cursor: u32,
     writes: u64,
     /// What the queue holds, for reading without the lock (the host heap
@@ -2688,27 +2690,110 @@ impl TextureQueue {
             }
         }
         let remaining = max - woken;
-        let (mut from, mut offset) = self.due_cursor;
-        if from > frame {
-            (from, offset) = (0, 0);
-        }
         if let Some(buckets) = &self.due_buckets {
-            let mut left = remaining;
-            let mut next = (0, 0);
-            for (&at, entries) in buckets.by_due.range(from..=frame) {
-                let begin = if at == from { offset.min(entries.len()) } else { 0 };
-                let end = begin.saturating_add(left).min(entries.len());
-                for e in &entries[begin..end] {
-                    pick(e);
+            if max >= (1 << 16) || buckets.len <= remaining {
+                let mut left = remaining;
+                for (_, entries) in buckets.by_due.range(..=frame) {
+                    for e in entries {
+                        if left == 0 {
+                            break;
+                        }
+                        pick(e);
+                        left -= 1;
+                    }
+                    if left == 0 {
+                        break;
+                    }
                 }
-                left -= end - begin;
-                if left == 0 {
-                    next = if end == entries.len() { (at.saturating_add(1), 0) } else { (at, end) };
-                    break;
+                self.due_cursor = (0, 0);
+                self.fresh_cursor = (0, 0);
+            } else {
+                // Give at least 3/4 of the bounded slice to unuploaded textures
+                // (FLAG_CHECKED == 0) so foliage, decals, and character skins
+                // never starve behind 20k+ already-uploaded recheck entries.
+                let mut recheck_left = (remaining / 4).max(1);
+                let mut recheck_taken = 0usize;
+                let (mut r_from, mut r_off) = self.due_cursor;
+                if r_from > frame && self.due_cursor_frame != frame {
+                    (r_from, r_off) = (0, 0);
                 }
+                if r_from <= frame {
+                    let mut recheck_next = (frame.saturating_add(1), 0);
+                    'rechecks: for (&at, entries) in buckets.by_due.range(r_from..=frame) {
+                        let begin = if at == r_from { r_off.min(entries.len()) } else { 0 };
+                        for (idx, e) in entries[begin..].iter().enumerate() {
+                            if e.flags & FLAG_CHECKED != 0 {
+                                pick(e);
+                                recheck_taken += 1;
+                                recheck_left -= 1;
+                                if recheck_left == 0 {
+                                    let end = begin + idx + 1;
+                                    recheck_next = if end == entries.len() {
+                                        (at.saturating_add(1), 0)
+                                    } else {
+                                        (at, end)
+                                    };
+                                    break 'rechecks;
+                                }
+                            }
+                        }
+                    }
+                    self.due_cursor = recheck_next;
+                }
+                self.due_cursor_frame = frame;
+
+                let mut fresh_left = remaining - recheck_taken;
+                let (mut f_from, mut f_off) = self.fresh_cursor;
+                if f_from > frame {
+                    (f_from, f_off) = (0, 0);
+                }
+                let mut fresh_next = (0, 0);
+                if fresh_left > 0 {
+                    'fresh: for (&at, entries) in buckets.by_due.range(f_from..=frame) {
+                        let begin = if at == f_from { f_off.min(entries.len()) } else { 0 };
+                        for (idx, e) in entries[begin..].iter().enumerate() {
+                            if e.flags & FLAG_CHECKED == 0 {
+                                pick(e);
+                                fresh_left -= 1;
+                                if fresh_left == 0 {
+                                    let end = begin + idx + 1;
+                                    fresh_next = if end == entries.len() {
+                                        (at.saturating_add(1), 0)
+                                    } else {
+                                        (at, end)
+                                    };
+                                    break 'fresh;
+                                }
+                            }
+                        }
+                    }
+                }
+                if fresh_left > 0 && f_from > 0 {
+                    'fresh_wrap: for (&at, entries) in buckets.by_due.range(..f_from) {
+                        for (idx, e) in entries.iter().enumerate() {
+                            if e.flags & FLAG_CHECKED == 0 {
+                                pick(e);
+                                fresh_left -= 1;
+                                if fresh_left == 0 {
+                                    let end = idx + 1;
+                                    fresh_next = if end == entries.len() {
+                                        (at.saturating_add(1), 0)
+                                    } else {
+                                        (at, end)
+                                    };
+                                    break 'fresh_wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.fresh_cursor = fresh_next;
             }
-            self.due_cursor = next;
         } else {
+            let (mut from, mut offset) = self.due_cursor;
+            if from > frame {
+                offset = 0;
+            }
             let start = offset.min(self.entries.len());
             let end = start.saturating_add(remaining).min(self.entries.len());
             for e in &self.entries[start..end] {
@@ -4409,7 +4494,6 @@ impl HostHeap {
     /// the lock (the pass asked it slot by slot, under the lock each time);
     /// and the queue's counts ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
-        let max = max.min(4096);
         let hints = self.due_hints.each_ref().map(|h| h.load(Ordering::Relaxed).min(max));
         let mut due = Due::with_capacity(hints[0], hints[1], hints[2]);
         let census = self.queue(super::queue_site::DUE).bounded_due(frame, max, &mut due, |index| {
