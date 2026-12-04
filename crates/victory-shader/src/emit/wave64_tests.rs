@@ -336,7 +336,7 @@ fn a_later_half_wave_exchange_preserves_an_earlier_unread_result() {
         let pointer = pointer.split(',').next().unwrap();
         if let Some((result, _)) = op.split_once(" = getelementptr ") {
             arrays.insert(result, pointer);
-        } else if op.starts_with("store i32 %") {
+        } else if op.starts_with("store i32 ") {
             writes.push(arrays[pointer]);
         } else if op.contains(" = load i32, ") {
             reads.push(arrays[pointer]);

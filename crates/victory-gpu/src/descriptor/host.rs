@@ -1044,6 +1044,39 @@ fn make_far_occlusion() -> Option<ID3D12Resource> {
     }
 }
 
+/// Whether `format` carries no alpha channel on the console, so a pending
+/// stand-in texture should force alpha to `1.0` instead of exposing
+/// `VICTORY_NEUTRAL_ALPHA=0` (`Androtim/MiniVI` #420, GPL-3.0).
+const fn format_without_alpha(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_BC5_TYPELESS
+            | DXGI_FORMAT_BC5_UNORM
+            | DXGI_FORMAT_R8G8_TYPELESS
+            | DXGI_FORMAT_R8G8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_TYPELESS
+            | DXGI_FORMAT_B8G8R8X8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+            | DXGI_FORMAT_B5G6R5_UNORM
+    )
+}
+
+/// Component mapping for the neutral stand-in SRV: forces `A=1` on alpha-less
+/// formats and preserves the stand-in's configured alpha (`VICTORY_NEUTRAL_ALPHA`,
+/// e.g. `0` for transparent pending hair/foliage/decal cutouts) on formats that
+/// have an alpha channel (`Androtim/MiniVI` #420, GPL-3.0).
+const fn standin_component_mapping(format: DXGI_FORMAT) -> u32 {
+    if format_without_alpha(format) {
+        (D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0.0 as u32)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1.0 as u32) << 3)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2.0 as u32) << 6)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1.0 as u32) << 9)
+            | (1 << 12)
+    } else {
+        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+    }
+}
+
 /// Makes the descriptor of a neutral stand-in ([`neutral_of`]) for a slot
 /// of `view` at `at`, if the view is a 2D texture's or an array's (with
 /// [`neutral_all_kinds`] also a 1D, 3D or cube texture's, of a stand-in of
@@ -1085,10 +1118,11 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
         return None;
     }
     let all = neutral_all_kinds();
+    let mapping = standin_component_mapping(format);
     let srv = |dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: dimension,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Shader4ComponentMapping: mapping,
         Anonymous: anonymous,
     };
     let (kind, desc) = match dimension {
@@ -2790,7 +2824,7 @@ impl TextureQueue {
                 self.fresh_cursor = fresh_next;
             }
         } else {
-            let (mut from, mut offset) = self.due_cursor;
+            let (from, mut offset) = self.due_cursor;
             if from > frame {
                 offset = 0;
             }
@@ -5038,7 +5072,7 @@ impl HostHeap {
             if self.texture_slot_relocated(slot) && replacement_unlanded(&view).is_some() {
                 continue;
             }
-            if let Some(kept) = make(&view, self.at(slot)) {
+            if let Some(kept) = make_in(&view, self.at(slot), None, self.sampler) {
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -5320,7 +5354,7 @@ impl HostHeap {
                 return false;
             };
             let stale = self.note_buffer(index, Some(&view), true);
-            if let Some(kept) = make(&view, self.at(index)) {
+            if let Some(kept) = make_in(&view, self.at(index), None, self.sampler) {
                 self.put(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
@@ -5439,7 +5473,7 @@ impl HostHeap {
                 }
                 continue;
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            if let Some(kept) = make_in(&view, self.at(f.index), None, self.sampler) {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -6297,7 +6331,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let kept = make_in(view, self.at(index), self.twin(index), self.sampler);
         let stand_in = if kept.is_none() {
             waiting_view(view, self.at(index))
         } else {
@@ -6340,7 +6374,7 @@ impl HostHeap {
                 let main_slot = views.slot(at);
                 let twin_slot = views.slot(at + 1);
                 let made = views.made.get_mut(&words)?;
-                made.kept = make_twinned(&made.view, main_slot, Some(twin_slot))?;
+                made.kept = make_in(&made.view, main_slot, Some(twin_slot), false)?;
                 made.twin_made = true;
             }
             let mut emit = |made: &ListView, views: &ListViews| -> Listed {
@@ -6371,7 +6405,7 @@ impl HostHeap {
             }
             let twin = twinned(&view);
             let twin_slot = listed_twin_slot(twin, twins, || views.slot(at + 1));
-            let kept = make_twinned(&view, views.slot(at), twin_slot)?;
+            let kept = make_in(&view, views.slot(at), twin_slot, false)?;
             let stride_word = view_stride_word(&view);
             let listed = Listed {
                 kind: crate::draw::view_kind(&view),
@@ -7208,7 +7242,7 @@ impl HostHeap {
             } else if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                make_in(&view, self.at(index), self.twin(index), self.sampler)
             };
             let stand_in = if kept.is_none() && !self.sampler {
                 waiting_view(&view, self.at(index))
@@ -8360,6 +8394,29 @@ fn constant_twinned(
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
+}
+
+/// [`make_twinned`] into a slot of a sampler heap (`sampler_heap`) or a view
+/// heap, refusing to call `CreateSampler` in a CBV/SRV/UAV view heap
+/// (`ReTerryDavis/ReVIctory` c8e29fa7 / `SandBar` af455ee6, GPL-3.0).
+fn make_in(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    sampler_heap: bool,
+) -> Option<Kept> {
+    if !sampler_heap && matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen <= 16 || seen.is_power_of_two() {
+            tracing::warn!(
+                seen,
+                "a sampler's record in a heap of views: not made there (D3D12 makes samplers only in sampler heaps)"
+            );
+        }
+        return None;
+    }
+    make_twinned(view, at, twin)
 }
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
@@ -9723,6 +9780,35 @@ mod tests {
             // Multisampled views never.
             assert!(neutral_for(&view(6), at).is_none());
             assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+    }
+
+    #[test]
+    fn standin_component_mapping_forces_opaque_alpha_only_on_alpha_less_formats() {
+        let opaque = (D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0.0 as u32)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1.0 as u32) << 3)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2.0 as u32) << 6)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1.0 as u32) << 9)
+            | (1 << 12);
+        for fmt in [
+            DXGI_FORMAT_BC5_TYPELESS,
+            DXGI_FORMAT_BC5_UNORM,
+            DXGI_FORMAT_R8G8_TYPELESS,
+            DXGI_FORMAT_R8G8_UNORM,
+            DXGI_FORMAT_B8G8R8X8_TYPELESS,
+            DXGI_FORMAT_B8G8R8X8_UNORM,
+            DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
+            DXGI_FORMAT_B5G6R5_UNORM,
+        ] {
+            assert_eq!(standin_component_mapping(fmt), opaque, "{fmt:?}");
+        }
+        for fmt in [
+            DXGI_FORMAT_BC1_UNORM,
+            DXGI_FORMAT_BC3_UNORM,
+            DXGI_FORMAT_BC7_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        ] {
+            assert_eq!(standin_component_mapping(fmt), D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, "{fmt:?}");
         }
     }
 

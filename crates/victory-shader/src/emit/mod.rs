@@ -492,7 +492,7 @@ pub fn opt_interp_live_on() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORY_SHADER_OPT`:
-/// - unset: every pass except `WIDE` and `HOIST` (`1471`).
+/// - unset: every pass except `WIDE` and `HOIST` (`7615`).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -500,10 +500,13 @@ pub fn opt_interp_live_on() -> bool {
 ///   thread-private store forwarding, and non-aliasing local/shared read reuse, 32 a first-lane read of two host
 ///   waves without the round that asks which half has a lane (where every lane
 ///   has one), 64 the dwords of one console load read by one call for every
-///   four (not on unless asked: `511` is every pass with it), 128 pure
+///   four (not on unless asked), 128 pure
 ///   loop-invariant code motion, 256 adjacent and read-after-read redundant
-///   barrier elimination, 512 read-only load hoisting, and 1024
-///   global-buffer-aware CSE of raw-buffer SRV reads across blocks, with loop headers pinned.
+///   barrier elimination, 512 read-only load hoisting, 1024
+///   global-buffer-aware CSE of read-only buffer SRV reads across blocks,
+///   2048 depth-4 known-bits InstCombine, pack/unpack & call folds, and float
+///   `Select` + `PHI` web promotion, and 4096 full CFG simplification with
+///   guard diamond coalescing (`8191` runs every pass).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -2439,8 +2442,11 @@ mod tests {
         if !dxc.exists() {
             return None;
         }
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let file = std::env::temp_dir().join(format!(
-            "victory-dump-{}-{:?}.dxil", std::process::id(), std::thread::current().id()
+            "victory-dump-{}-{n}.dxil",
+            std::process::id()
         ));
         std::fs::write(&file, container).ok()?;
         let out = std::process::Command::new(dxc)
@@ -2554,16 +2560,18 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(all, 2047, "every pass including WIDE and HOIST");
-        assert_eq!(usual, 1471, "every pass except WIDE and HOIST");
+        assert_eq!(all, 8191, "every pass including WIDE, HOIST, INST_COMBINE, and SIMPLIFY_CFG");
+        assert_eq!(usual, 7615, "every pass except WIDE and HOIST");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("1471")), usual);
-        assert_eq!(parse_shader_opt(Some("2047")), all);
+        assert_eq!(parse_shader_opt(Some("7615")), usual);
+        assert_eq!(parse_shader_opt(Some("8191")), all);
         assert_eq!(parse_shader_opt(Some("1024")), super::bitcode::opt::DOM_LOADS);
-        assert_eq!(parse_shader_opt(Some("447")), usual & !super::bitcode::opt::DOM_LOADS);
+        assert_eq!(parse_shader_opt(Some("2048")), super::bitcode::opt::INST_COMBINE);
+        assert_eq!(parse_shader_opt(Some("4096")), super::bitcode::opt::SIMPLIFY_CFG);
+        assert_eq!(parse_shader_opt(Some("6591")), usual & !super::bitcode::opt::DOM_LOADS);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

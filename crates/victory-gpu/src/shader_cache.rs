@@ -129,6 +129,7 @@ const TRANSLATOR_ENV_KEYS: &[&str] = &[
     "VICTORY_NATIVE_FP16",
     "VICTORY_OPT_INTERP_LIVE",
     "VICTORY_LDS_BATCH",
+    "VICTORY_MOVREL_WATERFALL",
 ];
 
 /// Opt-in comma-separated 16-hex shader hashes forced to local 32-lane waves
