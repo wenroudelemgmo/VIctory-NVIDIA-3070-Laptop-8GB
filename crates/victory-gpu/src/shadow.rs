@@ -7065,9 +7065,22 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.gpu_writes_with_quiet(list, address, len, true);
+    }
+
+    /// [`Shadow::gpu_writes`] for deterministic GPU writes (RTAS postbuild
+    /// queries, in-place GPU buffer copies, and card-step copies) that must
+    /// never be skipped by [`Quiet`].
+    pub(crate) fn gpu_writes_always(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.gpu_writes_with_quiet(list, address, len, false);
+    }
+
+    fn gpu_writes_with_quiet(self: &Arc<Self>, list: &HostList, address: u64, len: u64, allow_quiet: bool) {
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
-        self.forward(address, len, |before, address, len| before.gpu_writes(list, address, len));
+        self.forward(address, len, |before, address, len| {
+            before.gpu_writes_with_quiet(list, address, len, allow_quiet)
+        });
         #[cfg(feature = "diagnostics")]
         crate::facewatch::wrote(self.face_side(), address, len);
         // In place the shaders write title memory itself: no snapshot, no
@@ -7127,9 +7140,16 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
-        let (from, to) = self.inside(address as usize, len as usize);
-        if self.quiet.should_skip(from, to) {
-            return;
+        // Only carded copies maintain persistent `card.before` hashes against an
+        // untouched CPU mirror (`self.data`), so `Quiet` periodic audits detect
+        // late GPU writes without losing pre-skip state. Non-carded buffers
+        // overwrite `self.data` in place, so skipping would blind audits and
+        // omit `line.written` / `pending` synchronization.
+        if allow_quiet && self.card.is_some() {
+            let (from, to) = self.inside(address as usize, len as usize);
+            if self.quiet.should_skip(from, to) {
+                return;
+            }
         }
         self.written.store(true, Ordering::Release);
         self.unfiltered();
@@ -7217,9 +7237,11 @@ impl Shadow {
                 self.written.store(true, Ordering::Release);
                 self.unfiltered();
                 for (a, b) in ranges {
-                    let (from, to) = self.inside(a as usize, (b - a) as usize);
-                    if self.quiet.should_skip(from, to) {
-                        continue;
+                    if self.card.is_some() {
+                        let (from, to) = self.inside(a as usize, (b - a) as usize);
+                        if self.quiet.should_skip(from, to) {
+                            continue;
+                        }
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(a, b - a, pipeline);
@@ -7228,9 +7250,11 @@ impl Shadow {
             }
             return;
         }
-        let (from, to) = self.inside(address as usize, len as usize);
-        if self.quiet.should_skip(from, to) {
-            return;
+        if self.card.is_some() {
+            let (from, to) = self.inside(address as usize, len as usize);
+            if self.quiet.should_skip(from, to) {
+                return;
+            }
         }
         self.written.store(true, Ordering::Release);
         self.unfiltered();
@@ -7241,11 +7265,17 @@ impl Shadow {
 
     /// Notes the result of comparing copy-local `[from, to)` after GPU execution.
     pub(crate) fn note_quiet_compared(&self, from: usize, to: usize, changed_bytes: usize) {
+        if self.card.is_none() {
+            return;
+        }
         self.quiet.note_compared(from, to, changed_bytes);
     }
 
     /// Notes the result of comparing title-address `[from, to)` after GPU execution.
     pub(crate) fn note_quiet_compared_address(&self, from: usize, to: usize, changed_bytes: usize) {
+        if self.card.is_none() {
+            return;
+        }
         let (local_from, local_to) = self.inside(from, to.saturating_sub(from));
         self.quiet.note_compared(local_from, local_to, changed_bytes);
     }
@@ -13749,7 +13779,7 @@ mod card_staging_tests {
     }
 
     #[test]
-    fn non_carded_shadow_suppresses_quiet_gpu_writes_after_zero_change_compares_and_wakes() {
+    fn non_carded_shadow_never_arms_quiet_skip_preserving_line_written_sync() {
         let mut host = vec![0u8; 2 * PAGE];
         let start = 0x1_0000_0000u64;
         let shadow = unbacked_plain_shadow(start, host.as_mut_ptr(), (2 * PAGE) as u64, false);
@@ -13758,30 +13788,14 @@ mod card_staging_tests {
         let (from, to) = shadow.inside(addr, len);
 
         assert!(!shadow.quiet.should_skip(from, to));
-        for _ in 0..crate::quiet::QUIET_AFTER {
+        for _ in 0..crate::quiet::QUIET_AFTER + 4 {
             shadow.note_quiet_compared_address(addr, addr + len, 0);
-        }
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                s.spawn(|| {
-                    for _ in 0..64 {
-                        let _ = shadow.quiet.should_skip(from, to);
-                    }
-                });
-            }
-        });
-        assert!(
-            shadow.quiet.should_skip(from, to),
-            "non-carded fallback shadow must quiet zero-change GPU write ranges"
-        );
-        shadow.note_quiet_compared_address(addr, addr + len, 4);
-        assert!(!shadow.quiet.should_skip(from, to));
-        for _ in 0..crate::quiet::QUIET_AFTER {
             shadow.note_quiet_compared(from, to, 0);
         }
-        assert!(shadow.quiet.should_skip(from, to));
-        shadow.note_quiet_compared(from, to, 1);
-        assert!(!shadow.quiet.should_skip(from, to));
+        assert!(
+            !shadow.quiet.should_skip(from, to),
+            "non-carded shadow must never arm Quiet so copyback audits and line.written stay intact"
+        );
     }
 
     #[test]

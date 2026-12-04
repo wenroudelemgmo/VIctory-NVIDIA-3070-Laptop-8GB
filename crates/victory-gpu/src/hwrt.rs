@@ -3949,7 +3949,7 @@ impl HwRtManager {
                         continue;
                     };
                     sh.refresh(list, dest_va, 8);
-                    sh.gpu_writes(list, dest_va, 8);
+                    sh.gpu_writes_always(list, dest_va, 8);
                     list.keep(&sh.buffer);
                     // SAFETY: live buffer.
                     let at = unsafe { sh.buffer.GetGPUVirtualAddress() } + sh.offset(dest_va);
@@ -3969,7 +3969,7 @@ impl HwRtManager {
                 continue;
             };
             sh.refresh(list, dest_va, bytes);
-            sh.gpu_writes(list, dest_va, bytes);
+            sh.gpu_writes_always(list, dest_va, bytes);
             list.keep(&sh.buffer);
             let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 // SAFETY: live resource.

@@ -7133,6 +7133,7 @@ impl RelayBack {
         let Some(found) = self.found else {
             return;
         };
+        let gpu_changed: Vec<bool> = found.iter().map(|pieces| !pieces.is_empty()).collect();
         let merging = std::time::Instant::now();
         let mut written: Vec<u64> = Vec::new();
         if land::on() {
@@ -7171,9 +7172,9 @@ impl RelayBack {
             }
         }
         land::spent(land::stat::BACK, merging);
-        for ((shadow, from, to), written) in self.work.iter().zip(written) {
+        for (((shadow, from, to), written), changed) in self.work.iter().zip(written).zip(gpu_changed) {
             COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
-            shadow.note_quiet_compared_address(*from, *to, written as usize);
+            shadow.note_quiet_compared_address(*from, *to, usize::from(changed));
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written as usize);
         }
@@ -9546,14 +9547,19 @@ impl Host {
         // where the bytes come down.
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
+        let mut changed = vec![false; plan.ranges.len()];
         plan.picked_found(differs);
         plan.lazy_found(differs);
         plan.check_gpu_ro(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
+            if !r.compared {
+                changed[i] = true;
+            }
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
                     continue;
                 }
+                changed[i] = true;
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
                     pieces.push((i, lo, hi, total));
@@ -9655,10 +9661,14 @@ impl Host {
                 }
             }
         }
-        for (r, written) in plan.ranges.iter().zip(written) {
+        for ((r, written), range_changed) in plan.ranges.iter().zip(written).zip(changed) {
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-            if r.compared {
-                r.shadow.note_quiet_compared(r.span.from as usize, r.span.to as usize, written);
+            if r.compared && !r.picked {
+                r.shadow.note_quiet_compared(
+                    r.span.from as usize,
+                    r.span.to as usize,
+                    usize::from(range_changed),
+                );
             }
             let (from, to) = r.declared;
             #[cfg(feature = "diagnostics")]

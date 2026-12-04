@@ -6805,20 +6805,20 @@ impl State {
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
-                    }
+                    crate::descriptor::host::view_with(handle, |view| {
+                        readable(list, u.kind, view);
+                    });
                 }
                 for &k in selected.iter() {
                     if group.entry(k).is_some() {
                         continue;
                     }
                     let handle = table + u64::from(k) * 32;
-                    if let Some(view) = crate::descriptor::view(handle)
-                        && let Some(kind) = view_kind(&view)
-                    {
-                        readable(list, kind, &view);
-                    }
+                    crate::descriptor::host::view_with(handle, |view| {
+                        if let Some(kind) = view_kind(view) {
+                            readable(list, kind, view);
+                        }
+                    });
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
@@ -6853,20 +6853,20 @@ impl State {
                     self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
                     for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
-                        if let Some(view) = crate::descriptor::view(handle) {
-                            readable(list, u.kind, &view);
-                        }
+                        crate::descriptor::host::view_with(handle, |view| {
+                            readable(list, u.kind, view);
+                        });
                     }
                     for &k in selected.iter() {
                         if group.entry(k).is_some() {
                             continue;
                         }
                         let handle = table + u64::from(k) * 32;
-                        if let Some(view) = crate::descriptor::view(handle)
-                            && let Some(kind) = view_kind(&view)
-                        {
-                            readable(list, kind, &view);
-                        }
+                        crate::descriptor::host::view_with(handle, |view| {
+                            if let Some(kind) = view_kind(view) {
+                                readable(list, kind, view);
+                            }
+                        });
                     }
                     if let Some(title) = heap.index(table).filter(|first| first + n <= host.count()) {
                         for k in 0..n {
@@ -6875,14 +6875,14 @@ impl State {
                                 host.slot_tabled(title + k);
                             }
                             let at = table + u64::from(k) * 32;
-                            if let Some(view) = crate::descriptor::view(at)
-                                && crate::descriptor::host::is_texture_view(&view)
-                            {
-                                host.texture_slot_tabled(title + k, read);
-                                if read {
-                                    host.mirror_after(list, title + k, at);
+                            crate::descriptor::host::view_with(at, |view| {
+                                if crate::descriptor::host::is_texture_view(view) {
+                                    host.texture_slot_tabled(title + k, read);
+                                    if read {
+                                        host.mirror_after(list, title + k, at);
+                                    }
                                 }
-                            }
+                            });
                         }
                     }
                     made.push((slot, first * 32));
@@ -6932,15 +6932,17 @@ impl State {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
-                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
-                            let _ = crate::residency::take_staging_deferred();
-                            TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
-                            let depth = TESTED_DEPTH.get().1;
-                            TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                            if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                                listed.ready = (list.epoch(), tested.0, depth);
-                            }
+                        } else {
+                            crate::descriptor::host::listed_view_with(recording, words, |view| {
+                                let _ = crate::residency::take_staging_deferred();
+                                TESTED_DEPTH.set((tested.0, false));
+                                readable(list, kind, view);
+                                let depth = TESTED_DEPTH.get().1;
+                                TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
+                                    listed.ready = (list.epoch(), tested.0, depth);
+                                }
+                            });
                         }
                     }
                     // (Told once per record and recording; with

@@ -3229,37 +3229,38 @@ impl<'a> QueueFlusher<'a> {
         self.host.mirror_tabled_batched(index, handle, &mut self.batch)
     }
 
-    /// Borrows a view on quick-path hits. The slow path retains the same
-    /// table stamps and batched queue removals as `mirror_tabled_batched`.
+    /// Borrows a view on quick-path hits through the 2-way TLS [`MirrorCache`].
+    /// The slow path retains the same table stamps and batched queue removals
+    /// as `mirror_tabled_batched`.
     pub(crate) fn mirror_for_table_with<R>(
         &mut self, index: u32, handle: u64, mut read: impl FnMut(&View, bool) -> R,
     ) -> Option<R> {
-        thread_local! {
-            static VIEWS: std::cell::RefCell<[Option<(u64, View)>; 64]> =
-                const { std::cell::RefCell::new([const { None }; 64]) };
-        }
         if quick_mirror() && index < self.host.count
             && let Some(words @ [_, i, generation]) = super::record_at(handle)
         {
             let key = u64::from(generation) << 32 | u64::from(i);
-            if key != 0 && self.host.quick_key(index) == key
-                && let Some(result) = VIEWS.with(|views| {
-                    let mut views = views.try_borrow_mut().ok()?;
-                    let at = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
-                    let entry = &mut views[at];
-                    if entry.as_ref().is_some_and(|(cached, _)| *cached == key) {
-                        super::with_view_at(i, generation, |_| ())?;
-                    } else {
-                        *entry = Some((key, view_at(i, generation)?));
+            if key != 0 && self.host.quick_key(index) == key {
+                if (generation >> super::KIND_SHIFT) == super::CONSTANT {
+                    let view = super::constant_of(i, generation);
+                    if self.host.quick_key(index) == key && super::record_at(handle) == Some(words) {
+                        return Some(read(&view, false));
                     }
-                    let (_, view) = entry.as_ref()?;
-                    // Let go of the registry's read lock before recording
-                    // resource transitions or refreshing a shadow.
-                    (self.host.quick_key(index) == key && super::record_at(handle) == Some(words))
-                        .then(|| read(view, false))
-                })
-            {
-                return Some(result);
+                } else {
+                    let mut read_once = Some(|v: &View| read(v, false));
+                    if let Some(result) = mirror_cache_with_key_checked(
+                        key,
+                        || self.host.quick_key(index) == key && super::record_at(handle) == Some(words),
+                        &mut read_once,
+                    ) {
+                        return Some(result);
+                    }
+                    if let Some(view) = view_at(i, generation) {
+                        mirror_cache_insert(key, &view);
+                        if self.host.quick_key(index) == key && super::record_at(handle) == Some(words) {
+                            return Some(read(&view, false));
+                        }
+                    }
+                }
             }
         }
         self.mirror_tabled(index, handle).map(|(view, stamped)| read(&view, stamped))
@@ -12939,12 +12940,197 @@ thread_local! {
     static LIST_VIEW_SLOTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// The view the record `words` names, as this thread made it for `recording`.
-pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
+/// 2-way set-associative thread-local descriptor [`View`] cache (1,024 entries/thread),
+/// eliminating `VIEWS` lock/clone churn across `victory-thin` recording threads
+/// (ported from MiniVI PR #393 `2150e8ab5`, GPL-3.0).
+const MIRROR_CACHE_SETS: usize = 512;
+
+#[derive(Clone, Default)]
+struct MirrorEntry {
+    key: u64,
+    view: Option<View>,
+}
+
+#[derive(Clone, Default)]
+struct MirrorSet {
+    ways: [MirrorEntry; 2],
+    next_victim: u8,
+}
+
+struct MirrorCache {
+    sets: Box<[MirrorSet]>,
+}
+
+#[inline]
+fn mirror_set_index(key: u64) -> usize {
+    let mut z = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z ^= z >> 30;
+    z = z.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    (z as usize) & (MIRROR_CACHE_SETS - 1)
+}
+
+impl MirrorCache {
+    fn new() -> Self {
+        Self {
+            sets: vec![MirrorSet::default(); MIRROR_CACHE_SETS].into_boxed_slice(),
+        }
+    }
+
+    fn lookup(&self, key: u64) -> Option<&View> {
+        if key == 0 {
+            return None;
+        }
+        let set = &self.sets[mirror_set_index(key)];
+        if set.ways[0].key == key {
+            return set.ways[0].view.as_ref();
+        }
+        if set.ways[1].key == key {
+            return set.ways[1].view.as_ref();
+        }
+        None
+    }
+
+    fn insert(&mut self, key: u64, view: &View) {
+        if key == 0 {
+            return;
+        }
+        let set = &mut self.sets[mirror_set_index(key)];
+        if set.ways[0].key == key {
+            set.ways[0].view = Some(view.clone());
+            set.next_victim = 1;
+            return;
+        }
+        if set.ways[1].key == key {
+            set.ways[1].view = Some(view.clone());
+            set.next_victim = 0;
+            return;
+        }
+        if set.ways[0].key == 0 || set.ways[0].view.is_none() {
+            set.ways[0] = MirrorEntry { key, view: Some(view.clone()) };
+            set.next_victim = 1;
+            return;
+        }
+        if set.ways[1].key == 0 || set.ways[1].view.is_none() {
+            set.ways[1] = MirrorEntry { key, view: Some(view.clone()) };
+            set.next_victim = 0;
+            return;
+        }
+        let victim = usize::from(set.next_victim & 1);
+        set.ways[victim] = MirrorEntry { key, view: Some(view.clone()) };
+        set.next_victim = 1 - victim as u8;
+    }
+
+    fn invalidate(&mut self, key: u64) {
+        if key == 0 {
+            return;
+        }
+        let set = &mut self.sets[mirror_set_index(key)];
+        for (idx, way) in set.ways.iter_mut().enumerate() {
+            if way.key == key {
+                way.key = 0;
+                way.view = None;
+                set.next_victim = idx as u8;
+            }
+        }
+    }
+}
+
+thread_local! {
+    static MIRROR_CACHE: std::cell::RefCell<Option<MirrorCache>> = const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn views_entry_alive(i: u32, generation: u32) -> bool {
+    let views = super::views_read();
+    views
+        .list
+        .get(i as usize)
+        .is_some_and(|(_, current)| *current == generation)
+}
+
+fn mirror_cache_with_key_checked<R>(
+    key: u64,
+    still_valid: impl FnOnce() -> bool,
+    f: &mut Option<impl FnOnce(&View) -> R>,
+) -> Option<R> {
+    if key == 0 {
+        return None;
+    }
+    let i = key as u32;
+    let generation = (key >> 32) as u32;
+    let mut stale = false;
+    let out = MIRROR_CACHE.with(|cell| {
+        let Ok(borrow) = cell.try_borrow() else {
+            return None;
+        };
+        let cache = borrow.as_ref()?;
+        let view = cache.lookup(key)?;
+        if !super::view_kind_is_inline(generation) && !views_entry_alive(i, generation) {
+            stale = true;
+            return None;
+        }
+        still_valid().then(|| (f.take().unwrap())(view))
+    });
+    if stale {
+        MIRROR_CACHE.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut()
+                && let Some(cache) = borrow.as_mut()
+            {
+                cache.invalidate(key);
+            }
+        });
+    }
+    out
+}
+
+fn mirror_cache_insert(key: u64, view: &View) {
+    if key == 0 {
+        return;
+    }
+    MIRROR_CACHE.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            let cache = borrow.get_or_insert_with(MirrorCache::new);
+            cache.insert(key, view);
+        }
+    });
+}
+
+/// Inspects the [`View`] recorded at `handle` without cloning it, consulting the
+/// thread-local `MirrorCache` and validating non-inline records against `VIEWS`.
+pub(crate) fn view_with<R>(handle: u64, f: impl FnOnce(&View) -> R) -> Option<R> {
+    let [tag, i, generation] = super::record_at(handle)?;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    if (generation >> super::KIND_SHIFT) == super::CONSTANT {
+        let view = super::constant_of(i, generation);
+        return Some(f(&view));
+    }
+    let key = u64::from(generation) << 32 | u64::from(i);
+    let mut f = Some(f);
+    if key != 0
+        && let Some(out) = mirror_cache_with_key_checked(key, || true, &mut f)
+    {
+        return Some(out);
+    }
+    let view = view_at(i, generation)?;
+    if key != 0 {
+        mirror_cache_insert(key, &view);
+    }
+    Some((f.take()?)(&view))
+}
+
+/// Inspects the [`View`] the record `words` names, as this thread made it for
+/// `recording`, without cloning the `View`.
+pub(crate) fn listed_view_with<R>(
+    recording: u64,
+    words: [u32; 3],
+    f: impl FnOnce(&View) -> R,
+) -> Option<R> {
     LIST_VIEWS.with(|views| {
-        let views = views.borrow();
+        let views = views.try_borrow().ok()?;
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
+        views.made.get(&words).map(|m| f(&m.view))
     })
 }
 
