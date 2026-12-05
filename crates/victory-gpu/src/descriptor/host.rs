@@ -2726,7 +2726,7 @@ impl TextureQueue {
         if max == 0 {
             return census;
         }
-        const SOON_MAX: usize = 16;
+        const SOON_MAX: usize = 128;
         let soon_limit = SOON_MAX.min(max);
         if !self.soon.is_empty() && soon_limit > 0 {
             let mut urgent: Vec<(u32, u64, u64)> = Vec::new();
@@ -2738,8 +2738,11 @@ impl TextureQueue {
                     urgent.push((e.index, e.write, e.written));
                 }
             }
+            // Drain urgent visible rewrites FIFO (oldest write first) so a continuous
+            // stream of new rewrites can never starve an already-evicted character or
+            // wall slot written a few frames earlier.
             if urgent.len() > soon_limit {
-                urgent.select_nth_unstable_by_key(soon_limit, |e| std::cmp::Reverse(e.1));
+                urgent.select_nth_unstable_by_key(soon_limit, |e| e.1);
                 urgent.truncate(soon_limit);
             }
             for (index, write, written) in urgent {
@@ -3032,7 +3035,7 @@ impl Due {
         let cap = (soon.len() + again.len() + fresh.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
-        soon.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+        soon.sort_unstable_by_key(|e| e.1);
         order.extend(soon.into_iter().take(max));
         known.resize(order.len(), None);
 
@@ -6008,11 +6011,12 @@ impl HostHeap {
             not_taken(super::queue_site::WRITE);
             return;
         }
-        // V20 disables sampled-slot feedback. A slot that was already
-        // showing something or used through a table can still get a few
-        // uploads ahead of the recheck backlog when its record changes.
-        let soon = keeps && !seen && crate::toggled!("VICTORY_TEXTURE_REWRITE_PRIORITY")
-            && (lately || self.made.get(index).is_some_and(|key| key != 0));
+        // V20 disables sampled-slot feedback. A non-tabled bindless slot that
+        // was already showing a texture gets FIFO priority when rewritten so
+        // character/world stream upgrades cannot starve behind background writes.
+        // Exclude `lately` table slots so 100k+ draw-table writes never flood `soon`.
+        let soon = keeps && !seen && !lately && crate::toggled!("VICTORY_TEXTURE_REWRITE_PRIORITY")
+            && self.made.get(index).is_some_and(|key| key != 0);
         if let Some(batch) = batch {
             if keeps {
                 let due = if lately && !seen {
@@ -9098,7 +9102,11 @@ fn kept_meanwhile(old: &View, new: &View) -> bool {
             CHECKED[usize::from(!same)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             same
         }
-        Kin::Sized if keep_checked() && crate::toggled!("VICTORY_TEXTURE_REWRITE_CHECKED") => false,
+        Kin::Sized => {
+            let ok = !crate::toggled!("VICTORY_TEXTURE_REWRITE_CHECKED")
+                || matches!((old, new), (View::Placed(false, _, from), View::Placed(false, _, to)) if mip_view_compatible(from, to));
+            ok && Kin::Sized.kept(keep_shown())
+        }
         kin => kin.kept(keep_shown()),
     }
 }
@@ -9109,7 +9117,8 @@ fn away_matches(shown: u64, observed: u64, current: u64) -> bool {
 
 /// Whether the memories of two placed texture views of one description begin
 /// and end with the same bytes (4 KiB each end; title memory read as the
-/// texture pass reads it). False where either cannot be read.
+/// texture pass reads it). Falls back to comparing the shared coarse mip span
+/// (requiring non-zero content) when mip 0 was unmapped in one of the views.
 fn moved_whole(old: &View, new: &View) -> bool {
     let (View::Placed(false, resource, from), View::Placed(false, _, to)) = (old, new) else {
         return false;
@@ -9121,7 +9130,41 @@ fn moved_whole(old: &View, new: &View) -> bool {
     let Some(bytes) = crate::resource::placed_bytes(resource) else {
         return false;
     };
-    same_ends(at(from), at(to), bytes, |at, out| crate::host::read_into(at as *const u8, out))
+    if same_ends(at(from), at(to), bytes, |at, out| crate::host::read_into(at as *const u8, out)) {
+        return true;
+    }
+    let first = crate::resource::first_mip(from).max(crate::resource::first_mip(to));
+    if first > 0
+        && let Some(shared) = crate::resource::placed_bytes_from(resource, first)
+        && shared > 0
+        && shared < bytes
+    {
+        return same_ends_non_zero(at(from), at(to), shared, |at, out| crate::host::read_into(at as *const u8, out));
+    }
+    false
+}
+
+/// Like [`same_ends`], but rejects all-zero spans so two uninitialized coarse
+/// pages can never falsely match.
+fn same_ends_non_zero(a: u64, b: u64, bytes: u64, read: impl Fn(u64, &mut [u8]) -> bool) -> bool {
+    const END: u64 = 4096;
+    if a == 0 || b == 0 || bytes == 0 {
+        return false;
+    }
+    let ends = if bytes <= 2 * END { vec![(0, bytes)] } else { vec![(0, END), (bytes - END, END)] };
+    let (mut x, mut y) = (vec![0u8; END as usize * 2], vec![0u8; END as usize * 2]);
+    let mut any_nonzero = false;
+    let ok = ends.into_iter().all(|(offset, len)| {
+        let len = len as usize;
+        if !read(a + offset, &mut x[..len]) || !read(b + offset, &mut y[..len]) || x[..len] != y[..len] {
+            return false;
+        }
+        if x[..len].iter().any(|&b| b != 0) {
+            any_nonzero = true;
+        }
+        true
+    });
+    ok && any_nonzero
 }
 
 /// Whether `[a, a + bytes)` and `[b, b + bytes)` hold the same first and last
@@ -9474,14 +9517,17 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
 }
 
 /// A sharper view may retain a landed view of the same resource. The
-/// component mapping, plane and array slices still have to agree.
+/// component mapping, plane and array slices still have to agree, while
+/// mip-range / LOD clamp fields may differ across streaming upgrades.
 fn mip_view_compatible(a: &[u32], b: &[u32]) -> bool {
     if a[..3] != b[..3] || (a[10] | a[11]) == 0 {
         return false;
     }
     match a[1] {
-        4 => a[6] == b[6],           // Texture2D plane
-        5 => a[6..9] == b[6..9],     // Texture2DArray slices and plane
+        4 => a[6] == b[6],             // Texture2D plane
+        5 => a[6..9] == b[6..9],       // Texture2DArray slices and plane
+        8 | 9 => true,                 // Texture3D / TextureCube (format, dim, mapping agree)
+        10 => a[6..8] == b[6..8],      // TextureCubeArray first face and cube count
         _ => a[..10] == b[..10],
     }
 }
@@ -10137,6 +10183,36 @@ mod tests {
         let mut no_address = sharp;
         no_address[10] = 0;
         assert!(!mip_view_compatible(&no_address, &no_address));
+
+        // TextureCube (9) and Texture3D (8) permit mip/LOD clamp changes while enforcing format/mapping.
+        for dim in [8u32, 9u32] {
+            let mut a = [0u32; 16];
+            (a[0], a[1], a[2], a[4], a[5], a[6], a[10]) = (10, dim, 5768, 2, 4, 0x3f80_0000, 0x2_0000);
+            let mut b = a;
+            (b[4], b[5], b[6]) = (0, 6, 0);
+            assert!(mip_view_compatible(&a, &b), "dim {dim} mip/LOD change");
+            b[2] += 1;
+            assert!(!mip_view_compatible(&a, &b), "dim {dim} mapping mismatch");
+        }
+    }
+
+    #[test]
+    fn v20_texture_sized_upgrade_keeps_compatible_coarse_view() {
+        let mut r_small = [0u32; 14];
+        (r_small[0], r_small[4], r_small[6], r_small[7], r_small[8], r_small[9]) = (3, 256, 256, 1, 9, 98);
+        let mut r_big = r_small;
+        (r_big[4], r_big[6], r_big[8]) = (1024, 1024, 11);
+        let mut d_small = [0u32; 16];
+        (d_small[0], d_small[1], d_small[2], d_small[4], d_small[5], d_small[6], d_small[10]) = (98, 4, 5768, 0, 9, 0, 0x1_0000);
+        let mut d_big = d_small;
+        (d_big[5], d_big[10]) = (11, 0x2_0000);
+        let old = View::Placed(false, r_small, d_small);
+        let new = View::Placed(false, r_big, d_big);
+        assert_eq!(kin(&old, &new), Kin::Sized);
+        assert!(kept_meanwhile(&old, &new));
+        let mut bad = d_big;
+        bad[2] += 1;
+        assert!(!kept_meanwhile(&old, &View::Placed(false, r_big, bad)));
     }
 
     #[test]
@@ -10178,8 +10254,8 @@ mod tests {
         let mut due = Due::default();
         queue.bounded_due(10, 16, &mut due, |_| false);
         let (order, _) = due.ordered_with(16, |_| false);
-        assert_eq!(order[0], (501, w_zero));
-        assert_eq!(order[1], (500, w_now));
+        assert_eq!(order[0], (500, w_now), "FIFO oldest urgent rewrite goes first to prevent starvation");
+        assert_eq!(order[1], (501, w_zero));
         let unique: std::collections::HashSet<u32> = order.iter().map(|&(idx, _)| idx).collect();
         assert_eq!(unique.len(), order.len(), "no duplicate slots when urgent entries also sit in due buckets");
         assert_eq!(order.len(), 16);
