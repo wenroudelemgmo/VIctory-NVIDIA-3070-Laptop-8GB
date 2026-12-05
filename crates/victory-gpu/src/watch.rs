@@ -2118,6 +2118,17 @@ impl Bits {
         }
     }
 
+    /// Lock-free read-only check (no atomic RMW / cache-line invalidation).
+    /// Ported from `ReTerryDavis/ReVIctory` (commit `1ee967b`, GPL-3.0).
+    #[inline]
+    fn has(&self, block: usize) -> bool {
+        let word = block / 64;
+        let bit = 1 << (block % 64);
+        self.piece(word)
+            .is_some_and(|piece| piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::Relaxed) & bit != 0)
+    }
+
+
     fn set(&self, block: usize) {
         self.swap_on(block);
     }
@@ -3388,6 +3399,9 @@ struct Guards {
     opened: std::collections::HashMap<usize, (std::time::Instant, std::time::Duration), std::hash::BuildHasherDefault<PageHash>>,
 }
 
+/// Read-only filter for the resting blocks recorded under the guards lock.
+static RESTING: Bits = Bits::new();
+
 impl Guards {
     fn left_alone(&self, block: usize) -> bool {
         self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
@@ -3395,7 +3409,14 @@ impl Guards {
 
     /// Whether `block` is left open for now: the title has just written it.
     fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
-        self.opened.get(&block).is_some_and(|&(at, hot)| at.elapsed() < rest.max(hot))
+        if self.opened.is_empty() || !RESTING.has(block) {
+            return false;
+        }
+        let resting = self.opened.get(&block).is_some_and(|&(at, hot)| at.elapsed() < rest.max(hot));
+        if !resting && !rest.is_zero() {
+            RESTING.clear(block);
+        }
+        resting
     }
 
     /// A write fault opened `block`.
@@ -3422,6 +3443,7 @@ impl Guards {
             })
             .unwrap_or_default();
         self.opened.insert(block, (at, hot));
+        RESTING.set(block);
     }
 
     /// `block`'s page is guarded together with its other views ([`ALIASED`]
@@ -3590,8 +3612,74 @@ fn open_with_rest(at: usize, len: usize, rest: std::time::Duration, gate: bool) 
             for block in at / BLOCK..last {
                 let kept = g.opened.get(&block).map_or(std::time::Duration::ZERO, |&(_, hot)| hot);
                 g.opened.insert(block, (now, kept.max(rest)));
+                RESTING.set(block);
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn resting_filter_tracks_opened_blocks_and_clears_on_expiry() {
+    use std::time::{Duration, Instant};
+
+    static LOCAL: Bits = Bits::new();
+    assert!(!LOCAL.has(123));
+    LOCAL.set(123);
+    assert!(LOCAL.has(123));
+    LOCAL.clear(123);
+    assert!(!LOCAL.has(123));
+
+    // Allocate a dedicated page owned by this test so `open_with_rest` never
+    // touches an arbitrary process address.
+    // SAFETY: test-owned virtual memory, released before returning.
+    let page = unsafe {
+        windows_sys::Win32::System::Memory::VirtualAlloc(
+            std::ptr::null(),
+            BLOCK,
+            windows_sys::Win32::System::Memory::MEM_RESERVE
+                | windows_sys::Win32::System::Memory::MEM_COMMIT,
+            windows_sys::Win32::System::Memory::PAGE_READWRITE,
+        )
+    };
+    assert!(!page.is_null(), "VirtualAlloc failed");
+    let block = page as usize / BLOCK;
+    let rest = Duration::from_secs(60);
+    let expired = Instant::now() - rest * 2;
+    let _gate = protect_write();
+    {
+        let mut g = guards();
+        assert!(!g.rests(block, rest));
+        g.opened_at(block, Instant::now(), None);
+        assert!(RESTING.has(block));
+        assert!(g.rests(block, rest));
+        g.opened_at(block, expired, None);
+        assert!(!g.rests(block, rest));
+        assert!(!RESTING.has(block));
+    }
+
+    // Enter the light-path filter on the test-owned page.
+    PROTECTED.set(block);
+    open_with_rest(block * BLOCK, BLOCK, rest, false);
+    PROTECTED.clear(block);
+    let mut g = guards();
+    assert!(RESTING.has(block));
+    assert!(g.rests(block, Duration::ZERO));
+    g.opened.get_mut(&block).unwrap().0 = expired;
+    assert!(!g.rests(block, Duration::ZERO));
+    assert!(RESTING.has(block));
+    assert!(!g.rests(block, rest));
+    assert!(!RESTING.has(block));
+    g.opened.remove(&block);
+    drop(g);
+    drop(_gate);
+    // SAFETY: releases the page allocated above.
+    unsafe {
+        windows_sys::Win32::System::Memory::VirtualFree(
+            page,
+            0,
+            windows_sys::Win32::System::Memory::MEM_RELEASE,
+        );
     }
 }
 
@@ -3902,9 +3990,16 @@ fn guard_with_pub(start: usize, end: usize) -> Option<(Vec<usize>, bool)> {
         let is_prot = prot_p.is_some_and(|p| p[w] & m != 0);
         let is_clean = clean_p.is_some_and(|c| c[w] & m != 0);
         let block_rests = now_instant.is_some_and(|now| {
-            g.opened
+            if !RESTING.has(block) {
+                return false;
+            }
+            let r = g.opened
                 .get(&block)
-                .is_some_and(|&(at, hot)| now.saturating_duration_since(at) < rest.max(hot))
+                .is_some_and(|&(at, hot)| now.saturating_duration_since(at) < rest.max(hot));
+            if !r && !rest.is_zero() {
+                RESTING.clear(block);
+            }
+            r
         });
         if is_prot {
             // Read-only by way of another view of its page, or not clean
@@ -4050,9 +4145,16 @@ fn guard_with_pub(start: usize, end: usize) -> Option<(Vec<usize>, bool)> {
             return (true, None);
         }
         let rests = now_alias_rest.is_some_and(|t| {
-            g.opened
+            if !RESTING.has(other) {
+                return false;
+            }
+            let r = g.opened
                 .get(&other)
-                .is_some_and(|&(at, hot)| t.saturating_duration_since(at) < rest.max(hot))
+                .is_some_and(|&(at, hot)| t.saturating_duration_since(at) < rest.max(hot));
+            if !r && !rest.is_zero() {
+                RESTING.clear(other);
+            }
+            r
         });
         if g.left_alone(other) || rests {
             return (false, None);

@@ -5071,7 +5071,7 @@ mod relay_tests {
 }
 
 /// The most host lists in the air before the flights are settled
-/// (`VICTORY_LATE_WAIT_LISTS`, 256; `=128` is the value before: with the
+/// (`VICTORY_LATE_WAIT_LISTS`, 512; `=128` was an earlier value: with the
 /// relay it stopped the submitting thread twice a frame for 92-103 ms in
 /// all while the card stood idle 64-113 ms a frame, runs 158, 159 and 162;
 /// 32 settled the flights three times a
@@ -5083,7 +5083,7 @@ mod relay_tests {
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512).max(1)
     })
 }
 
@@ -5513,14 +5513,47 @@ impl Drop for CardRecordScratchGuard {
     }
 }
 
+/// Split joined-part boundaries around a cut that becomes a submission boundary.
+fn split_part_waits(parts: &[(usize, bool)], cut: usize) -> (Vec<(usize, bool)>, Vec<(usize, bool)>) {
+    let first = parts.iter().copied().filter(|&(p, _)| p < cut).collect();
+    let second = parts.iter().filter(|&&(p, _)| p > cut).map(|&(p, waited)| (p - cut, waited)).collect();
+    (first, second)
+}
+
+/// GPU wait and cross-queue boundaries, shifted past any prepended list.
+fn waited_part_indices(parts: &[(usize, bool)], shift: usize) -> Vec<usize> {
+    parts.iter().filter(|&&(_, waited)| waited).map(|&(n, _)| n + shift).collect()
+}
+
+#[cfg(test)]
+mod joined_parts_tests {
+    use super::{split_part_waits, waited_part_indices};
+
+    #[test]
+    fn waited_part_indices_skips_no_wait_joins_and_applies_shift() {
+        let parts = [(2, false), (4, true), (6, false), (8, true)];
+        assert_eq!(waited_part_indices(&parts, 0), [4, 8]);
+        assert_eq!(waited_part_indices(&parts, 1), [5, 9]);
+        assert!(waited_part_indices(&[(2, false)], 1).is_empty());
+    }
+
+    #[test]
+    fn split_part_waits_preserves_flags_across_cut() {
+        let parts = [(1, false), (3, true), (5, true), (7, false), (9, true)];
+        let (first, second) = split_part_waits(&parts, 5);
+        assert_eq!(first, [(1, false), (3, true)]);
+        assert_eq!(second, [(2, false), (4, true)]);
+    }
+}
+
 /// A published submission ([`split_send`]), for [`sender`].
 struct Handoff {
     /// Its number among the submissions started, and its fence value.
     number: u64,
     fence: u64,
     lists: Vec<Option<ID3D12CommandList>>,
-    /// Where each run's lists begin in `lists`, and the runs at which
-    /// another part begins.
+    /// Where each run's lists begin in `lists`, and the runs preceded by
+    /// a GPU-satisfied wait or cross-queue borrow.
     firsts: Vec<usize>,
     parts: Vec<usize>,
     take: Option<CardTake<'static>>,
@@ -6241,7 +6274,7 @@ fn joins_asked() -> (usize, usize) {
 /// Only for the relay's exact wait ([`relay_exact`]), which waits for the
 /// flights that write what is read and not for the parts just sent; a
 /// settle for everything would wait for those as well.
-fn cut_waiting(runs: &[&HostList], parts: &[usize]) -> Option<usize> {
+fn cut_waiting(runs: &[&HostList], parts: &[(usize, bool)]) -> Option<usize> {
     if parts.is_empty() || !cut_waiting_on() || !relay_exact() {
         return None;
     }
@@ -6254,7 +6287,7 @@ fn cut_waiting(runs: &[&HostList], parts: &[usize]) -> Option<usize> {
     };
     let why = |runs: &[&HostList]| blocked_by(&written, runs, false).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ));
     let mut cut = 0;
-    for &end in parts.iter().chain(std::iter::once(&runs.len())) {
+    for end in parts.iter().map(|&(p, _)| p).chain(std::iter::once(runs.len())) {
         match why(&runs[cut..end]) {
             None => cut = end,
             Some(WHY_READ) => break,
@@ -9740,8 +9773,9 @@ impl Host {
     }
 
     /// [`Host::execute_late`] of parts of submissions in one: another begins
-    /// at each place of `order` in `parts` ([`joins`]).
-    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    /// at each place of `order` in `parts` ([`joins`]). A true flag marks a
+    /// GPU-satisfied wait or cross-queue borrow before that part.
+    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[(usize, bool)]) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -9753,8 +9787,7 @@ impl Host {
         } {
             match split(lists, order, cut) {
                 Ok([(lists, order), (more, behind)]) => {
-                    let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
-                    let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
+                    let (first, second) = split_part_waits(parts, cut);
                     self.execute_parts(lists, order, &first);
                     self.execute_parts(more, behind, &second);
                 }
@@ -9765,7 +9798,7 @@ impl Host {
         self.send_late(lists, order, parts);
     }
 
-    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[(usize, bool)]) {
         let apart = split_send() || send::present_on_sender() && sends_pending();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
@@ -10195,7 +10228,7 @@ impl Host {
     fn submit<'a>(
         &'a self,
         runs: &[&HostList],
-        parts: &[usize],
+        parts: &[(usize, bool)],
         late: bool,
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
@@ -10347,7 +10380,9 @@ impl Host {
             }
             None => runs,
         };
-        let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
+        let shift = usize::from(own.is_some());
+        let all_parts: Vec<usize> = parts.iter().map(|&(n, _)| n + shift).collect();
+        let waited_parts = waited_part_indices(parts, shift);
         // The plan for two queues: the textures' states before the preludes
         // move them.
         let probe = two_queues::on().then(|| two_queues::probe(runs));
@@ -10466,7 +10501,7 @@ impl Host {
         let air = line().written.clone();
         next("submit: refreshes ahead of writes");
         if refresh_front() {
-            batch.refresh_front(runs, &parts);
+            batch.refresh_front(runs, &all_parts);
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
@@ -10657,7 +10692,7 @@ impl Host {
                 fence: *submitted,
                 lists,
                 firsts,
-                parts,
+                parts: waited_parts,
                 take,
                 flown,
                 heaps: heaps_synced,
@@ -10716,7 +10751,7 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let mut barriers = parts::PooledBarriers::default();
-            let part_cuts: Vec<usize> = parts
+            let part_cuts: Vec<usize> = waited_parts
                 .iter()
                 .filter(|&&n| n > 0)
                 .filter_map(|&n| firsts.get(n).copied())

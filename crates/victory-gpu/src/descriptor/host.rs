@@ -20,6 +20,16 @@ use crate::host::host;
 /// is bound as its own root SRV when a shader reads guest view addresses.
 pub(crate) const VIEW_ADDRESSES_OFFSET: u64 = victory_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
 
+/// Updates a RAM shadow only when the mapped slot needs a store.
+#[inline]
+fn update_shadow<T: Eq>(current: T, next: T, store: impl FnOnce(T)) -> bool {
+    if current == next {
+        return false;
+    }
+    store(next);
+    true
+}
+
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
 /// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
@@ -258,6 +268,10 @@ pub(crate) struct HostHeap {
     /// its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
     strides_wb: bool,
+    /// Last values written to the zero-initialised GPU metadata buffer.
+    stride_shadow: Box<[std::sync::atomic::AtomicU32]>,
+    /// Address entries have a separate shadow only for write-combining memory.
+    address_shadow: Box<[std::sync::atomic::AtomicU64]>,
     /// Title slots with a nonzero guest address, including views whose
     /// physical host descriptor is deferred. Used to clear overwritten slots.
     addressed: Slots,
@@ -1404,11 +1418,14 @@ impl Spans {
     /// The bytes of title memory a placed texture with the resource
     /// description `desc` takes (`crate::resource::placed_bytes`).
     fn bytes(&mut self, desc: &[u32; 14]) -> Option<u64> {
-        if let Some(&known) = self.sizes.get(desc) {
+        let mut key = *desc;
+        key[1] = 0;
+        key[13] = 0;
+        if let Some(&known) = self.sizes.get(&key) {
             return known;
         }
-        let bytes = crate::resource::placed_bytes(desc);
-        self.sizes.insert(*desc, bytes);
+        let bytes = crate::resource::placed_bytes(&key);
+        self.sizes.insert(key, bytes);
         bytes
     }
 
@@ -4228,6 +4245,16 @@ impl HostHeap {
             next: Mutex::new(DynamicSlots::new(extra)),
             chunks: std::array::from_fn(|_| Mutex::new((0, 0))),
             free: std::sync::atomic::AtomicU32::new(extra),
+            stride_shadow: (0..if strides.is_some() {
+                (count + extra).min(victory_shader::emit::SLOT_STRIDES_COUNT)
+            } else {
+                0
+            })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
+            address_shadow: (0..if strides.is_some() && !strides_wb { count as usize } else { 0 })
+                .map(|_| AtomicU64::new(0))
+                .collect(),
             strides,
             strides_wb,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),
@@ -6125,6 +6152,11 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
+            if let Some(cached) = self.stride_shadow.get(index as usize)
+                && !update_shadow(cached.load(Ordering::Relaxed), word, |word| cached.store(word, Ordering::Relaxed))
+            {
+                return;
+            }
             // SAFETY: inside the mapping; shaders read it while we write (a
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
@@ -6149,8 +6181,17 @@ impl HostHeap {
         unsafe {
             if self.strides_wb {
                 let table = (*data as *const u8).add(VIEW_ADDRESSES_OFFSET as usize).cast::<std::sync::atomic::AtomicU64>();
-                (*table.add(index as usize + 1)).store(address, Ordering::Release);
+                let entry = &*table.add(index as usize + 1);
+                if entry.load(Ordering::Relaxed) == address {
+                    return;
+                }
+                entry.store(address, Ordering::Release);
             } else {
+                if let Some(cached) = self.address_shadow.get(index as usize)
+                    && !update_shadow(cached.load(Ordering::Relaxed), address, |address| cached.store(address, Ordering::Relaxed))
+                {
+                    return;
+                }
                 let table = (*data as *mut u8).add(VIEW_ADDRESSES_OFFSET as usize).cast::<u64>();
                 table.add(index as usize + 1).write_volatile(address);
             }
@@ -7608,7 +7649,7 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
     (address != 0).then_some(address)
 }
 
-pub(super) fn placed_shape_address_code(unordered: bool, resource: &[u32; 14], rest: &[u32; 14]) -> u64 {
+pub(super) fn placed_shape_address_code(unordered: bool, resource: &[u32; 14], rest: &[u32; 10]) -> u64 {
     const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
     if !unordered && rest[1] == STRUCTURE {
         return super::SHAPE_ADDR_FALLBACK;
@@ -12590,6 +12631,30 @@ void main() {
         assert_eq!(entry(1), 0);
         assert!(!heap.addressed.contains(0));
         assert_eq!(heap.quick[0].load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn metadata_shadows_skip_unchanged_stride_and_address_stores() {
+        let stride = std::sync::atomic::AtomicU32::new(0);
+        let address = AtomicU64::new(0);
+        let high_address = 0xd_4940_0000;
+        for (next_stride, next_address, changed) in [
+            (0, 0, false),
+            (16, high_address, true),
+            (16, high_address, false),
+            (0, 0, true),
+        ] {
+            assert_eq!(update_shadow(stride.load(Ordering::Relaxed), next_stride, |value| {
+                assert!(changed, "redundant stride shadow store");
+                stride.store(value, Ordering::Relaxed);
+            }), changed);
+            assert_eq!(update_shadow(address.load(Ordering::Relaxed), next_address, |value| {
+                assert!(changed, "redundant address shadow store");
+                address.store(value, Ordering::Relaxed);
+            }), changed);
+            assert_eq!(stride.load(Ordering::Relaxed), next_stride);
+            assert_eq!(address.load(Ordering::Relaxed), next_address);
+        }
     }
 
     #[test]

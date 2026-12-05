@@ -1711,10 +1711,12 @@ const SWEEP_SLICE_MAX: usize = 32_768;
 #[cfg(windows)]
 const SWEEP_PERIOD_FRAMES: u64 = 4;
 
-/// A view of placed memory without its address: whether it is unordered
-/// access, the resource description, and the view's words but the two that
-/// hold the address (10 and 11).
-type Shape = (bool, [u32; 14], [u32; 14]);
+/// A canonicalized view of placed memory without its address: whether it is
+/// unordered access, the canonical resource description, and the 10 PC view
+/// words (console tail words `desc[12..16]` are unused and dropped, and all
+/// struct-padding / unused-union words are zeroed so stack filler never
+/// multiplies distinct shapes).
+type Shape = (bool, [u32; 14], [u32; 10]);
 
 /// Whether constant buffer views and views of placed memory are named whole
 /// in their records ([`Views`]). On by default; `VICTORY_VIEW_INLINE=0`
@@ -1773,20 +1775,98 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
-/// A placed view's shape and its address.
+/// Whether placed views have padding, unused union words, and console tail
+/// words cleared (`VICTORY_PLACED_NORMAL=0`: kept as given, except the
+/// console tail dropped by [`Shape`]).
+fn placed_normal() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NORMAL").is_none_or(|v| v != "0"))
+}
+
+/// Canonicalize the resource description and 10 PC view words of a placed view
+/// so stack filler, unused union tail words, and fields ignored by the host
+/// cannot multiply distinct [`Shape`] entries.
+fn canonicalize_placed_words(unordered: bool, res: &mut [u32; 14], d: &mut [u32; 10]) {
+    const BUFFER: u32 = 1;
+    // Uninitialized struct padding words in `ResourceDesc` (after `dimension`
+    // and at the end of the 56-byte struct).
+    res[1] = 0;
+    res[13] = 0;
+    if res[0] == BUFFER {
+        // Only `dimension` ([0]) and `width` ([4..6]) are read for placed buffers.
+        res[2] = 0;
+        res[3] = 0;
+        res[6..14].fill(0);
+    }
+
+    if !unordered {
+        // 4-byte alignment padding before the SRV union (`D3D12_SHADER_RESOURCE_VIEW_DESC`).
+        d[3] = 0;
+        match d[1] {
+            // D3D12_SRV_DIMENSION_BUFFER: `buffer_srv` overwrites `Shader4ComponentMapping`
+            // (`d[2]`) to default, and `D3D12_BUFFER_SRV` spans `d[4..9]` (`d[9]` is tail pad).
+            1 => {
+                d[2] = 0;
+                d[9] = 0;
+            }
+            // TEX1D (2), TEX3D (8), TEXCUBE (9): 3 u32s -> `d[4..7]`.
+            2 | 8 | 9 => d[7..10].fill(0),
+            // TEX1DARRAY (3), TEXCUBEARRAY (10): 5 u32s -> `d[4..9]`.
+            3 | 10 => d[9] = 0,
+            // TEX2D (4): 4 u32s -> `d[4..8]`.
+            4 => d[8..10].fill(0),
+            // TEX2DARRAY (5): 6 u32s -> `d[4..10]` (all used).
+            5 => {}
+            // TEX2DMS (6): unused struct member -> `d[4..10]` unused.
+            6 => d[4..10].fill(0),
+            // TEX2DMSARRAY (7), RAYTRACING_ACCELERATION_STRUCTURE (11): 2 u32s -> `d[4..6]`.
+            7 | 11 => d[6..10].fill(0),
+            _ => {}
+        }
+    } else {
+        // `D3D12_UNORDERED_ACCESS_VIEW_DESC` union starts at `d[2]`.
+        match d[1] {
+            // D3D12_UAV_DIMENSION_BUFFER: `CounterOffsetInBytes` (`d[6..8]`) is
+            // unconditionally zeroed by `buffer_uav`; `d[9]` is tail pad.
+            1 if res[0] == BUFFER => {
+                d[6] = 0;
+                d[7] = 0;
+                d[9] = 0;
+            }
+            // TEX1D (2): 1 u32 -> `d[2]`.
+            2 => d[3..10].fill(0),
+            // TEX1DARRAY (3), TEX3D (8): 3 u32s -> `d[2..5]`.
+            3 | 8 => d[5..10].fill(0),
+            // TEX2D (4): 2 u32s -> `d[2..4]`.
+            4 => d[4..10].fill(0),
+            // TEX2DARRAY (5): 4 u32s -> `d[2..6]`.
+            5 => d[6..10].fill(0),
+            // TEX2DMS (6): unused -> `d[2..10]`.
+            6 => d[2..10].fill(0),
+            // TEX2DMSARRAY (7): 2 u32s -> `d[2..4]`.
+            7 => d[4..10].fill(0),
+            _ => {}
+        }
+    }
+}
+
+/// A placed view's canonical shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let mut rest = [0u32; 14];
-    rest[..10].copy_from_slice(&desc[..10]);
-    rest[10..].copy_from_slice(&desc[12..]);
+    let mut res = *resource;
+    let mut d = [0u32; 10];
+    d.copy_from_slice(&desc[..10]);
+    if placed_normal() {
+        canonicalize_placed_words(unordered, &mut res, &mut d);
+    }
     (
-        (unordered, *resource, rest),
+        (unordered, res, d),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
 
 /// Diagnostics: which words of placed views' shapes vary. Each new shape's
-/// 29 words (unordered, the resource's 14, the view's 14 without its
-/// address) go into a set per word, of at most 4,096 values; at 1,000 shapes
+/// 25 words (unordered, the resource's 14, the view's 10) go into a set
+/// per word, of at most 4,096 values; at 1,000 shapes
 /// and then every 50,000 the distinct values per word are logged, with the
 /// last shape's words. (Shapes were meant to be as many as the title has
 /// kinds of textures and buffers; run leak1 filled all 4,194,304.)
@@ -1796,7 +1876,7 @@ fn shape_census(shape: &Shape, count: usize) {
     static SEEN: std::sync::Mutex<Vec<HashSet<u32>>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen.is_empty() {
-        seen.resize_with(29, HashSet::new);
+        seen.resize_with(25, HashSet::new);
     }
     let (unordered, resource, rest) = shape;
     let words: Vec<u32> = std::iter::once(u32::from(*unordered)).chain(resource.iter().copied()).chain(rest.iter().copied()).collect();
@@ -1810,7 +1890,7 @@ fn shape_census(shape: &Shape, count: usize) {
         let last: Vec<String> = words.iter().map(|w| format!("{w:x}")).collect();
         tracing::info!(
             shapes = count,
-            "placed view shapes, distinct values per word (0 unordered, 1-14 the resource, 15-24 the view's words 0-9, 25-28 its words 12-15): {}; the last: {}",
+            "placed view shapes, distinct values per word (0 unordered, 1-14 the resource, 15-24 the view's words 0-9): {}; the last: {}",
             distinct.join(" "),
             last.join(" ")
         );
@@ -2118,10 +2198,9 @@ impl Spills {
             Spill::Placed(address, shape) => {
                 let (uav, resource, fields) = *self.shapes.get(shape as usize)?;
                 let mut desc = [0; 16];
-                desc[..10].copy_from_slice(&fields[..10]);
+                desc[..10].copy_from_slice(&fields);
                 desc[10] = address as u32;
                 desc[11] = (address >> 32) as u32;
-                desc[12..].copy_from_slice(&fields[10..]);
                 View::Placed(uav, resource, desc)
             }
         })
@@ -2286,9 +2365,8 @@ fn placed_from(shape: &Shape, payload: u64) -> View {
     let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
     let &(unordered, resource, rest) = shape;
     let mut desc = [0u32; 16];
-    desc[..10].copy_from_slice(&rest[..10]);
+    desc[..10].copy_from_slice(&rest);
     (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-    desc[12..].copy_from_slice(&rest[10..]);
     View::Placed(unordered, resource, desc)
 }
 
@@ -3192,46 +3270,15 @@ fn placed_fold() -> bool {
 }
 
 fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NORMAL").is_none_or(|v| v != "0")) {
+    if !placed_normal() {
         return (resource, desc);
     }
-    resource[1] = 0;
-    resource[13] = 0;
-    // The union's first word, and the words of the dimension's member
-    // (unknown dimensions keep all of them).
-    let (start, used) = if unordered {
-        (2, match desc[1] {
-            1 => 7,
-            2 => 1,
-            3 => 3,
-            4 => 2,
-            5 => 4,
-            6 => 1,
-            7 => 2,
-            8 => 3,
-            _ => 8,
-        })
-    } else {
-        desc[3] = 0;
-        (4, match desc[1] {
-            1 => 5,
-            2 => 3,
-            3 => 5,
-            4 => 4,
-            5 => 6,
-            6 => 1,
-            7 => 2,
-            8 => 3,
-            9 => 3,
-            10 => 5,
-            11 => 2,
-            _ => 6,
-        })
-    };
-    for w in &mut desc[(start + used).min(10)..10] {
-        *w = 0;
-    }
+    let mut pc = [0u32; 10];
+    pc.copy_from_slice(&desc[..10]);
+    canonicalize_placed_words(unordered, &mut resource, &mut pc);
+    desc[..10].copy_from_slice(&pc);
+    desc[12..16].fill(0);
+    let start = if unordered { 2 } else { 4 };
     // A buffer view of a buffer: its first element into its address
     // (`VICTORY_PLACED_FOLD=1`; off by default). With it on, characters'
     // clothing and caps changed to other variants of theirs for single frames
@@ -3622,9 +3669,9 @@ mod tests {
     #[test]
     fn cached_shapes_answer_as_the_table_does() {
         let shape = |n: u32| -> Shape {
-            let mut desc = [0u32; 14];
-            (desc[0], desc[1]) = (0x5ba9_0000 | n, n.rotate_left(7));
-            (n.is_multiple_of(3), desc, [n; 14])
+            let mut resource = [0u32; 14];
+            resource[0] = 0x5ba9_0000 | n;
+            shape_of(n.is_multiple_of(3), &resource, &[n; 16]).0
         };
         let ids: Vec<u32> = (0..3 * CACHED as u32).map(|n| shapes_write().shape(shape(n)).unwrap()).collect();
         for _ in 0..2 {
@@ -3972,11 +4019,12 @@ mod tests {
             assert_ne!(slot, first, "a used word counts");
         }
         // A 2D texture view uses four words of the union (4-7): 8 and 9 go.
+        let tex_resource = [3, 0, 0, 0, 0x4000, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
         let mut tex = [28, 4, 0x1688, 0x77, 0, 1, 0, 0, 0x55, 0x66, 0x2000, 0x6, 0, 0, 0, 0];
-        create_placed_srv(null, &resource, &tex, handle);
+        create_placed_srv(null, &tex_resource, &tex, handle);
         tex[3] = 0;
         (tex[8], tex[9]) = (0, 0);
-        assert_eq!(view(handle), Some(View::Placed(false, resource, tex)));
+        assert_eq!(view(handle), Some(View::Placed(false, tex_resource, tex)));
     }
 
     #[test]
@@ -4144,17 +4192,17 @@ mod tests {
             d
         };
         let base = 0xd_7771_0000u64;
-        let kept: [u32; 14] = [1, 0, 0, 0, 0x1_0000, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+        let kept: [u32; 14] = [1, 0, 0, 0, 0x1_0000, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let mut seen = Vec::new();
         for n in 0..500u32 {
             // Other padding every time, seven offsets into one ring.
             create_placed_srv(null, &resource(n.wrapping_mul(0x9e37_79b9), 0x1_0000), &view_desc(n.wrapping_mul(0x85eb_ca6b), n % 7, base), at);
             let Some(View::Placed(false, r, d)) = view(at) else { panic!("a placed view") };
-            // Padding cleared; the first element and the address kept as given
-            // (folding them is VICTORY_PLACED_FOLD=1, off: it swapped clothing).
+            // Padding, unused buffer fields, and console tail cleared; the first element
+            // and the address kept as given (folding them is VICTORY_PLACED_FOLD=1, off).
             assert_eq!(u64::from(d[10]) | u64::from(d[11]) << 32, base);
             assert_eq!((d[4], d[5], d[6], r), (n % 7, 0, 17, kept));
-            assert_eq!((r[1], r[13], d[3], d[9]), (0, 0, 0, 0));
+            assert_eq!((r[1], r[13], d[2], d[3], d[9], d[12]), (0, 0, 0, 0, 0, 0));
             seen.push((r, d[..10].to_vec()));
         }
         seen.sort();
@@ -4173,7 +4221,7 @@ mod tests {
         // A resource description and a view no other test uses; words 1 and
         // 13 are the description's padding, which placed views keep as zero.
         let resource: [u32; 14] = std::array::from_fn(|k| if k == 1 || k == 13 { 0 } else { 0x5ee0_0000 + k as u32 });
-        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        let mut desc: [u32; 16] = std::array::from_fn(|k| if k == 3 || k >= 12 { 0 } else { 0x7a70_0000 + k as u32 });
         // (As views are kept: their padding cleared, `normal_placed`.)
         let kept = normal_placed(false, resource, desc).0;
         let mine = |v: &View| match v {
@@ -4216,6 +4264,80 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    #[test]
+    fn shape_canonicalization_ignores_padding_and_console_tail() {
+        #[cfg(windows)]
+        {
+            use std::mem::offset_of;
+            use windows::Win32::Graphics::Direct3D12::*;
+            // Proof that union offsets and every zeroed tail/padding word match the exact
+            // host D3D12 descriptor layout (40 bytes = 10 u32s).
+            assert_eq!(size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>(), 10 * 4);
+            assert_eq!(offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous), 4 * 4);
+            assert_eq!(size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>(), 10 * 4);
+            assert_eq!(offset_of!(D3D12_UNORDERED_ACCESS_VIEW_DESC, Anonymous), 2 * 4);
+            assert_eq!(offset_of!(D3D12_BUFFER_SRV, Flags), 4 * 4);
+            assert_eq!(size_of::<D3D12_BUFFER_SRV>(), 6 * 4);
+            assert_eq!(size_of::<D3D12_TEX1D_SRV>(), 3 * 4);
+            assert_eq!(size_of::<D3D12_TEX1D_ARRAY_SRV>(), 5 * 4);
+            assert_eq!(size_of::<D3D12_TEX2D_SRV>(), 4 * 4);
+            assert_eq!(size_of::<D3D12_TEX2D_ARRAY_SRV>(), 6 * 4);
+            assert_eq!(size_of::<D3D12_TEX2DMS_SRV>(), 4);
+            assert_eq!(size_of::<D3D12_TEX2DMS_ARRAY_SRV>(), 2 * 4);
+            assert_eq!(size_of::<D3D12_TEX3D_SRV>(), 3 * 4);
+            assert_eq!(size_of::<D3D12_TEXCUBE_SRV>(), 3 * 4);
+            assert_eq!(size_of::<D3D12_TEXCUBE_ARRAY_SRV>(), 5 * 4);
+            assert_eq!(size_of::<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV>(), 2 * 4);
+            assert_eq!(offset_of!(D3D12_BUFFER_UAV, CounterOffsetInBytes), 4 * 4);
+            assert_eq!(offset_of!(D3D12_BUFFER_UAV, Flags), 6 * 4);
+            assert_eq!(size_of::<D3D12_BUFFER_UAV>(), 8 * 4);
+            assert_eq!(size_of::<D3D12_TEX1D_UAV>(), 4);
+            assert_eq!(size_of::<D3D12_TEX1D_ARRAY_UAV>(), 3 * 4);
+            assert_eq!(size_of::<D3D12_TEX2D_UAV>(), 2 * 4);
+            assert_eq!(size_of::<D3D12_TEX2D_ARRAY_UAV>(), 4 * 4);
+            assert_eq!(size_of::<D3D12_TEX2DMS_UAV>(), 4);
+            assert_eq!(size_of::<D3D12_TEX2DMS_ARRAY_UAV>(), 2 * 4);
+            assert_eq!(size_of::<D3D12_TEX3D_UAV>(), 3 * 4);
+        }
+
+        // 1. Placed 2D texture SRV: varying resource[1], resource[13], desc[3],
+        //    TEX2D unused union tail desc[8..10], and console tail desc[12..16]
+        //    must all collapse to one identical shape.
+        let mut r1 = [3, 0x1111_1111, 0, 0, 512, 0, 512, 0x1_0005, 98, 1, 0, 0x105, 0, 0x2222_2222];
+        let mut d1 = [98, 4, 5768, 0x3333_3333, 0, 5, 0, 0, 0x4444_4444, 0x5555_5555, 0x1000, 0xd, 0x6666, 0x7777, 0x8888, 0x9999];
+        let mut r2 = r1;
+        r2[1] = 0xaaaa_bbbb;
+        r2[13] = 0xcccc_dddd;
+        let mut d2 = d1;
+        d2[3] = 0xdead_beef;
+        d2[8] = 0x1234_5678;
+        d2[9] = 0x8765_4321;
+        d2[12..16].copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(shape_of(false, &r1, &d1).0, shape_of(false, &r2, &d2).0);
+
+        // Changing any live TEX2D field (e.g. MostDetailedMip or width) produces a distinct shape.
+        d2[4] = 1;
+        assert_ne!(shape_of(false, &r1, &d1).0, shape_of(false, &r2, &d2).0);
+        d2[4] = d1[4];
+        r2[4] = 1024;
+        assert_ne!(shape_of(false, &r1, &d1).0, shape_of(false, &r2, &d2).0);
+
+        // 2. Placed buffer SRV: unused resource words + desc[2] + desc[3] + desc[9] + desc[12..16] collapse.
+        r1 = [1, 0x11, 0x22, 0x33, 4096, 0, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb];
+        r2 = [1, 0xee, 0xff, 0x12, 4096, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        d1 = [0, 1, 0x1234, 0x5678, 0, 0, 256, 16, 0, 0x9999, 0x2000, 0xd, 11, 22, 33, 44];
+        d2 = [0, 1, 5768, 0, 0, 0, 256, 16, 0, 0, 0x2000, 0xd, 0, 0, 0, 0];
+        assert_eq!(shape_of(false, &r1, &d1).0, shape_of(false, &r2, &d2).0);
+        // Changing NumElements or Width stays distinct.
+        d2[6] = 512;
+        assert_ne!(shape_of(false, &r1, &d1).0, shape_of(false, &r2, &d2).0);
+
+        // 3. Placed buffer UAV: CounterOffsetInBytes (d[6..8]) + d[9] + console tail collapse.
+        let u1 = [0, 1, 0, 0, 128, 16, 0xdead, 0xbeef, 0, 0xcafe, 0x3000, 0xd, 7, 8, 9, 10];
+        let u2 = [0, 1, 0, 0, 128, 16, 0, 0, 0, 0, 0x3000, 0xd, 0, 0, 0, 0];
+        assert_eq!(shape_of(true, &r1, &u1).0, shape_of(true, &r2, &u2).0);
     }
 
     /// A released resource's views go stale; the same view of a new
@@ -4615,7 +4737,8 @@ mod dynamic_slots_tests {
         let mut desc = [0; 16];
         desc[10] = 0x1000;
         desc[11] = 0x777;
-        let view = View::Placed(false, [3; 14], desc);
+        let (resource, desc) = normal_placed(false, [3; 14], desc);
+        let view = View::Placed(false, resource, desc);
         let hot = views.entry_kept(view.clone(), 1, 0);
         let stable = spills.put(&view, hot).unwrap();
         assert_eq!(views.evict_idle_slice(2000, 1800, 16), 1);
