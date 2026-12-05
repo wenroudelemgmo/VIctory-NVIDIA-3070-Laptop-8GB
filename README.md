@@ -1,6 +1,6 @@
 # VIctory-NVIDIA-3070-Laptop-8GB
 
-专为 **NVIDIA GeForce RTX 3070 Laptop 8 GB（Ampere SM86 / Windows 10 & Windows 11）** 进行实验性调优的 **VIctory** Direct3D 12 兼容层个人调试分支，当前代码快照为 **V20 FINAL（实机四存档 LLVM PGO + 简体中文 F1 菜单）**。
+专为 **NVIDIA GeForce RTX 3070 Laptop 8 GB（Ampere SM86 / Windows 10 & Windows 11）** 进行实验性调优的 **VIctory** Direct3D 12 兼容层个人调试分支，当前代码快照为 **V20.1 FINAL（实机四存档 LLVM PGO + 贴图闪烁/白模/错误图集根治 + 简体中文 F1 菜单）**。
 
 > **免责声明 / Asset Policy**  
 > 本仓库仅包含兼容层源代码、启动脚本与文档，**不包含任何游戏文件、二进制镜像、版权素材、NVIDIA/AMD 专有 DLL 或 Microsoft Agility SDK 文件**。所有提交文件均通过 `cargo xtask policy --staged` 静态资产策略检查。
@@ -21,9 +21,9 @@
 
 ---
 
-## V19 → V20 FINAL 核心工程进展（核心代码 `bbc3cdfe2`，四存档实机 LLVM PGO）
+## V19 → V20.1 FINAL 核心工程进展（核心代码 `6d71146fc`，四存档实机 LLVM PGO）
 
-在 **V19 FINAL（`39c3ff0ee`）** 基础上，历经 **`V20-A2 → V20-B → V20-C` + 四存档实机 LLVM PGO** 四轮迭代、全部补丁先代码审计再经 **1,341 项 RTX 3070 D3D12 硬件单测** 与 **6 存档独立视觉 QA** 验证，落地四大核心升级：
+在 **V19 FINAL（`39c3ff0ee`）** 基础上，历经 **`V20-A2 → V20-B → V20-C → V20-D..D6 → V20.1`** 多轮迭代、全部补丁先代码审计（含只读 Codex 深度审计）再经 **1,356 项 RTX 3070 D3D12 硬件单测** 与多存档独立视觉 QA 验证，落地五大核心升级：
 
 1. **贴图队列饥饿治理与 8 GB 显存直降 ~1.6 GiB（`V20-A2`，`7a5180173`）**：
    - 修复全部 10 项硬件 D3D12 单元测试，根治长时游玩贴图队列饥饿（`fresh_cursor`、放宽角色贴图 `baking` 与 `catchup_active`、`VICTORY_TEXSPK_PASS_MS=24`、`VICTORY_HEAP_TEXTURES_PIECE_MS=12`、`VICTORY_POOL_SMALL=auto + APART=1`、`OCCLUSION_FAR=1`、`COMING_WAITS=1`）。全 9 存档稳态显存从 V19 的 `6.3–6.45 GiB` 降至 **`4.66–4.98 GiB`**（`block_growth_refusals=0`、`no_room=0`、`first_refused=0`）。
@@ -32,7 +32,10 @@
 3. **CPU 提交瓶颈削减、Shape 泄漏根治与异步 DSP 音频池（`V20-C`，`bbc3cdfe2`）**：
    - 统一 `canonicalize_placed_words` 规范化 placed-view Shape（消除 `VIEWS.shapes` 16.7 倍泄漏与读写锁争用，并在硬件测试中拦截修复了 `Spills::decode` 切片越界）；以精确名称 `NameGate` 替代 64 分段 PSO 锁；跳过无等待 GPU join 排空使 `ExecuteCommandLists/帧` 在 `2145` 上直降 **`-55%`（`73.6 → 33.1`）**、`0228` 降 **`-30%`（`42.4 → 29.9`）**，并将 `late_most` 提至 `512`（`0.0 settles/帧`）；加入描述符元数据内存影子、无锁 `RESTING` 位图、作用域 `copy_barrier()` 与 2 线程异步 DSP 卷积池（保留 `ramp()` 平滑增益与 Gate 2 P1 防重叠等待）。
 4. **四存档实机 LLVM PGO 构建与 6 存档独立视觉 QA（`V20 FINAL`）**：
-   - 采集 `0228 / 0450 / 2145 / 1449` 共 4 份独立真机 3D `.profraw`（`~48.4 MB`），合并并以 ThinLTO + CGU=1 编译 `release-v20\victory.exe`（`19.66 MB`，`.rdata D3D12SDKVersion=618`）；**`Play-GTA6-V20.cmd` 实测 `0228` 原生 1080p 达 `26.7 FPS`（`37.4 ms`）**，305s 长测显存 `4,711 → 4,721 MiB` 零衰减，**6 存档（`0228/0450/1449/2346/1206/2145`）独立视觉 QA（148 张 PNG）全部通过（0 P0）**。
+   - 采集 `0228 / 0450 / 2145 / 1449` 共 4 份独立真机 3D `.profraw`（`~48.4 MB`），合并并以 ThinLTO + CGU=1 编译 `release-v20\victory.exe`（`.rdata D3D12SDKVersion=618`）；**`Play-GTA6-V20.cmd` 实测 `0228` 原生 1080p 达 `25.2–26.7 FPS`**，305s 长测显存 `4,711 → 4,721 MiB` 零衰减，**6 存档（`0228/0450/1449/2346/1206/2145`）独立视觉 QA（148 张 PNG）全部通过（0 P0）**。
+5. **零额外显存贴图保活互锁、错误图集与人物白模根治（`V20-D..D6 → V20.1`，`3c9a02e6c` → `6d71146fc`）**：
+   - 经只读 Codex 源码审计定位并彻底修复长时贴图闪烁/不加载、跨槽位错误图集与人物偶发白模：引入 `RetentionState`（`SeqCst` Dekker 互锁）+ RAII `RetentionLease`/`WriteTicket` 防止 `Kin::Moved` 在常规队列等待时被 VA 原地复写；全 4 处绑定点改用精确 `SlotBinding`（`as_raw()` 校验）；在 `tail_hash` 外增补非尾部 `mip_sample` 校验（单轮多拦截 **`4,206+`** 例同尾异 mip 错配）；补齐 `through_copy` 映射空洞拷贝与直传 GPU-detile `Arc<CpuStaging>` 固定；新增 `FLAG_MOVED` 快翻通道、`Told::Defer` + 16 帧租约防死锁看门狗，并将紧急队列配额调优为 `SOON_MAX=16 / MOVED_MAX=8` 防止冷启动新贴图饥饿。
+   - 实机 **1,356/1,356** RTX 3070 硬件单测通过；多存档独立视觉 QA 中 `same_bytes others` 直降 **16–20 倍（`6.43% → 0.32%–0.38%`）**，全存档 **`0` 帧错误图集**、**`0` 帧中途回退**、`2346`/`1449`/`1255` **`0` 帧人物白模**、`2346` 地板/门洞冷启动黑块归零（`~117f → 0f`），左墙冷启动缩短 ~48%，队列延迟迅速收敛至 **`0.8` 帧**。
 
 ---
 
@@ -48,7 +51,6 @@
 | [`Play-GTA6-V20-FG2X.cmd`](scripts/rtx3070-v20/Play-GTA6-V20-FG2X.cmd) | `SmoothFG2X` | Series S、**DLSS 平衡（`1096×616`）+ SM86 FG 2X** | `ROOM=92%` / `FGReserve=450MB` / `PRESENT_SENT=1` | 画质与流畅度均衡 |
 | [`Play-GTA6-V20-Performance.cmd`](scripts/rtx3070-v20/Play-GTA6-V20-Performance.cmd) | `Performance` | Series S、**DLSS 性能（`952×536` 云层修复）+ SM86 FG 2X** | `ROOM=92%` / `FGReserve=450MB` / `FFX_ALIGN=8` | 最高帧率档位 |
 | [`Play-GTA6-V20-FG3X.cmd`](scripts/rtx3070-v20/Play-GTA6-V20-FG3X.cmd) | `FG3X` | Series S、**DLSS 平衡（`1096×616`）+ SM86 FG 3X** | `ROOM=92%` / `FGReserve=512MB` / `PRESENT_SENT=1` | 高倍插帧模式 |
-| [`Play-GTA6-V20-SafeV19.cmd`](scripts/rtx3070-v20/Play-GTA6-V20-SafeV19.cmd) | `SafeV19` | 一键回退至 **V19 FINAL** 独立稳定版本 | `release-v19` + `cache-v19-final` | 独立二进制与缓存一键安全回退 |
 
 ---
 
@@ -74,6 +76,7 @@
 | **V20 FINAL（9 档矩阵）** | `v20-rtx3070-release` | **`2056` / `0450` / `1449` / `0349`** | **`24.6–25.2` / `24.0` / `21.9`（`V20-C` `23.9`）/ `20.8–22.1`** | `39.6–48.0 ms` / `ExecuteCommandLists` **`-30%~-55%`** | **`4,540–4,978 MiB`**（较 V19 省 `1.35–1.65 GiB`） | `0450`/`1449` 独立 QA 通过，**`0` 崩溃 / `0` OOM / `0` `no_room` / `0` 管线失败** |
 | **V20 FINAL（9 档矩阵）** | `v20-rtx3070-release` | **`0648` / `1206` / `2346` / `2145`** | **`20.1` / `19.3` / `18.0`（峰 `19.6`） / `18.4`（`V20-C` `19.3 p50 / 21.3 max`）** | `49.9–55.6 ms` / `PREP 34.9` (`-1.2 ms` PGO) | **`4,793–4,968 MiB`**（较 V19 省 `1.43–1.65 GiB`） | **`1206` 根除发际线/胡须白卡闪烁**，`2346`/`2145` 稳态零缺陷 PASS |
 | **V20 FINAL `QualityFG2X`** | `v20-rtx3070-release` | **`0228`（`1280×720` + SM86 FG 2X）** | **基础 `22.8`（`3,384 draws`，显示 ~`46–48 FPS`）** | `0.74 ms` DLSS / `0.07 ms` 呈现前等待 | `FGReserve=450` / **`past_budget=0`** | **`24/24 FG status 0x0`**，`213` 次 DLSS `0` 失败，`0.0` 分配器/秒，自动复位 `Enabled=0` |
+| **V20.1 FINAL（`Play-GTA6-V20`，贴图闪烁/白模/错图集根治）** | `v20.1-rtx3070-release` | **`0228` 沙龙 / `1255` Lucia / `2346` 卧室 QA** | **`25.2`（`0228`） / `19.3 p50`（峰 `19.9`，`5,902 dr`，`1255`）** | **`39.6 ms`（`PREP 23.9 / CB 4.2`） / `50.2–51.9 ms`** | **`4,669–4,888 MiB`**（峰 `4,870–5,096`） | **`1,356/1,356` 硬件单测 + 独立 QA PASS**：`same_bytes others` **`0.32%–0.38%`**（较 D5 降 **16–20 倍**），**`0` 帧错误图集 / `0` 帧人物白模 / `0` 帧地板门洞黑块**，`0` 崩溃 / `0` OOM / `0` 管线失败 |
 
 > 完整 V9 → V19 → V20 FINAL 演进对比、逐版本 SHA-256 与回退指令请参阅 [`scripts/rtx3070-v20/VERSION-HISTORY.md`](scripts/rtx3070-v20/VERSION-HISTORY.md)。
 
@@ -103,7 +106,7 @@ cargo xtask policy --staged
 ### 运行时依赖
 
 - **Windows 10 Agility SDK**：将 Microsoft `D3D12Core.dll`（`1.618.3`）放入 `victory.exe` 同级目录的 `D3D12\` 文件夹。
-- **RTX 30 系 DLSS / 帧生成**：通过 `Get-NVIDIA-DLSS.cmd` 获取 Streamline/DLSS 运行库，并将 `dlssg-sm86-0.4.2`（`version.dll` + `dlssg_sm86\`）放置于 `VIctory-runtime\dlssg-sm86-0.4.2\`，`Play-GTA6-V19.ps1` 会自动按需部署并在退出后复位 `Enabled=0`。
+- **RTX 30 系 DLSS / 帧生成**：通过 `Get-NVIDIA-DLSS.cmd` 获取 Streamline/DLSS 运行库，并将 `dlssg-sm86-0.4.2`（`version.dll` + `dlssg_sm86\`）放置于 `VIctory-runtime\dlssg-sm86-0.4.2\`，`Play-GTA6-V20.ps1` 会自动按需部署并在退出后复位 `Enabled=0`。
 
 ---
 

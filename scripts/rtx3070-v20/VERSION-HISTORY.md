@@ -52,7 +52,10 @@ Every version below has isolated binaries (`release-v*` / `diag`), isolated shad
 | **V20-A2** *(superseded)* | `rtx3070-v20` / `v20a2-rtx3070` | `7a5180173` | `VIctory-runtime\release-v20a\victory.exe` (`sha256: 41A9DBBC215E1549`) | `VIctory-runtime\sprint9\builds\V20A-diag\victory.exe` | `cache-v20a` (`~2,315` early PSOs) | `v20-work\v20a_clean.json` *(1,328/1,328 hw D3D12 tests fixed, texture starvation fixes, `~1.5 GiB` VRAM savings vs V19)* |
 | **V20-B** *(superseded)* | `rtx3070-v20` / `v20b-rtx3070` | `faa054908` | `VIctory-runtime\release-v20b\victory.exe` (`sha256: 35D4BA3CEBDE1AD0`) | `VIctory-runtime\sprint9\builds\V20B-diag\victory.exe` (`sha256: 63A2E6E6F7F5655E`) | `cache-v20b` (`2,231` early PSOs, `129.1 MB`) | `v20-work\v20b_clean.json` *(GPU shader wave `SHADER_OPT=8191`, `MOVREL_WATERFALL=1`, `NEUTRAL_ALPHA=0`, `standin_component_mapping`, 5/5 QA PASS, `+1.0 FPS` on `2145`)* |
 | **V20-C (Non-PGO)** *(superseded)* | `rtx3070-v20` / `v20c-rtx3070` | `bbc3cdfe2` | `VIctory-runtime\release-v20c\victory.exe` (`sha256: A2982DC085FAE053`) | — | `cache-v20b` (`made=0`) | `v20-work\v20c_clean.json` *(1,341/1,341 hw tests, canonical placed shapes, NameGate, skip no-wait joins `-55%` `ExecuteCommandLists`, `late_most=512`, metadata shadows, `RESTING`, scoped copy barriers, 2t async DSP)* |
-| **V20 FINAL (4-Save LLVM PGO, Recommended)** | `rtx3070-v20` / `v20-rtx3070-release` | `bbc3cdfe2` (`v20c-rtx3070` + 4-save PGO) | `VIctory-runtime\release-v20\victory.exe` (`sha256: 823FD531AB9F1DAB`, `19.66 MB`) | `VIctory-runtime\sprint9\builds\V20-diag\victory.exe` (`sha256: 348B5094E820E368`, `27.24 MB`) | `cache-v20-final` (`2,593` early PSOs, `714.2 MB` 9-save warmed) | `Play-GTA6-V20.cmd` / `-NativeFast.cmd` / `-QualityFG2X.cmd` / `-FG2X.cmd` / `-Performance.cmd` / `-FG3X.cmd` / `-SafeV19.cmd` |
+| **V20 FINAL (4-Save LLVM PGO)** *(superseded by V20.1)* | `rtx3070-v20` / `v20-rtx3070-release` | `c3706a42d` (`bbc3cdfe2` + 4-save PGO) | `release-v20` (`sha256: 823FD531AB9F1DAB`, archived in Git) | `V20-diag` (`sha256: 348B5094E820E368`) | `cache-v20-final` (`2,593` early PSOs) | `Play-GTA6-V20.cmd` |
+| **V20-D .. V20-D5** *(audit milestones)* | `rtx3070-v20` / `v20d-rtx3070`..`v20d5-rtx3070` | `091e46eb0`..`571bd2a6a` | *(archived in Git tags)* | *(4-save QA verified)* | `cache-v20-final` | *(cured character clay `0f` across 4 saves; D5 audit exposed `Kin::Moved` VA-reuse wrong-atlas race)* |
+| **V20-D6** *(superseded by V20.1)* | `rtx3070-v20` / `v20d6-rtx3070` | `3c9a02e6c` | *(archived in Git tag)* | *(4-save QA verified)* | `cache-v20-final` | *(1,356/1,356 hw tests; zero wrong-atlas swaps across all 4 saves; `same_bytes others` `6.43% -> 0.38%`)* |
+| **V20.1 FINAL (4-Save LLVM PGO, Recommended)** | `main` / `rtx3070-v20` / `v20.1-rtx3070-release` | `6d71146fc` (+ packaging) | `VIctory-runtime\release-v20\victory.exe` (`sha256: C8D16BA3980BA481`, `19.72 MB`) | `VIctory-runtime\V20-diag\victory.exe` (`sha256: 6B4B8655C2AE0B71`, `27.32 MB`) | `cache-v20-final` (`2,593` early PSOs, `~714 MB` 9-save warmed) | `Play-GTA6-V20.cmd` / `-NativeFast.cmd` / `-QualityFG2X.cmd` / `-FG2X.cmd` / `-Performance.cmd` / `-FG3X.cmd` |
 
 All binaries above were verified for read-only `.rdata` `D3D12SDKVersion == 618` (Windows 10 Agility SDK 1.618.3 requirement) and `--help` deadlock-free exit (`code=0`).
 
@@ -364,6 +367,16 @@ All **V20 FINAL** release numbers below were measured under the **Strict Two-Lau
 | **V20 FINAL (`9-Save Matrix`)** | `v20-rtx3070-release` | **`2145` Beach (Heaviest)** (`Native1080p`) | **`18.4 p50` (max `18.9`, `7,377 dr`, thermal-soaked; fresh `V20-C` `19.3 p50 / 21.3 max`)** | `54.4` / `PREP 34.9` (`-1.2 ms` vs non-PGO) / `COPY 13.8` / `CB 6.7` | **`4,793 / 7,250 MiB`** (`-1.65 GiB` vs V19) | **Independent Visual QA: `PASS WITH MINOR NOTE`** (22 PNGs, 0 P0, natural water/clouds/foliage/face steady state) |
 | **V20 FINAL `QualityFG2X` Smoke** | `v20-rtx3070-release` | **`0228` (`1280x720` DLSS Q + SM86 FG 2X)** | **Base `22.8` (`3,384 dr`, ~`46–48` disp FPS)** | `43.8` (`0.74 ms` DLSS, `0.07 ms` pre-present) | **`FGReserve=450`, `past_budget=0`** | **`24/24` FG active (`status 0x0`)**, `213` DLSS upscales (`0` fail), `0.0` alloc/s, `dlssg_sm86.ini` auto-reset `Enabled=0` |
 
+| **V20.1 FINAL (`Play-GTA6-V20.cmd`, Anti-Flicker/Clay/Wrong-Atlas Fix)** | `v20.1-rtx3070-release` (`6d71146fc` + PGO) | **`0228` Salon / `1255` Lucia (`Native1080p`)** | **`25.2` (`0228`) / `19.3 p50` (max `19.9`, `5,902 dr`, `1255`)** | `39.6 ms` (`PREP 23.9 / CB 4.2`) / `50.2–51.9 ms` (`PREP 34.9 / CB 6.2`) | **`4,669–4,888 / 7,250 MiB`** (peak `4,870–5,096`) | **`1,356/1,356` hw tests + Independent QA PASS**: `same_bytes others` **`0.32%–0.38%`** (16–20x drop vs D5 `6.43%`), **`0f` wrong-atlas swaps**, **`0f` character clay** (`2346/1449/1255`), **`0f` floor/doorway blackout** on `2346`, `0` OOM/crash/fail |
+
+17. **V20.1 FINAL Details (`v20.1-rtx3070-release`, Core `6d71146fc`, `release-v20`, `V20-diag`, `cache-v20-final`)**:
+    - **Root Cause & Codex-Audited Texture Integrity Fix (`V20-D → V20-D6 → V20.1`)**:
+      - Long-session texture flickering, missing surfaces, wrong-atlas swaps, and intermittent character white clay traced to two compounding mechanisms: (1) `Kin::Moved` descriptors retaining `HostTexture_1` at `(VA_1, desc)` while sitting in the regular upload queue while the game reused `(VA_1, desc)` within 1–3 frames and overwrote `HostTexture_1` in place, plus stale slot-hash metadata (`texture_views_remade`), same-tail/different-mip atlases, `through_copy` zero-fill holes, and unpinned direct GPU-detile staging; (2) urgent queue starvation (`SOON_MAX=64 + MOVED_MAX=24 = 88` saturating 10 ms passes and delaying cold-start `due.fresh` uploads up to `84.2f` avg / `166f` max).
+      - **Fix (`3c9a02e6c` + `6d71146fc`, 0 extra VRAM)**: Added `RetentionState` (`SeqCst` Dekker interlock) + RAII `RetentionLease` / `WriteTicket` (with `finish_at_submission`), exact per-slot `SlotBinding` (`Arc<HostTexture>` + `Option<RetentionLease>`) verified via `as_raw()` across all 4 bind sites, non-tail `mip_sample` digest (`offset`, `len <= 4096`) alongside `tail_hash` (catching **`4,206+`** same-tail/different-mip mismatches vs `4` in D5), `through_copy` `copy_mapped_holes`, direct GPU-detile `Arc<CpuStaging>` pinning, `FLAG_MOVED` fast-flip FIFO lane, `Told::Defer(frame + 1)` preserving `FLAG_SOON`, 16-frame forward-progress lease watchdog (`BLOCKED_LEASE_MAX_FRAMES=16`), and balanced urgent queue caps (`SOON_MAX=16`, `MOVED_MAX=8`).
+      - **Verification**: **`1,356/1,356`** Agility-618 RTX 3070 hardware unit tests passing (`0` warnings in default & `--features diagnostics`), `xtask policy` `557` files OK, **4-save V20-D6 + `2346` V20.1 Independent Visual QA**: `same_bytes others` slashed **16–20x** (`6.43% -> 0.32%–0.38%`), **`0f` wrong-atlas swaps across all saves**, **`0f` mid-scene reverts**, **`0f` character white clay on `2346`/`1449`/`1255`**, `1449` magenta wave eliminated (`26.4% -> 1.4%`), `1206` night blackout `89f -> 1f`, `2346` bedroom floor & doorway cold-start blackout eliminated (`~117f -> 0f`) and left wall cut ~48% (`~77f -> 37–40f`), `served for the first time` draining cleanly down to **`0.8f`** avg.
+    - **GitHub Archival & Local Disk Cleanup**:
+      - Every historical milestone (`v9-rtx3070-release` through `v20.1-rtx3070-release` + `main` + `rtx3070-v9..v20`) is archived on GitHub (`https://github.com/wenroudelemgmo/VIctory-NVIDIA-3070-Laptop-8GB`). Obsolete local V9–V19 / V20a–d binaries, caches, logs, and temporary build artifacts were removed from `A:\GTA TOOL\` after verifying the GitHub push, keeping only `release-v20`, `V20-diag`, `cache-v20-final`, `pgo-data-v20`, active `Play-GTA6-V20*.cmd/.ps1`, runtime SDKs, git repo, and all user saves (`data` + `save-backup-*`).
+
 16. **V20 FINAL Details (`v20-rtx3070-release`, Core `bbc3cdfe2`, `release-v20`, `cache-v20-final`)**:
     - **Four Engineering Waves (`V20-A2 → V20-B → V20-C` + 4-Save Live-World LLVM PGO), Every Patch Audited & Hardware-Tested Before Merge**:
       1. **Texture Queue Starvation & `-1.5 GiB` VRAM Overhaul (`V20-A2`, `7a5180173`)**:
@@ -383,37 +396,14 @@ All **V20 FINAL** release numbers below were measured under the **Strict Two-Lau
 
 ---
 
-## 4. Quick Rollback Commands
+## 4. Quick Launch & Git Rollback Commands
 
-- **Launch any preserved version directly**:
-  - **Recommended V20 FINAL (4-Save LLVM PGO, Native 1080p, DLSS OFF, FG OFF, VRS OFF)**: `A:\GTA TOOL\Play-GTA6-V20.cmd` (or `Play-GTA6-V20-NativeFast.cmd` for `VRS=soft`; `Play-GTA6-V20-QualityFG2X.cmd` / `Play-GTA6-V20-FG2X.cmd` / `Play-GTA6-V20-Performance.cmd` / `Play-GTA6-V20-FG3X.cmd` for RTX 30 DLSS + `dlssg-sm86` FrameGen ~46–62+ display FPS)
-  - **One-Click Rollback to V19 FINAL**: `A:\GTA TOOL\Play-GTA6-V20-SafeV19.cmd` (or `A:\GTA TOOL\Play-GTA6-V19.cmd`, using untouched `release-v19\victory.exe` + `cache-v19-final`)
-  - **Inspect V20-A2 / B / C**: `VIctory-runtime\release-v20a` (`cache-v20a`), `release-v20b` (`cache-v20b`), `release-v20c`
-  - **V19 FINAL (LLVM PGO, Native 1080p, DLSS OFF, FG OFF, VRS OFF)**: `A:\GTA TOOL\Play-GTA6-V19.cmd` (or `Play-GTA6-V19-NativeFast.cmd` / `-QualityFG2X.cmd` / `-FG2X.cmd` / `-Performance.cmd` / `-FG3X.cmd` / `-SafeV18.cmd`)
-  - **One-Click Rollback to V18 FINAL**: `A:\GTA TOOL\Play-GTA6-V19-SafeV18.cmd` (or `A:\GTA TOOL\Play-GTA6-V18.cmd`, using untouched `release-v18\victory.exe` + `cache-v18-final`)
-  - **Inspect V19-A / A2 / B / B2 / C-PGO / D-PGO**: `VIctory-runtime\release-v19a`, `release-v19a2`, `release-v19b`, `release-v19b2`, `release-v19c-pgo` (`cache-v19c`), `release-v19d-pgo` (`cache-v19d`)
-  - **V18 FINAL (Native 1080p, DLSS OFF, FG OFF, VRS OFF)**: `A:\GTA TOOL\Play-GTA6-V18.cmd` (or `Play-GTA6-V18-NativeFast.cmd` / `-QualityFG2X.cmd` / `-FG2X.cmd` / `-Performance.cmd` / `-FG3X.cmd` / `-SafeV17.cmd`)
-  - **One-Click Rollback to V17 FINAL**: `A:\GTA TOOL\Play-GTA6-V18-SafeV17.cmd` (or `A:\GTA TOOL\Play-GTA6-V17.cmd`, using `release-v17\victory.exe` + `cache-v17-final`)
-  - **Inspect V18-A / B / C1 / C2 / C3 / C4 / C5**: `VIctory-runtime\release-v18a..v18c5` (`cache-v18a..v18c5`)
-  - **V17 FINAL (Native 1080p, DLSS OFF, FG OFF, VRS OFF)**: `A:\GTA TOOL\Play-GTA6-V17.cmd` (or `Play-GTA6-V17-NativeFast.cmd` / `-QualityFG2X.cmd` / `-FG2X.cmd` / `-Performance.cmd` / `-FG3X.cmd`)
-  - **One-Click Rollback to V16 FINAL**: `A:\GTA TOOL\Play-GTA6-V17-SafeV16.cmd` (or `A:\GTA TOOL\Play-GTA6-V16.cmd`, using `release-v16\victory.exe` + `cache-v16-final`)
-  - **Inspect V17-A / B1 / B2 / B3 / B4 / B5**: `VIctory-runtime\release-v17a..v17b5` (`cache-v17a..v17b5`)
-  - **One-Click Rollback to V15-B8 FINAL2 (ZH)**: `A:\GTA TOOL\Play-GTA6-V16-SafeV15B8.cmd` (or `A:\GTA TOOL\Play-GTA6-V15.cmd`, using `release-v15b8\victory.exe` + `cache-v15b8-final`)
-  - **Inspect V16-A / V16-B / V16-C**: `VIctory-runtime\release-v16a` (`cache-v16a`), `VIctory-runtime\release-v16b` (`cache-v16b`), `VIctory-runtime\release-v16c` (`cache-v16c`)
-  - **Rollback to V15-B6 CLEAN**: `A:\GTA TOOL\Play-GTA6-V15-SafeB6.cmd` (`release-v15b6\victory.exe` + `cache-v15b6`)
-  - **V15-B7b CLEAN**: `A:\GTA TOOL\VIctory-runtime\release-v15b7b\victory.exe` + `A:\GTA TOOL\VIctory-runtime\sprint9\tmp\v15b7b_clean.json` (`cache-v15b7b`)
-  - **V15-B5 (`FIX1`)**: Test via `A:\GTA TOOL\VIctory-runtime\release-v15b5\victory.exe` + `A:\GTA TOOL\VIctory-runtime\sprint9\tmp\v15b5_fix_rt_tex.json` (`cache-v15b5`, DLSS OFF / Native 1080p probe via `sprint9\tmp\run_v15_probe.ps1`)
-  - **V15-B4 (`AB6`)**: Test via `A:\GTA TOOL\VIctory-runtime\release-v15b4\victory.exe` + `A:\GTA TOOL\VIctory-runtime\sprint9\tmp\v15b4_ab6_nometer.json` (DLSS OFF / Native 1080p probe via `sprint9\tmp\run_v15_probe.ps1`)
-  - **V15-B3**: Test via `A:\GTA TOOL\VIctory-runtime\release-v15b3\victory.exe` + `A:\GTA TOOL\VIctory-runtime\sprint9\tmp\v15b3_turbo.json` (DLSS OFF / Native 1080p probe via `sprint9\tmp\run_v15_probe.ps1`)
-  - **V15-B2**: Test via `A:\GTA TOOL\VIctory-runtime\release-v15b2\victory.exe` + `A:\GTA TOOL\VIctory-runtime\sprint9\tmp\v15b2_turbo.json` (DLSS OFF / Native 1080p probe via `sprint9\tmp\run_v15_probe.ps1`)
-  - **V15-B1**: Test via `A:\GTA TOOL\VIctory-runtime\release-v15b1\victory.exe` + `A:\GTA TOOL\VIctory-runtime\sprint9\tmp\v15b1_turbo.json` (DLSS OFF / Native 1080p probe via `sprint9\tmp\run_v15_probe.ps1`)
-  - **Recommended V14-C (DLSS / Native profiles)**: `A:\GTA TOOL\Play-GTA6-V14.cmd` (DLSS Balanced + DLSS-G 2X) or `Play-GTA6-V14-Native.cmd` (Native Balanced NoFG) / `-Performance.cmd` / `-FG3X.cmd`
-  - Cleanest V9 outdoors & longest-run stability (**V9**): `A:\GTA TOOL\Play-GTA6-V9.cmd` (or `Play-GTA6-V9-Native.cmd`)
-  - Test V10-B (**V10-B** with `cw=0`): `A:\GTA TOOL\Play-GTA6-V10.cmd`
-  - Legacy indoor benchmark (**V11-C CLEAN**): `A:\GTA TOOL\Play-GTA6-V11.cmd`
-  - **V12-C**: `A:\GTA TOOL\Play-GTA6-V12.cmd`
-  - **V13-Playable**: `A:\GTA TOOL\Play-GTA6.cmd`
-- **Git source rollback** (inside `A:\GTA TOOL\VIctory-runtime\work\victory-nvidia-wip`):
+- **Active Local Launchers (`A:\GTA TOOL\`, V20.1 FINAL)**:
+  - **Recommended V20.1 FINAL (4-Save LLVM PGO, Native 1080p, DLSS OFF, FG OFF, VRS OFF)**: `A:\GTA TOOL\Play-GTA6-V20.cmd` (or `Play-GTA6-V20-NativeFast.cmd` for `VRS=soft`; `Play-GTA6-V20-QualityFG2X.cmd` / `Play-GTA6-V20-FG2X.cmd` / `Play-GTA6-V20-Performance.cmd` / `Play-GTA6-V20-FG3X.cmd` for RTX 30 DLSS + `dlssg-sm86` FrameGen ~46–62+ display FPS)
+  - **Diag Build (Preserved Locally)**: `A:\GTA TOOL\VIctory-runtime\V20-diag\victory.exe` (`D3D12\D3D12Core.dll` beside exe)
+- **Git source rollback** (all historical versions V9–V20.1 archived locally in `A:\GTA TOOL\VIctory-runtime\work\victory-nvidia-wip` and on GitHub `https://github.com/wenroudelemgmo/VIctory-NVIDIA-3070-Laptop-8GB`):
+  - `git switch -c <branch> v20.1-rtx3070-release` (V20.1 FINAL — Recommended)
+  - `git switch -c <branch> v20d6-rtx3070` (`3c9a02e6c`)
   - `git switch -c <branch> v20-rtx3070-release` (V20 FINAL)
   - `git switch -c <branch> v20c-rtx3070` (`bbc3cdfe2`)
   - `git switch -c <branch> v20b-rtx3070` (`faa054908`)

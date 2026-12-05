@@ -1,10 +1,10 @@
 ﻿#Requires -Version 7.4
 <#
-    GTA VI (Xbox Series v1.0.2.1) Launcher for VIctory V20 FINAL (RTX 3070 Laptop 8 GB)
-    Branch: rtx3070-v20 | Tag: v20-rtx3070-release | Core Code: bbc3cdfe2 (v20c-rtx3070 + 4-Save Live-World LLVM PGO)
+    GTA VI (Xbox Series v1.0.2.1) Launcher for VIctory V20.1 FINAL (RTX 3070 Laptop 8 GB)
+    Branch: rtx3070-v20 | Tag: v20.1-rtx3070-release | Core Code: 6d71146fc (V20-C + V20-D..D6 + V20.1 + 4-Save LLVM PGO)
 
-    Verified V20 FINAL Highlights (Intel i7-11700T 35W + NVIDIA RTX 3070 Laptop 8 GB + Windows 10 19045):
-      - True 4-Save Live-World LLVM PGO (0228 / 0450 / 2145 / 1449, ~48.4 MB profraw, ThinLTO + CGU=1) + V20-A2/B/C Stack:
+    Verified V20.1 FINAL Highlights (Intel i7-11700T 35W + NVIDIA RTX 3070 Laptop 8 GB + Windows 10 19045):
+      - True 4-Save Live-World LLVM PGO (0228 / 0450 / 2145 / 1449, ~48.4 MB profraw, ThinLTO + CGU=1) + V20-A2/B/C/D6/V20.1 Stack:
         * V20-A2 (7a5180173): Fixed texture queue starvation (fresh_cursor, unclamped character baking, unthrottled catchup_active,
           VICTORY_TEXSPK_PASS_MS=24, VICTORY_HEAP_TEXTURES_PIECE_MS=12, VICTORY_POOL_SMALL=auto + APART=1, OCCLUSION_FAR=1,
           COMING_WAITS=1); cut VRAM ~1.5-1.7 GiB vs V19 (~4.66-4.98 GiB vs ~6.3-6.45 GiB), block_growth_refusals=0, no_room=0.
@@ -16,18 +16,18 @@
           exact-name PSO NameGate, skip no-wait GPU join drains (cutting ExecuteCommandLists/fr -55% on 2145: 73.6 -> 33.1,
           -30% on 0228: 42.4 -> 29.9) + late_most=512 (0.0 settles/fr), RAM descriptor metadata shadows, lock-free RESTING
           write-watch bitset, scoped non-narrow copy barriers, and 2-thread async DSP convolution worker pool.
-          Verified with 1,341/1,341 RTX 3070 D3D12 hardware unit tests + 19/19 DSP/APU tests + 547/547 policy checks.
-      - Independent 6-Save Final Visual QA (V20-diag, 148 PNGs inspected across 1,638 captured frames, 0 P0 blockers):
-        * 0228 (Indoor Salon): PASS — spotless steady-state GI/lighting, crisp character/sign textures, 0 flicker.
-        * 0450 (Starlet Motel Daylight): PASS WITH MINOR NOTE — 0 P0/P1, 4 true 1-frame consecutive pairs rock-solid.
-        * 1449 (Indoor Kitchen & Outdoor Foliage): PASS WITH MINOR NOTE — 0 P0/P1, clean volumetric sunbeam, warm wood, palms & wire mesh.
-        * 2346 (Indoor Bedroom Daylight): PASS WITH MINOR NOTE — 0 P0, smooth GI (zero rings/strobe), crisp steady state.
-        * 1206 (Night Glass & Close-up Character): PASS WITH MINOR NOTE — 0 P0, ZERO white hairline/beard alpha-card flashes, 0 wrong-atlas.
-        * 2145 (Bright Beach & Water): PASS WITH MINOR NOTE — 0 P0, natural sky/water/foliage/face steady state.
-      - 305s (5+ Min) Native 1080p Endurance on Newest Save 0228 (DLSS OFF / FG OFF / VRS OFF):
-        * Steady 22.2 p50 / 22.0 mean FPS (max 24.1, thermal-soaked min 19.5; fresh warm 25.1 p50 / 26.1 max FPS),
-          flat VRAM 4,711 -> 4,721 MiB (+10 MiB over 2.5 min steady, peak 4,847 / 7,250 MiB, 227 MB free in texture blocks),
-          0 OOM, 0 crashes, 0 past_budget, 0 no_room, 0 first_refused, 0.0 alloc/s, 0 pipeline failures (early=2,593).
+        * V20-D6 + V20.1 (3c9a02e6c -> 6d71146fc, Codex-audited, 1,356/1,356 RTX 3070 D3D12 hardware unit tests):
+          Fixed texture flickering/non-loading, wrong-atlas swaps, and intermittent character white clay via zero-extra-VRAM
+          per-copy RetentionState (SeqCst Dekker interlock) + RAII RetentionLease/WriteTicket, exact per-slot SlotBinding
+          (verified via as_raw() across all 4 bind sites), non-tail mip_sample check alongside tail_hash (catching 4,206+
+          same-tail/different-mip mismatches), through_copy copy_mapped_holes, direct GPU-detile CpuStaging pin, FLAG_MOVED
+          fast-flip lane, Told::Defer + 16-frame forward-progress lease watchdog, and balanced urgent caps (SOON_MAX=16,
+          MOVED_MAX=8) so cold-start fresh uploads never starve. Slashed same_bytes wrong-atlas mismatches 16-20x
+          (6.43% -> 0.32%-0.38%); 0f wrong-atlas swaps, 0f mid-scene reverts, 0f character clay across 2346/1449/1255, and
+          0f visible floor/doorway cold-start blackout on 2346 (bedroom wall pop-in cut ~48% vs V20-D6).
+      - Verified V20.1 PGO Native 1080p Performance (DLSS OFF / FG OFF / VRS OFF):
+        * 0228 (Indoor Salon): 25.2 FPS (39.6 ms/fr, PREP 23.9, CB 4.2), VRAM 4,669/7,250 MiB, 0 OOM/crash/no_room/pipeline fail.
+        * 1255 (Lucia Gameplay, 5,902 draws): 19.3 p50 / 19.9 max FPS (50.2 ms/fr), VRAM 4,888/7,250 MiB, 0 OOM/crash/no_room/fail.
 
     Two-Launch Rule:
       - If you ever wipe cache-v20-final, launch once to warm PSOs/shaders, exit cleanly, then
@@ -40,14 +40,13 @@
       - SmoothFG2X               : Series S, DLSS Balanced (1096x616) + RTX 30 dlssg-sm86 FG 2X.
       - Performance              : Series S, DLSS Performance (952x536 cloud-fixed) + RTX 30 dlssg-sm86 FG 2X.
       - FG3X                     : Series S, DLSS Balanced (1096x616) + RTX 30 dlssg-sm86 FG 3X.
-      - SafeV19                  : Verified one-click rollback to untouched V19 FINAL (Play-GTA6-V19.ps1).
 
     Strict Guarantees:
       - A:\GTA6 LEEK\GTA6.Xbox.v1.0.2.1-CYBERLEEK is strictly READ-ONLY.
       - All runtime logs, caches, saves, and temp files stay under A:\GTA TOOL\VIctory-runtime.
 #>
 param(
-    [ValidateSet('Native1080p', 'Native1080pFast', 'QualityFG2X', 'SmoothFG2X', 'Performance', 'FG3X', 'SafeV19')]
+    [ValidateSet('Native1080p', 'Native1080pFast', 'QualityFG2X', 'SmoothFG2X', 'Performance', 'FG3X')]
     [string]$Profile = 'Native1080p',
     [switch]$Benchmark,
     [ValidateRange(30, 1800)]
@@ -56,22 +55,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-
-# One-click Safe Rollback delegates directly to untouched Play-GTA6-V19.ps1
-if ($Profile -eq 'SafeV19') {
-    $v19Script = Join-Path $PSScriptRoot 'Play-GTA6-V19.ps1'
-    if (-not (Test-Path -LiteralPath $v19Script -PathType Leaf)) {
-        throw "V19 rollback script missing: $v19Script"
-    }
-    $v19Args = @{ Profile = 'Native1080p' }
-    if ($Benchmark) {
-        $v19Args.Benchmark = $true
-        $v19Args.BenchmarkSeconds = $BenchmarkSeconds
-        if ($SaveSeedDir) { $v19Args.SaveSeedDir = $SaveSeedDir }
-    }
-    & $v19Script @v19Args
-    exit $LASTEXITCODE
-}
 
 $runtime = Join-Path $PSScriptRoot 'VIctory-runtime'
 $game = 'A:\GTA6 LEEK\GTA6.Xbox.v1.0.2.1-CYBERLEEK'
@@ -82,7 +65,7 @@ $dlssgSource = Join-Path $runtime 'dlssg-sm86-0.4.2'
 $temporary = Join-Path $runtime 'tmp\win_temp'
 $data = Join-Path $runtime 'data'
 
-$versionLabel = 'V20 FINAL (4-Save LLVM PGO)'
+$versionLabel = 'V20.1 FINAL (4-Save LLVM PGO + Anti-Flicker/Clay/Wrong-Atlas Fix)'
 $binDir = Join-Path $runtime 'release-v20'
 $cache = Join-Path $runtime 'cache-v20-final'
 $runner = Join-Path $binDir 'victory.exe'
