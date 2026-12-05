@@ -198,6 +198,7 @@ pub(crate) struct Job {
     resource: usize,
     stream_write: std::sync::atomic::AtomicU64,
     complete_mask: std::sync::atomic::AtomicU32,
+    tail_hash: std::sync::atomic::AtomicU64,
     recorded: std::sync::atomic::AtomicBool,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
@@ -355,6 +356,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         resource: resource as usize,
         stream_write: std::sync::atomic::AtomicU64::new(0),
         complete_mask: std::sync::atomic::AtomicU32::new(0),
+        tail_hash: std::sync::atomic::AtomicU64::new(0),
         recorded: std::sync::atomic::AtomicBool::new(false),
         copy,
         asked: std::time::Instant::now(),
@@ -564,6 +566,7 @@ impl Worker {
                 let mask = cpu.complete_mask.load(Acquire);
                 job.stream_write.store(cpu.stream_write.load(Relaxed), Relaxed);
                 job.complete_mask.store(mask, Release);
+                job.tail_hash.store(cpu.tail_hash.load(Acquire), Release);
                 job.record(&self.list, cpu, mask);
                 job.recorded.store(true, Release);
             }
@@ -655,6 +658,10 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
         if ready {
             flipped = true;
             let mask = job.complete_mask.load(Acquire);
+            let th = job.tail_hash.load(Acquire);
+            if th != 0 {
+                job.copy.tail_hash.store(th, Release);
+            }
             if staging.clamp_mips && mask != 0 {
                 staging.publish_complete_mask(&job.copy, mask, true);
             }

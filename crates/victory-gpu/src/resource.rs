@@ -1675,6 +1675,11 @@ pub(crate) struct HostTexture {
     pub(crate) uploaded_in: std::sync::atomic::AtomicU64,
     /// Host submission number of the first GPU copy into this host copy (`0` until sent).
     sent: std::sync::atomic::AtomicU64,
+    /// Non-zero 64-bit digest of the uploaded packed mip tail `[0..alignment)`
+    /// for single-slice thin 2D mipmapped textures (`0`: not computed). Used by
+    /// `VICTORY_KEEP_SHOWN=checked` so moved textures keep displaying even when
+    /// the title already unmapped or reused the old virtual address.
+    pub(crate) tail_hash: std::sync::atomic::AtomicU64,
     complete_mips: std::sync::Mutex<CompleteMips>,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
@@ -1840,6 +1845,47 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
             Some(layout.bytes_from(read_from(layout, first)).min(whole))
         })
     })
+}
+
+/// Byte length of the packed mip-tail prefix `[0..tail)` for single-slice,
+/// thin, non-MSAA, mipmapped 2D placed textures (`None` for 3D, arrays, thick,
+/// MSAA, or single-mip textures).
+#[cfg(windows)]
+pub(crate) fn placed_tail_bytes(desc: &[u32; 14]) -> Option<u64> {
+    type Known = std::collections::HashMap<[u32; 14], Option<u64>>;
+    thread_local! {
+        static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default();
+    }
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    KNOWN.with(|known| {
+        *known.borrow_mut().entry(key).or_insert_with(|| {
+            let whole = placed_bytes(&key)?;
+            // SAFETY: 56 bytes in the description's layout.
+            let d = unsafe { key.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+            let t = texture_layout(&d).filter(|t| t.planes.len() == 1)?;
+            let layout = &t.planes[0].layout;
+            if layout.slices != 1
+                || layout.thick
+                || layout.desc.dimension == texture::Dimension::Tex3d
+                || layout.desc.samples != 1
+                || layout.desc.mips <= 1
+                || layout.first_tail_mip >= layout.desc.mips
+                || layout.alignment == 0
+            {
+                return None;
+            }
+            let tail = layout.alignment.min(whole);
+            (tail > 0).then_some(tail)
+        })
+    })
+}
+
+/// Upload-time packed mip-tail digest of `this`'s current host copy (`0` if unknown).
+#[cfg(windows)]
+pub(crate) fn texture_tail_hash(this: This) -> u64 {
+    made_copy(this).map_or(0, |c| c.tail_hash.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// Ordinary placed 2D textures (including array and cube views) can sample
@@ -5845,6 +5891,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
             sent: std::sync::atomic::AtomicU64::new(0),
+            tail_hash: std::sync::atomic::AtomicU64::new(0),
             complete_mips: Default::default(),
             flags,
             aliased_rt: None,
@@ -5877,6 +5924,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
             sent: std::sync::atomic::AtomicU64::new(0),
+            tail_hash: std::sync::atomic::AtomicU64::new(0),
             complete_mips: Default::default(),
             flags,
             aliased_rt: Some(footprint),
@@ -5907,6 +5955,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
             sent: std::sync::atomic::AtomicU64::new(0),
+            tail_hash: std::sync::atomic::AtomicU64::new(0),
             complete_mips: Default::default(),
             flags,
             aliased_rt: None,
@@ -6907,7 +6956,7 @@ pub(crate) fn texture_bytes(this: This) -> Option<u64> {
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;

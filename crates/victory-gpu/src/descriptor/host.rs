@@ -251,6 +251,10 @@ pub(crate) struct HostHeap {
     /// mutex so unchanged slots skip locking and COM refcount churn in
     /// [`HostHeap::keep`] and [`HostHeap::keep_ref`].
     kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
+    /// Upload-time packed mip-tail digest of the texture currently displayed in
+    /// each title slot (`0`: none or not computed), read lock-free in
+    /// `kept_meanwhile_slot` even after the title unmaps/reuses the old address.
+    slot_tail_hash: Box<[AtomicU64]>,
     /// Two-level 64-bit bitmap allocator for dynamic slots (taken by lists
     /// not yet reset), with its next-fit cursor and `too_long` watermark.
     next: Mutex<DynamicSlots>,
@@ -2741,7 +2745,7 @@ impl TextureQueue {
         if max == 0 {
             return census;
         }
-        const SOON_MAX: usize = 32;
+        const SOON_MAX: usize = 64;
         let soon_limit = SOON_MAX.min(max);
         if !self.soon.is_empty() && soon_limit > 0 {
             let mut urgent: Vec<(u32, u64, u64)> = Vec::new();
@@ -4329,6 +4333,7 @@ impl HostHeap {
             gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
+            slot_tail_hash: (0..count).map(|_| AtomicU64::new(0)).collect(),
             next: Mutex::new(DynamicSlots::new(extra)),
             chunks: std::array::from_fn(|_| Mutex::new((0, 0))),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -5312,12 +5317,13 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
+            let kept = old.is_some_and(|old| self.kept_meanwhile_slot(index, &old, &view));
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
+                self.set_slot_tail_hash(index, 0);
                 let kept = neutral_for(&view, self.at(index));
                 self.put(index);
                 self.clear_twin(index);
@@ -5491,6 +5497,7 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.clear_twin(index);
                 self.made.set(index, key);
+                self.set_slot_tail_hash(index, view_tail_hash(&view));
                 self.keep(index, kept);
                 (true, stale)
             } else {
@@ -5620,6 +5627,7 @@ impl HostHeap {
                 let was = shown;
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
+                self.set_slot_tail_hash(f.index, view_tail_hash(&view));
                 self.keep(f.index, kept);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
@@ -5804,6 +5812,7 @@ impl HostHeap {
             return;
         };
         self.made.set(index, 0);
+        self.set_slot_tail_hash(index, 0);
         if key == 0 {
             return;
         }
@@ -5829,6 +5838,7 @@ impl HostHeap {
             return;
         };
         self.made.set(index, 0);
+        self.set_slot_tail_hash(index, 0);
         if key == 0 {
             return;
         }
@@ -6705,6 +6715,22 @@ impl HostHeap {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    fn slot_tail_hash(&self, index: u32) -> u64 {
+        self.slot_tail_hash.get(index as usize).map_or(0, |a| a.load(Ordering::Acquire))
+    }
+
+    fn set_slot_tail_hash(&self, index: u32, hash: u64) {
+        if let Some(a) = self.slot_tail_hash.get(index as usize) {
+            a.store(hash, Ordering::Release);
+        }
+    }
+
+    fn kept_meanwhile_slot(&self, index: u32, old: &View, new: &View) -> bool {
+        let cached = self.slot_tail_hash(index);
+        let old_hash = if cached != 0 { cached } else { view_tail_hash(old) };
+        kept_meanwhile_with_hash(old, new, old_hash)
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
@@ -6867,6 +6893,7 @@ impl HostHeap {
             bytes = bytes.saturating_add(crate::resource::host_bytes(&resource));
             self.quick_is(index, 0);
             self.made.set(index, 0);
+            self.set_slot_tail_hash(index, 0);
             self.make_null(index);
             released += 1;
         }
@@ -6884,6 +6911,7 @@ impl HostHeap {
         let slot = crate::asked_for!("VICTORY_RELEASE_STALE_SLOTS").then(|| self.made.lock(index));
         self.quick_is(index, 0);
         self.made.set(index, 0);
+        self.set_slot_tail_hash(index, 0);
         slot
     }
 
@@ -7237,6 +7265,7 @@ impl HostHeap {
             if shown != 0 {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
+                self.set_slot_tail_hash(index, 0);
                 self.make_null(index);
                 self.note_tlas_slot(index, None);
                 let _ = self.note_buffer_inner(index, None, false, batch);
@@ -7281,7 +7310,7 @@ impl HostHeap {
                     // And of another texture that can stand for it
                     // ([`keep_shown`]): black, then grey for a frame or two is
                     // what popped.
-                    let kept = kept_meanwhile(&old, &view);
+                    let kept = self.kept_meanwhile_slot(index, &old, &view);
                     rewritten(kin, kept);
                     kept_old = kept;
                 }
@@ -7310,12 +7339,13 @@ impl HostHeap {
                 && view_unlanded(&view, true).is_some()
             {
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
+                let kept = old.is_some_and(|old| self.kept_meanwhile_slot(index, &old, &view));
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, unlanded texture");
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
+                    self.set_slot_tail_hash(index, 0);
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
                     self.clear_twin(index);
@@ -7354,12 +7384,13 @@ impl HostHeap {
                     return Some((view, already_tabled));
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
+                let kept = old.is_some_and(|old| self.kept_meanwhile_slot(index, &old, &view));
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, not uploaded yet");
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
+                    self.set_slot_tail_hash(index, 0);
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
                     self.clear_twin(index);
@@ -7398,12 +7429,13 @@ impl HostHeap {
                     return Some((view, already_tabled));
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
+                let kept = old.is_some_and(|old| self.kept_meanwhile_slot(index, &old, &view));
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
+                    self.set_slot_tail_hash(index, 0);
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
                     self.clear_twin(index);
@@ -7441,6 +7473,7 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
+            self.set_slot_tail_hash(index, if !later && kept.is_some() { view_tail_hash(&view) } else { 0 });
             self.keep(index, kept.flatten().or(stand_in));
             self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
             self.quick_is(index, if later { 0 } else { key });
@@ -7567,6 +7600,7 @@ impl HostHeap {
         let _held = self.made.lock(index);
         self.quick_is(index, 0);
         self.made.set(index, 0);
+        self.set_slot_tail_hash(index, 0);
     }
 
     /// What the queue of textures picked by index knows of title slot
@@ -9139,13 +9173,38 @@ fn keep_checked() -> bool {
 /// memories differed or were unreadable (shown neutral).
 static CHECKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Breakdown of `moved_whole` decisions:
+/// `[0]` matched upload-time `tail_hash` against `at(to)`,
+/// `[1]` matched whole-span `same_ends`,
+/// `[2]` matched coarse-prefix `same_ends_non_zero`,
+/// `[3]` missed because `at(to)` tail was unreadable or all-zero,
+/// `[4]` missed because `at(to)` tail was readable non-zero with different bytes,
+/// `[5]` missed for incompatible view / non-placed / no layout / fallback miss.
+static MOVED_WHY: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+fn view_tail_hash(view: &View) -> u64 {
+    let View::Placed(false, resource, desc) = view else {
+        return 0;
+    };
+    if resource[0] == 1 {
+        return 0;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    crate::resource::texture_at_made(address, resource).map_or(0, crate::resource::texture_tail_hash)
+}
+
 /// Whether `old` stays in a slot rewritten with `new` until `new`'s upload
 /// runs ([`keep_shown`], [`keep_checked`]).
+#[cfg(test)]
 fn kept_meanwhile(old: &View, new: &View) -> bool {
+    kept_meanwhile_with_hash(old, new, 0)
+}
+
+fn kept_meanwhile_with_hash(old: &View, new: &View, old_tail_hash: u64) -> bool {
     match kin(old, new) {
         Kin::Same => true,
         Kin::Moved if keep_checked() => {
-            let same = moved_whole(old, new);
+            let same = moved_whole(old, new, old_tail_hash);
             CHECKED[usize::from(!same)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             same
         }
@@ -9162,31 +9221,98 @@ fn away_matches(shown: u64, observed: u64, current: u64) -> bool {
     shown != 0 && shown == observed && observed == current
 }
 
-/// Whether the memories of two placed texture views of one description begin
-/// and end with the same bytes (4 KiB each end; title memory read as the
-/// texture pass reads it). Falls back to comparing the shared coarse mip span
-/// (requiring non-zero content) when mip 0 was unmapped in one of the views.
-fn moved_whole(old: &View, new: &View) -> bool {
+/// Reads `[address, address + len)` into a thread-local scratch buffer and
+/// returns its non-zero packed mip-tail digest (`Some(0)` if readable all-zero,
+/// `None` if unreadable or malformed).
+fn read_tail_hash(address: u64, len: u64) -> Option<u64> {
+    if address == 0 || len == 0 || address.checked_add(len).is_none() {
+        return None;
+    }
+    let len = usize::try_from(len).ok()?;
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        let slice = &mut buf[..len];
+        if !crate::host::read_into(address as *const u8, slice) {
+            return None;
+        }
+        Some(crate::texture::tail_digest(slice))
+    })
+}
+
+/// Whether the memories of two placed texture views of one description hold the
+/// same texture. Prefers matching the visible host copy's upload-time packed
+/// mip-tail digest against `at(to)` (which succeeds even if `at(from)` was
+/// already unmapped/reused or mip 0 is unmapped), then falls back to whole and
+/// coarse-prefix window checks.
+fn moved_whole(old: &View, new: &View, old_tail_hash: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
     let (View::Placed(false, resource, from), View::Placed(false, _, to)) = (old, new) else {
+        MOVED_WHY[5].fetch_add(1, Relaxed);
         return false;
     };
     if crate::toggled!("VICTORY_TEXTURE_REWRITE_CHECKED") && !mip_view_compatible(from, to) {
+        MOVED_WHY[5].fetch_add(1, Relaxed);
         return false;
     }
     let at = |d: &[u32]| u64::from(d[10]) | u64::from(d[11]) << 32;
+    let tail_len = crate::resource::placed_tail_bytes(resource);
+    if old_tail_hash != 0
+        && let Some(tail) = tail_len
+    {
+        return match read_tail_hash(at(to), tail) {
+            Some(h) if h == old_tail_hash => {
+                MOVED_WHY[0].fetch_add(1, Relaxed);
+                true
+            }
+            Some(0) | None => {
+                MOVED_WHY[3].fetch_add(1, Relaxed);
+                false
+            }
+            Some(_) => {
+                MOVED_WHY[4].fetch_add(1, Relaxed);
+                false
+            }
+        };
+    }
     let Some(bytes) = crate::resource::placed_bytes(resource) else {
+        MOVED_WHY[5].fetch_add(1, Relaxed);
         return false;
     };
     if same_ends(at(from), at(to), bytes, |at, out| crate::host::read_into(at as *const u8, out)) {
+        MOVED_WHY[1].fetch_add(1, Relaxed);
         return true;
     }
     let first = crate::resource::first_mip(from).max(crate::resource::first_mip(to));
-    if first > 0
-        && let Some(shared) = crate::resource::placed_bytes_from(resource, first)
+    let shared = if first > 0 {
+        crate::resource::placed_bytes_from(resource, first)
+    } else {
+        tail_len
+    };
+    if let Some(shared) = shared
         && shared > 0
         && shared < bytes
+        && same_ends_non_zero(at(from), at(to), shared, |at, out| crate::host::read_into(at as *const u8, out))
     {
-        return same_ends_non_zero(at(from), at(to), shared, |at, out| crate::host::read_into(at as *const u8, out));
+        MOVED_WHY[2].fetch_add(1, Relaxed);
+        return true;
+    }
+    if let Some(tail) = tail_len {
+        match read_tail_hash(at(to), tail) {
+            Some(0) | None => {
+                MOVED_WHY[3].fetch_add(1, Relaxed);
+            }
+            Some(_) => {
+                MOVED_WHY[5].fetch_add(1, Relaxed);
+            }
+        }
+    } else {
+        MOVED_WHY[5].fetch_add(1, Relaxed);
     }
     false
 }
@@ -9269,14 +9395,20 @@ fn rewritten(kin: Kin, kept: bool) {
     let n: u64 = REWRITTEN[..4].iter().map(|n| n.load(Relaxed)).sum();
     if n.is_multiple_of(5000) {
         tracing::info!(
-            "slots that showed a texture and were written with another, since the start: {} of the same kind elsewhere, {} of another size, {} others, {} of another dimension; {} of them kept what they showed meanwhile (VICTORY_KEEP_SHOWN); moved ones checked: {} with the same bytes kept, {} with other bytes shown neutral (VICTORY_KEEP_SHOWN=checked)",
+            "slots that showed a texture and were written with another, since the start: {} of the same kind elsewhere, {} of another size, {} others, {} of another dimension; {} of them kept what they showed meanwhile (VICTORY_KEEP_SHOWN); moved ones checked: {} with the same bytes kept, {} with other bytes shown neutral (VICTORY_KEEP_SHOWN=checked; tail={} ends={} coarse={} to_unmapped={} diff={} other={})",
             REWRITTEN[0].load(Relaxed),
             REWRITTEN[1].load(Relaxed),
             REWRITTEN[2].load(Relaxed),
             REWRITTEN[3].load(Relaxed),
             REWRITTEN[4].load(Relaxed),
             CHECKED[0].load(Relaxed),
-            CHECKED[1].load(Relaxed)
+            CHECKED[1].load(Relaxed),
+            MOVED_WHY[0].load(Relaxed),
+            MOVED_WHY[1].load(Relaxed),
+            MOVED_WHY[2].load(Relaxed),
+            MOVED_WHY[3].load(Relaxed),
+            MOVED_WHY[4].load(Relaxed),
+            MOVED_WHY[5].load(Relaxed),
         );
     }
 }
