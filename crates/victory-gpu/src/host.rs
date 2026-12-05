@@ -2731,7 +2731,7 @@ struct PreludePlan {
     to_copy: Vec<D3D12_RESOURCE_BARRIER>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
     uploads: Vec<(crate::texture::PreludeUpload, crate::texture::StagedCpu, bool)>,
-    detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
+    detiles: Vec<(std::sync::Arc<crate::texture::Staging>, std::sync::Arc<crate::texture::CpuStaging>)>,
     _aliased: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     submission: u64,
 }
@@ -4393,7 +4393,7 @@ struct Deferred {
     hoisted_uploads: Vec<crate::texture::PreludeUpload>,
     /// Title textures whose staging buffer the list's prelude detiles on the
     /// card before the list copies from it (`crate::gpudetile`).
-    detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
+    detiles: Vec<(std::sync::Arc<crate::texture::Staging>, std::sync::Arc<crate::texture::CpuStaging>)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -10540,7 +10540,17 @@ impl Host {
                 claimed.append(&mut uploads);
                 uploads = claimed;
             }
-            uploads.retain(|(upload, cpu, first)| upload.publish_for_submission(cpu, *first));
+            let uploads: Vec<(crate::texture::PreludeUpload, crate::texture::StagedCpu, bool)> = uploads
+                .into_iter()
+                .filter_map(|(upload, cpu, first, ticket)| {
+                    if upload.publish_for_submission(&cpu, first) {
+                        ticket.finish_at_submission(this_submission);
+                        Some((upload, cpu, first))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             if crate::descriptor::host::show_uploaded() {
                 for (upload, ..) in &uploads {
                     upload
@@ -12208,8 +12218,8 @@ impl HostList {
                     crate::barstat::rb(list, &plan.barriers);
                 }
                 // Buffers only: the textures' states above are not touched.
-                for staging in &plan.detiles {
-                    staging.record_detile(list, plan.submission);
+                for (staging, cpu) in &plan.detiles {
+                    staging.record_detile_with(list, plan.submission, cpu);
                 }
                 list.Close()
             })
@@ -13014,9 +13024,13 @@ impl HostList {
 
     /// The list's copies of a title texture read what the card detiles
     /// from its staging buffer (`crate::gpudetile`): the list's prelude
-    /// records the detiling at submission.
-    pub(crate) fn detile_first(&self, staging: std::sync::Arc<crate::texture::Staging>) {
-        self.deferred().detiles.push(staging);
+    /// records the detiling of that exact pinned buffer at submission.
+    pub(crate) fn detile_first(
+        &self,
+        staging: std::sync::Arc<crate::texture::Staging>,
+        cpu: std::sync::Arc<crate::texture::CpuStaging>,
+    ) {
+        self.deferred().detiles.push((staging, cpu));
     }
 
     /// [`HostList::defer_texture`] of a texture whose upload the list's
@@ -13034,7 +13048,10 @@ impl HostList {
     /// host copy. Their staging buffers are refreshed first (those the
     /// submission's steps left pending). Ported from
     /// Belobug/VIctory-Belobug-AMD 5d6bd84.
-    fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, crate::texture::StagedCpu, bool)> {
+    fn prelude_uploads(
+        &self,
+        batch: &mut Batch,
+    ) -> Vec<(crate::texture::PreludeUpload, crate::texture::StagedCpu, bool, crate::resource::WriteTicket)> {
         if !self.has_prelude_uploads.load(Ordering::Relaxed) {
             return Vec::new();
         }
@@ -13050,7 +13067,7 @@ impl HostList {
                 if upload.was_hoisted() {
                     crate::texture::hoist::own_list(ready.is_some());
                 }
-                ready.map(|(cpu, first)| (upload, cpu, first))
+                ready.map(|(cpu, first, ticket)| (upload, cpu, first, ticket))
             })
             .collect()
     }
@@ -13062,7 +13079,7 @@ impl HostList {
         &self,
         batch: &mut Batch,
         hoisted: Vec<crate::texture::PreludeUpload>,
-    ) -> Vec<(crate::texture::PreludeUpload, crate::texture::StagedCpu, bool)> {
+    ) -> Vec<(crate::texture::PreludeUpload, crate::texture::StagedCpu, bool, crate::resource::WriteTicket)> {
         for upload in &hoisted {
             let staging = upload.staging();
             if batch.texture_due(&staging) {
@@ -13073,7 +13090,7 @@ impl HostList {
         let total = hoisted.len();
         let claimed: Vec<_> = hoisted
             .into_iter()
-            .filter_map(|upload| upload.finish_refresh(self).map(|(cpu, first)| (upload, cpu, first)))
+            .filter_map(|upload| upload.finish_refresh(self).map(|(cpu, first, ticket)| (upload, cpu, first, ticket)))
             .collect();
         crate::texture::hoist::claimed(claimed.len(), total - claimed.len());
         let mut deferred = self.deferred();

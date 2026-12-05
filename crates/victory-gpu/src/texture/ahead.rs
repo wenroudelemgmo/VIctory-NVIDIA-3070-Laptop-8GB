@@ -199,6 +199,8 @@ pub(crate) struct Job {
     stream_write: std::sync::atomic::AtomicU64,
     complete_mask: std::sync::atomic::AtomicU32,
     tail_hash: std::sync::atomic::AtomicU64,
+    mip_sample: Mutex<Option<(u64, u32, u64)>>,
+    write_ticket: Mutex<Option<crate::resource::WriteTicket>>,
     recorded: std::sync::atomic::AtomicBool,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
@@ -335,6 +337,10 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         drop(pending_guard);
         return turned_down();
     };
+    let Some(write_ticket) = copy.try_begin_write() else {
+        drop(pending_guard);
+        return turned_down();
+    };
     let bytes = staging.read as u64;
     let contained = CONTENDED.load(Relaxed) && admit();
     if contained {
@@ -357,6 +363,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         stream_write: std::sync::atomic::AtomicU64::new(0),
         complete_mask: std::sync::atomic::AtomicU32::new(0),
         tail_hash: std::sync::atomic::AtomicU64::new(0),
+        mip_sample: Mutex::new(None),
+        write_ticket: Mutex::new(Some(write_ticket)),
         recorded: std::sync::atomic::AtomicBool::new(false),
         copy,
         asked: std::time::Instant::now(),
@@ -567,6 +575,7 @@ impl Worker {
                 job.stream_write.store(cpu.stream_write.load(Relaxed), Relaxed);
                 job.complete_mask.store(mask, Release);
                 job.tail_hash.store(cpu.tail_hash.load(Acquire), Release);
+                *job.mip_sample.lock().unwrap_or_else(|e| e.into_inner()) = cpu.mip_sample();
                 job.record(&self.list, cpu, mask);
                 job.recorded.store(true, Release);
             }
@@ -659,9 +668,8 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
             flipped = true;
             let mask = job.complete_mask.load(Acquire);
             let th = job.tail_hash.load(Acquire);
-            if th != 0 {
-                job.copy.tail_hash.store(th, Release);
-            }
+            let ms = *job.mip_sample.lock().unwrap_or_else(|e| e.into_inner());
+            job.copy.set_provenance(th, ms);
             if staging.clamp_mips && mask != 0 {
                 staging.publish_complete_mask(&job.copy, mask, true);
             }
@@ -671,9 +679,11 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
             if publish && (!staging.clamp_mips || mask == super::complete_mip_mask(staging.first, staging.mips)) {
                 *staging.holds.lock().unwrap_or_else(|e| e.into_inner()) = last.hash.map(|hash| (staging.first, hash));
             }
+            drop(job.write_ticket.lock().unwrap_or_else(|e| e.into_inner()).take());
             job.copy.ahead.store(DONE, Release);
         } else {
             // Fall back to the direct queue and keep the waiting descriptor.
+            drop(job.write_ticket.lock().unwrap_or_else(|e| e.into_inner()).take());
             job.copy.ahead.store(LISTED, Release);
             drop(last);
             crate::descriptor::host::retry_upload(job.staging.memory as u64);

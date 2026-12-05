@@ -1680,6 +1680,12 @@ pub(crate) struct HostTexture {
     /// `VICTORY_KEEP_SHOWN=checked` so moved textures keep displaying even when
     /// the title already unmapped or reused the old virtual address.
     pub(crate) tail_hash: std::sync::atomic::AtomicU64,
+    /// Optional non-tail mip check `(offset, len, digest)` captured from the
+    /// same stable upload snapshot as `tail_hash` so same-tail / different-mip
+    /// atlases are rejected while partial streaming moves still match.
+    mip_sample: std::sync::Mutex<Option<(u64, u32, u64)>>,
+    /// Per-copy cross-VA retention vs in-place write interlock.
+    retention: RetentionState,
     complete_mips: std::sync::Mutex<CompleteMips>,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
@@ -1866,7 +1872,8 @@ pub(crate) fn placed_tail_bytes(desc: &[u32; 14]) -> Option<u64> {
             let d = unsafe { key.as_ptr().cast::<ResourceDesc>().read_unaligned() };
             let t = texture_layout(&d).filter(|t| t.planes.len() == 1)?;
             let layout = &t.planes[0].layout;
-            if layout.slices != 1
+            if !layout.addressable()
+                || layout.slices != 1
                 || layout.thick
                 || layout.desc.dimension == texture::Dimension::Tex3d
                 || layout.desc.samples != 1
@@ -1882,10 +1889,193 @@ pub(crate) fn placed_tail_bytes(desc: &[u32; 14]) -> Option<u64> {
     })
 }
 
-/// Upload-time packed mip-tail digest of `this`'s current host copy (`0` if unknown).
+/// Lock-free `SeqCst` Dekker interlock pairing cross-VA descriptor retention
+/// leases against in-place GPU writes into a single `HostTexture`.
 #[cfg(windows)]
-pub(crate) fn texture_tail_hash(this: This) -> u64 {
-    made_copy(this).map_or(0, |c| c.tail_hash.load(std::sync::atomic::Ordering::Acquire))
+#[derive(Default)]
+pub(crate) struct RetentionState {
+    retained: std::sync::atomic::AtomicU32,
+    blocked_writer: std::sync::atomic::AtomicBool,
+    writing_recording: std::sync::atomic::AtomicU32,
+    writing_until_sub: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(windows)]
+impl RetentionState {
+    pub(crate) fn is_retained(&self) -> bool {
+        self.retained.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn is_writer_blocked(&self) -> bool {
+        self.blocked_writer.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn note_writer_blocked(&self) {
+        self.blocked_writer.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn note_write_submission(&self, submission: u64) {
+        self.writing_until_sub.fetch_max(submission, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn has_inflight_write(&self, finished_sub: u64) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, SeqCst};
+        self.writing_recording.load(SeqCst) > 0 || self.writing_until_sub.load(Acquire) > finished_sub
+    }
+
+    pub(crate) fn try_acquire_retain(&self, mut finished_sub: impl FnMut() -> u64) -> bool {
+        use std::sync::atomic::Ordering::{Release, SeqCst};
+        if self.has_inflight_write(finished_sub()) {
+            return false;
+        }
+        self.retained.fetch_add(1, SeqCst);
+        if self.has_inflight_write(finished_sub()) {
+            if self.retained.fetch_sub(1, SeqCst) == 1 {
+                self.blocked_writer.store(false, Release);
+            }
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn release_retain(&self) {
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        if self.retained.fetch_sub(1, AcqRel) == 1 {
+            self.blocked_writer.store(false, Release);
+        }
+    }
+
+    pub(crate) fn try_acquire_write(&self) -> bool {
+        use std::sync::atomic::Ordering::{Release, SeqCst};
+        self.writing_recording.fetch_add(1, SeqCst);
+        if self.retained.load(SeqCst) > 0 {
+            self.writing_recording.fetch_sub(1, Release);
+            self.blocked_writer.store(true, Release);
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn finish_write_at(&self, submission: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        self.writing_until_sub.fetch_max(submission, AcqRel);
+        self.writing_recording.fetch_sub(1, Release);
+    }
+
+    pub(crate) fn cancel_write(&self) {
+        self.writing_recording.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// RAII lease proving a descriptor slot is retaining this exact `HostTexture`
+/// across a cross-VA rewrite so uploads cannot mutate its pixels in-place.
+#[cfg(windows)]
+pub(crate) struct RetentionLease(std::sync::Arc<HostTexture>);
+
+#[cfg(windows)]
+impl Drop for RetentionLease {
+    fn drop(&mut self) {
+        self.0.retention.release_retain();
+    }
+}
+
+/// RAII write ticket pairing with [`RetentionLease`] via `SeqCst` Dekker
+/// ordering so retention and in-place writes can never both succeed at once.
+#[cfg(windows)]
+pub(crate) struct WriteTicket(Option<std::sync::Arc<HostTexture>>);
+
+#[cfg(windows)]
+impl WriteTicket {
+    /// Hands the in-flight write over to GPU submission `submission` and
+    /// releases the recording count.
+    pub(crate) fn finish_at_submission(mut self, submission: u64) {
+        if let Some(copy) = self.0.take() {
+            copy.retention.finish_write_at(submission);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WriteTicket {
+    fn drop(&mut self) {
+        if let Some(copy) = self.0.take() {
+            copy.retention.cancel_write();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl HostTexture {
+    pub(crate) fn mip_sample(&self) -> Option<(u64, u32, u64)> {
+        *self.mip_sample.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn set_provenance(&self, tail_hash: u64, mip_sample: Option<(u64, u32, u64)>) {
+        self.tail_hash.store(tail_hash, std::sync::atomic::Ordering::Release);
+        *self.mip_sample.lock().unwrap_or_else(|e| e.into_inner()) = if tail_hash != 0 { mip_sample } else { None };
+    }
+
+    pub(crate) fn is_retained(&self) -> bool {
+        self.retention.is_retained()
+    }
+
+    pub(crate) fn is_writer_blocked(&self) -> bool {
+        self.retention.is_writer_blocked()
+    }
+
+    pub(crate) fn note_writer_blocked(&self) {
+        self.retention.note_writer_blocked();
+    }
+
+    pub(crate) fn note_write_submission(&self, submission: u64) {
+        self.retention.note_write_submission(submission);
+    }
+
+    /// Acquires a retention lease unless a write into this host copy is
+    /// currently recording or still executing on the GPU.
+    pub(crate) fn try_retain(self: &std::sync::Arc<Self>) -> Option<RetentionLease> {
+        self.retention
+            .try_acquire_retain(|| crate::host::submissions().1)
+            .then(|| RetentionLease(self.clone()))
+    }
+
+    /// Acquires a write ticket unless at least one descriptor slot holds an
+    /// active cross-VA retention lease on this host copy.
+    pub(crate) fn try_begin_write(self: &std::sync::Arc<Self>) -> Option<WriteTicket> {
+        self.retention
+            .try_acquire_write()
+            .then(|| WriteTicket(Some(self.clone())))
+    }
+}
+
+/// Returns `true` (and marks `blocked_writer`) when `this`'s current host copy
+/// is retained by a cross-VA descriptor slot and must not be overwritten in place.
+#[cfg(windows)]
+pub(crate) fn is_retained_blocked(this: This) -> bool {
+    let Some(copy) = made_copy(this) else {
+        return false;
+    };
+    if copy.is_retained() {
+        copy.note_writer_blocked();
+        true
+    } else {
+        false
+    }
+}
+
+/// Resolves the exact existing `HostTexture` currently backing a placed view
+/// (honoring `host_written_like`), without creating a resource.
+#[cfg(windows)]
+pub(crate) fn placed_made_copy(address: u64, desc: &[u32; 14]) -> Option<std::sync::Arc<HostTexture>> {
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    if placed_copied()
+        && let Some(written) = crate::texture::host_written_like(address, &key)
+    {
+        return made_copy(written);
+    }
+    made_copy(texture_at_made(address, desc)?)
 }
 
 /// Ordinary placed 2D textures (including array and cube views) can sample
@@ -5892,6 +6082,8 @@ impl HostTexture {
             uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
             sent: std::sync::atomic::AtomicU64::new(0),
             tail_hash: std::sync::atomic::AtomicU64::new(0),
+            mip_sample: std::sync::Mutex::new(None),
+            retention: RetentionState::default(),
             complete_mips: Default::default(),
             flags,
             aliased_rt: None,
@@ -5925,6 +6117,8 @@ impl HostTexture {
             uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
             sent: std::sync::atomic::AtomicU64::new(0),
             tail_hash: std::sync::atomic::AtomicU64::new(0),
+            mip_sample: std::sync::Mutex::new(None),
+            retention: RetentionState::default(),
             complete_mips: Default::default(),
             flags,
             aliased_rt: Some(footprint),
@@ -5956,6 +6150,8 @@ impl HostTexture {
             uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
             sent: std::sync::atomic::AtomicU64::new(0),
             tail_hash: std::sync::atomic::AtomicU64::new(0),
+            mip_sample: std::sync::Mutex::new(None),
+            retention: RetentionState::default(),
             complete_mips: Default::default(),
             flags,
             aliased_rt: None,

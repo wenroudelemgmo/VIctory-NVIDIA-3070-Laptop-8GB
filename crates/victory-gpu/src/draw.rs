@@ -1892,6 +1892,7 @@ impl Tells<'_> {
                 }
                 Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
                 Told::Held(due) => host.texture_slot_held(index, write, due),
+                Told::Defer(due) => host.texture_slot_defer(index, write, due),
             });
             return;
         }
@@ -5444,6 +5445,15 @@ impl State {
                     }
                     None => Told::Done(again),
                 });
+                continue;
+            }
+            // Another descriptor slot currently retains this exact HostTexture
+            // across a cross-VA move: defer overwriting it in-place by one frame
+            // instead of corrupting the retained slot with a wrong atlas.
+            if !baking && crate::resource::is_retained_blocked(resource) {
+                crate::descriptor::host::note_retain_deferred();
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Defer(frame + 1));
                 continue;
             }
             // The first upload of a texture no list has used: on a queue of
