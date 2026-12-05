@@ -47,6 +47,16 @@ struct CpuStaging {
     bytes: u64,
     populated: std::sync::atomic::AtomicBool,
     stream_write: std::sync::atomic::AtomicU64,
+    /// Bitmask of title mip levels proved completely read into this staging
+    /// buffer (`u32::MAX` when partial clamping does not apply).
+    complete_mask: std::sync::atomic::AtomicU32,
+}
+
+pub(super) fn complete_mip_mask(first: u32, mips: u32) -> u32 {
+    if first >= mips {
+        return 0;
+    }
+    u32::MAX.checked_shl(first).unwrap_or(0) & !u32::MAX.checked_shl(mips).unwrap_or(0)
 }
 
 // SAFETY: the mapping belongs to the resource, and refreshes serialize their
@@ -64,7 +74,7 @@ impl Drop for CpuStaging {
 }
 
 #[derive(Clone)]
-pub(crate) struct StagedCpu(Arc<CpuStaging>, u32);
+pub(crate) struct StagedCpu(Arc<CpuStaging>, u32, u32);
 
 /// An already recorded direct list must keep its source for possible replay.
 struct DirectCpu {
@@ -1522,7 +1532,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     let texture = &copy.texture;
-    ahead::listed(&copy);
+    if !ahead::listed(&copy) {
+        UPLOAD_STAGED.set(false);
+        if let Some((mem, _)) = crate::resource::texture_memory(resource) {
+            crate::descriptor::host::retry_upload(mem as u64);
+        }
+        return;
+    }
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
@@ -1596,7 +1612,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             once!("no upload buffer for a CPU-written movie plane");
             return;
         };
-        record_upload(list, resource, texture, &staging, &source, 0);
+        record_upload(list, resource, texture, &staging, &source, 0, u32::MAX);
         let uploaded_flag = staging.clone();
         let sent_copy = copy.clone();
         list.defer_host(move || {
@@ -1656,7 +1672,21 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     let staged_write = cpu.cpu.stream_write.load(Relaxed);
-    record_upload(list, resource, texture, &staging, staging.copy_source(&cpu.cpu), staging.copy_base(&cpu.cpu));
+    let complete_mask = cpu.cpu.complete_mask.load(std::sync::atomic::Ordering::Acquire);
+    if staging.clamp_mips && complete_mask == 0 {
+        UPLOAD_STAGED.set(false);
+        crate::descriptor::host::retry_upload(staging.memory as u64);
+        return;
+    }
+    record_upload(
+        list,
+        resource,
+        texture,
+        &staging,
+        staging.copy_source(&cpu.cpu),
+        staging.copy_base(&cpu.cpu),
+        complete_mask,
+    );
     list.hold(Box::new(cpu));
     // On the card's way: the list's prelude detiles the staging buffer into
     // the buffer the copies above read, at submission.
@@ -1677,7 +1707,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
             sent_copy.note_sent();
-            staging.publish_complete(&sent_copy, false);
+            staging.publish_complete_mask(&sent_copy, complete_mask, false);
         });
     }
     // A host copy that took the place of one with fewer levels: the slots
@@ -1696,7 +1726,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
     let Some(on_demand) = on_demand else {
         // The list retains the exact populated buffer it recorded.
-        list.defer_host(move || noted.note_held());
+        let full_mask = complete_mip_mask(noted.first, noted.mips);
+        list.defer_host(move || {
+            if !noted.clamp_mips || complete_mask == full_mask {
+                noted.note_held();
+            }
+        });
         return;
     };
     list.defer_host(move || {
@@ -1872,8 +1907,10 @@ impl PreludeUpload {
                 }
             }
             None => {
-                self.staging.note_held();
-                self.staging.publish_complete(&self.copy, false);
+                if !self.staging.clamp_mips || cpu.2 == complete_mip_mask(self.staging.first, self.staging.mips) {
+                    self.staging.note_held();
+                }
+                self.staging.publish_complete_mask(&self.copy, cpu.2, false);
             }
         }
         crate::host::retire((cpu.clone(), self.staging.clone(), self.copy.clone()));
@@ -1888,10 +1925,13 @@ impl PreludeUpload {
     /// `list` (the prelude), the host texture in the copy destination state.
     pub(crate) fn record_with(&self, list: &ID3D12GraphicsCommandList, cpu: &StagedCpu) {
         let texture = &self.copy.texture;
-        let held = self
-            .staging
-            .on_demand
-            .then_some(cpu.1);
+        let held = if self.staging.on_demand {
+            Some(cpu.1)
+        } else if self.staging.clamp_mips {
+            Some(cpu.2)
+        } else {
+            None
+        };
         let backed = self.on_demand.as_ref().and_then(|od| od.tiled()).map(crate::tiles::Tiled::backed_mask);
         // The retirement queue holds this snapshot through the submission.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
@@ -1924,7 +1964,7 @@ impl PreludeUpload {
     }
 }
 
-fn should_copy_subresource(held: Option<u32>, backed: Option<u32>, mip: u32) -> bool {
+pub(super) fn should_copy_subresource(held: Option<u32>, backed: Option<u32>, mip: u32) -> bool {
     if mip >= 32 {
         return true;
     }
@@ -1948,6 +1988,7 @@ fn record_upload(
     staging: &Staging,
     source: &ID3D12Resource,
     base: u64,
+    complete_mask: u32,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
@@ -1978,8 +2019,13 @@ fn record_upload(
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
     let guarded = guard_upload(list, resource);
+    let held = staging.clamp_mips.then_some(complete_mask);
     // The staging/plane upload buffer lives until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
+        let mip = staging.part(i).0;
+        if !should_copy_subresource(held, None, mip) {
+            continue;
+        }
         #[cfg(feature = "diagnostics")]
         {
             let f = footprint.Footprint;
@@ -2542,10 +2588,12 @@ impl Staging {
         }
     }
 
-    fn publish_complete(&self, copy: &crate::resource::HostTexture, ahead_landed: bool) {
-        if self.clamp_mips {
-            let first = self.whole_from.load(std::sync::atomic::Ordering::Relaxed);
-            copy.note_complete_mips(self.memory as u64, self.first, first, self.mips, ahead_landed);
+    fn publish_complete_mask(&self, copy: &crate::resource::HostTexture, mask: u32, ahead_landed: bool) {
+        if self.clamp_mips && mask != 0 {
+            // Only subresources in `mask` were copied into VRAM, so earlier
+            // complete mips stay intact and are never erased by an incomplete
+            // refresh.
+            copy.note_complete_mips_mask(self.memory as u64, mask, mask, ahead_landed);
         }
     }
 
@@ -2714,19 +2762,23 @@ impl Staging {
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                if self.clamp_mips {
-                    let first = if committed(self.memory, size) {
-                        self.first
-                    } else {
-                        crate::resource::first_whole_level(&self.layout, self.first, |offset, len| {
-                            offset.saturating_add(len) <= size as u64
-                                && committed(self.memory.wrapping_add(offset as usize), len as usize)
-                        })
-                    };
+                let holes = crate::host::copy_mapped_holes(read.as_mut_ptr(), self.memory, size);
+                let complete_from = if self.clamp_mips {
+                    let first = crate::resource::first_whole_level(&self.layout, self.first, |offset, len| {
+                        offset.saturating_add(len) <= size as u64
+                            && crate::host::range_covered(&holes, offset, len)
+                    });
                     self.remember_complete(first);
+                    first
+                } else {
+                    self.first
+                };
+                if self.clamp_mips && complete_mip_mask(complete_from, self.mips) == 0 {
+                    last.asked = 0;
+                    last.hash = None;
+                    return;
                 }
-                self.detile(last, read);
+                self.detile(last, read, complete_from);
             });
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
@@ -2809,7 +2861,7 @@ impl Staging {
                     }
                     last.hash = Some(hash);
                     found_blind(last);
-                    self.detile(last, bytes);
+                    self.detile(last, bytes, self.first);
                 }
                 true
             }) {
@@ -2861,13 +2913,21 @@ impl Staging {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                if self.clamp_mips {
+                let holes = crate::host::copy_mapped_holes(read.as_mut_ptr(), self.memory, size);
+                let complete_from = if self.clamp_mips {
                     let first = crate::resource::first_whole_level(&self.layout, self.first, |offset, len| {
                         offset.saturating_add(len) <= size as u64
-                            && committed(self.memory.wrapping_add(offset as usize), len as usize)
+                            && crate::host::range_covered(&holes, offset, len)
                     });
                     self.remember_complete(first);
+                    first
+                } else {
+                    self.first
+                };
+                if self.clamp_mips && complete_mip_mask(complete_from, self.mips) == 0 {
+                    last.asked = 0;
+                    last.hash = None;
+                    return false;
                 }
                 let hash = digest(read);
                 if last.hash == Some(hash) {
@@ -2877,7 +2937,7 @@ impl Staging {
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
-                self.detile(last, read);
+                self.detile(last, read, complete_from);
                 true
             });
             #[cfg(feature = "diagnostics")]
@@ -2907,7 +2967,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 found_blind(last);
-                self.detile(last, tiled);
+                self.detile(last, tiled, self.first);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -2927,7 +2987,7 @@ impl Staging {
         }
         last.hash = Some(hash);
         found_blind(last);
-        self.detile(last, tiled);
+        self.detile(last, tiled, self.first);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -2951,7 +3011,7 @@ impl Staging {
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
                 last.quiet = 0;
-                self.detile(last, read);
+                self.detile(last, read, self.first);
             }
             true
         });
@@ -2986,7 +3046,7 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
-                self.detile(last, read);
+                self.detile(last, read, self.first);
                 changed = true;
             }
             true
@@ -3008,10 +3068,14 @@ impl Staging {
         last.quiet = 0;
         let start = self.memory as u64;
         let mut there = 0;
+        let mut complete_from = self.first;
         let got = with_read(size, |read| {
             let mut got = 0;
+            let mut holes = Vec::new();
             for _ in 0..4 {
-                got = crate::host::read_there(self.memory, read) as u64;
+                let (n, h) = crate::host::read_there_holes(self.memory, read);
+                got = n as u64;
+                holes = h;
                 there = mapped_bytes(self.memory, size);
                 if got >= there.max(self.expected.load(Relaxed)) {
                     break;
@@ -3019,21 +3083,26 @@ impl Staging {
                 crate::watch::change_over();
             }
             if self.clamp_mips {
-                let first = crate::resource::first_whole_level(&self.layout, self.first, |offset, len| {
+                complete_from = crate::resource::first_whole_level(&self.layout, self.first, |offset, len| {
                     offset.saturating_add(len) <= size as u64
-                        && committed(self.memory.wrapping_add(offset as usize), len as usize)
+                        && crate::host::range_covered(&holes, offset, len)
                 });
-                self.remember_complete(first);
+                self.remember_complete(complete_from);
             }
-            if got != 0 {
+            if got != 0 && (!self.clamp_mips || complete_mip_mask(complete_from, self.mips) != 0) {
                 last.hash = Some(digest(read));
-                self.detile(last, read);
+                self.detile(last, read, complete_from);
+            } else if self.clamp_mips {
+                last.asked = 0;
+                last.hash = None;
             }
             got
         });
         last.partial = Some(crate::frame::current());
         UNLOCKED[2].fetch_add(1, Relaxed);
-        if got < there.max(self.expected.load(Relaxed)) {
+        if got < there.max(self.expected.load(Relaxed))
+            || (self.clamp_mips && complete_mip_mask(complete_from, self.mips) == 0)
+        {
             UNLOCKED[3].fetch_add(1, Relaxed);
             last.asked = 0;
             crate::descriptor::host::read_short(start);
@@ -3087,6 +3156,7 @@ impl Staging {
             _piece: piece, buffer, base, data, bytes: self.bytes,
             populated: std::sync::atomic::AtomicBool::new(false),
             stream_write: std::sync::atomic::AtomicU64::new(0),
+            complete_mask: std::sync::atomic::AtomicU32::new(u32::MAX),
         })
     }
 
@@ -3123,19 +3193,24 @@ impl Staging {
         if self.uploaded.load(Relaxed) && !self.dirty.load(Relaxed) {
             return None;
         }
+        let complete_mask = filled.complete_mask.load(std::sync::atomic::Ordering::Acquire);
+        if self.clamp_mips && complete_mask == 0 {
+            return None;
+        }
         let cpu = if Arc::strong_count(filled) > 1 {
             let snapshot = self.allocate_cpu()?;
             // SAFETY: two disjoint staging allocations of the same size, with no
             // refresh touching these bytes while last and cpu are held.
             unsafe { std::ptr::copy_nonoverlapping(filled.data, snapshot.data, self.bytes as usize) };
             snapshot.stream_write.store(filled.stream_write.load(Relaxed), Relaxed);
+            snapshot.complete_mask.store(complete_mask, std::sync::atomic::Ordering::Release);
             snapshot.populated.store(true, Relaxed);
             Arc::new(snapshot)
         } else {
             slot.take()?
         };
         let first = claim_upload(&self.uploaded, &self.dirty)?;
-        Some((StagedCpu(cpu, self.detiled.load(Relaxed)), first))
+        Some((StagedCpu(cpu, self.detiled.load(Relaxed), complete_mask), first))
     }
 
     fn take_ahead_cpu(&self) -> Option<Arc<CpuStaging>> {
@@ -3177,8 +3252,19 @@ impl Staging {
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, last: &mut Last, tiled: &[u8]) {
-        use std::sync::atomic::Ordering::Relaxed;
+    fn detile(&self, last: &mut Last, tiled: &[u8], complete_from: u32) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let complete_mask = if self.clamp_mips {
+            let mask = complete_mip_mask(complete_from, self.mips);
+            if mask == 0 {
+                last.asked = 0;
+                last.hash = None;
+                return;
+            }
+            mask
+        } else {
+            u32::MAX
+        };
         let mut slot = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_none_or(|cpu| Arc::strong_count(cpu) > 1) {
             let Some(cpu) = self.allocate_cpu() else {
@@ -3202,13 +3288,14 @@ impl Staging {
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
         let held = if self.on_demand {
-            use std::sync::atomic::Ordering::Relaxed;
             let judged = self.judgement();
             self.judged[0].store(judged[0], Relaxed);
             self.judged[1].store(judged[1], Relaxed);
             let held = self.held_levels(judged);
             self.detiled.store(held, Relaxed);
             held
+        } else if self.clamp_mips {
+            complete_mask
         } else {
             u32::MAX
         };
@@ -3237,7 +3324,8 @@ impl Staging {
             }
             crate::gpudetile::STATS[2].fetch_add(size as u64, Relaxed);
             crate::gpudetile::STATS[3].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-            cpu.populated.store(true, Relaxed);
+            cpu.complete_mask.store(complete_mask, Release);
+            cpu.populated.store(true, Release);
             return;
         }
         DETILED[1].fetch_add(size as u64, Relaxed);
@@ -3272,7 +3360,8 @@ impl Staging {
                 return;
             }
         }
-        cpu.populated.store(true, Relaxed);
+        cpu.complete_mask.store(complete_mask, Release);
+        cpu.populated.store(true, Release);
     }
 }
 
@@ -4844,6 +4933,20 @@ mod spare_linear_tests {
         assert!(!should_copy_subresource(Some(0b0101), Some(0b0001), 2));
         assert!(!should_copy_subresource(Some(0b0001), Some(0b0101), 2));
         assert!(should_copy_subresource(Some(0), Some(0), 32));
+    }
+
+    #[test]
+    fn complete_mip_mask_and_range_covered_guard_partial_uploads() {
+        assert_eq!(super::complete_mip_mask(0, 4), 0b1111);
+        assert_eq!(super::complete_mip_mask(2, 4), 0b1100);
+        assert_eq!(super::complete_mip_mask(4, 4), 0);
+        assert_eq!(super::complete_mip_mask(5, 4), 0);
+        let holes = [(4096u64, 8192u64), (16384u64, 20480u64)];
+        assert!(crate::host::range_covered(&holes, 0, 4096));
+        assert!(!crate::host::range_covered(&holes, 0, 4097));
+        assert!(!crate::host::range_covered(&holes, 4096, 4096));
+        assert!(crate::host::range_covered(&holes, 8192, 8192));
+        assert!(!crate::host::range_covered(&holes, u64::MAX - 10, 20));
     }
 
     #[test]

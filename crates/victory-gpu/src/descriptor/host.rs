@@ -2492,6 +2492,10 @@ pub(crate) struct TextureQueue {
     /// surface recently rewritten/shown slots immediately without scanning
     /// thousands of older due entries first.
     soon: FastMap<u32, ()>,
+    /// Bounded set of bindless slots that lost a previously visible texture
+    /// (`!kept_old`) and have not yet published a usable replacement; preserves
+    /// [`FLAG_SOON`] across follow-up rewrites and remap retries until served.
+    lost_valid: FastMap<u32, ()>,
     due_cursor: (u64, usize),
     due_cursor_frame: u64,
     fresh_cursor: (u64, usize),
@@ -2599,6 +2603,7 @@ impl TextureQueue {
         if removed.flags & FLAG_SOON != 0 {
             self.soon.remove(&index);
         }
+        self.lost_valid.remove(&index);
         self.marks.set(index, 0);
         true
     }
@@ -2612,13 +2617,23 @@ impl TextureQueue {
     }
 
     fn written_returning(&mut self, index: u32, frame: u64, due: u64, seen: bool, soon: bool) -> Option<u64> {
-        if seen && self.contains(index) {
-            return None;
+        if seen {
+            self.lost_valid.remove(&index);
+            if self.contains(index) {
+                return None;
+            }
         }
+        const LOST_VALID_CAP: usize = 4096;
+        if !seen && soon && due <= frame && self.lost_valid.len() < LOST_VALID_CAP {
+            self.lost_valid.insert(index, ());
+        } else if due > frame {
+            self.lost_valid.remove(&index);
+        }
+        let urgent = !seen && due <= frame && (soon || self.lost_valid.contains_key(&index));
         self.writes += 1;
         let write = self.writes;
         self.marks.note_write(write);
-        let flags = if soon { FLAG_SOON } else { 0 };
+        let flags = if urgent { FLAG_SOON } else { 0 };
         self.put(index, Entry { due, written: frame, write, index, looks: 0, flags });
         Some(write)
     }
@@ -2768,7 +2783,7 @@ impl TextureQueue {
             if e.flags & FLAG_CHECKED == 0 {
                 census[4] = census[4].max(frame.saturating_sub(e.written));
             }
-            if e.looks == 0 && e.flags & (FLAG_MAPPED | FLAG_CHECKED | FLAG_SOON) == 0 {
+            if e.looks == 0 && e.flags & (FLAG_MAPPED | FLAG_CHECKED) == 0 {
                 due.fresh.push((e.index, e.write));
             } else {
                 let mut pos = NO_CHECKED;
@@ -3241,6 +3256,7 @@ impl TextureQueue {
             e.flags |= FLAG_MAPPED;
         }) {
             self.soon.remove(&index);
+            self.lost_valid.remove(&index);
             self.mapped.insert(index, mapped.max(1));
         }
         if clear_checked {
@@ -3272,6 +3288,7 @@ impl TextureQueue {
             }
         }) {
             self.soon.remove(&index);
+            self.lost_valid.remove(&index);
             if clear_mapped {
                 self.mapped.remove(&index);
             }
@@ -3298,7 +3315,8 @@ impl TextureQueue {
         let write = self.writes;
         self.marks.note_write(write);
         let due = self.entry(index).map_or(due, |e| e.due.min(due));
-        self.put(index, Entry { due, written: frame, write, index, looks: 0, flags: 0 });
+        let flags = if self.lost_valid.contains_key(&index) { FLAG_SOON } else { 0 };
+        self.put(index, Entry { due, written: frame, write, index, looks: 0, flags });
     }
 
     /// [`TextureQueue::changed`] of a slot given up as streamed out whose
@@ -5965,6 +5983,7 @@ impl HostHeap {
         }
     }
 
+    #[cfg(test)]
     fn queue_texture_inner(
         &self,
         index: u32,
@@ -9172,22 +9191,32 @@ fn moved_whole(old: &View, new: &View) -> bool {
     false
 }
 
-/// Like [`same_ends`], but rejects all-zero spans so two uninitialized coarse
-/// pages can never falsely match.
+/// Compares first, middle, and last 4 KiB windows (or the entire span up to
+/// 12 KiB) of two coarse-mip prefixes, rejecting zero addresses, address
+/// overflow, and all-zero spans so unrelated or uninitialized coarse pages do
+/// not falsely match.
 fn same_ends_non_zero(a: u64, b: u64, bytes: u64, read: impl Fn(u64, &mut [u8]) -> bool) -> bool {
     const END: u64 = 4096;
-    if a == 0 || b == 0 || bytes == 0 {
+    if a == 0 || b == 0 || bytes == 0 || a.checked_add(bytes).is_none() || b.checked_add(bytes).is_none() {
         return false;
     }
-    let ends = if bytes <= 2 * END { vec![(0, bytes)] } else { vec![(0, END), (bytes - END, END)] };
-    let (mut x, mut y) = (vec![0u8; END as usize * 2], vec![0u8; END as usize * 2]);
+    let windows: Vec<(u64, u64)> = if bytes <= 3 * END {
+        vec![(0, bytes)]
+    } else {
+        vec![(0, END), (bytes / 2 - END / 2, END), (bytes - END, END)]
+    };
+    let buf_len = windows.iter().map(|&(_, l)| l as usize).max().unwrap_or(0);
+    let (mut x, mut y) = (vec![0u8; buf_len], vec![0u8; buf_len]);
     let mut any_nonzero = false;
-    let ok = ends.into_iter().all(|(offset, len)| {
+    let ok = windows.into_iter().all(|(offset, len)| {
+        let (Some(addr_a), Some(addr_b)) = (a.checked_add(offset), b.checked_add(offset)) else {
+            return false;
+        };
         let len = len as usize;
-        if !read(a + offset, &mut x[..len]) || !read(b + offset, &mut y[..len]) || x[..len] != y[..len] {
+        if !read(addr_a, &mut x[..len]) || !read(addr_b, &mut y[..len]) || x[..len] != y[..len] {
             return false;
         }
-        if x[..len].iter().any(|&b| b != 0) {
+        if x[..len].iter().any(|&byte| byte != 0) {
             any_nonzero = true;
         }
         true
@@ -9196,18 +9225,30 @@ fn same_ends_non_zero(a: u64, b: u64, bytes: u64, read: impl Fn(u64, &mut [u8]) 
 }
 
 /// Whether `[a, a + bytes)` and `[b, b + bytes)` hold the same first and last
-/// 4 KiB (all of them under 8 KiB), read by `read` (false: unreadable).
+/// 4 KiB (all of them under 8 KiB), read by `read` (false: unreadable, overflow,
+/// or all-zero sampled ends).
 fn same_ends(a: u64, b: u64, bytes: u64, read: impl Fn(u64, &mut [u8]) -> bool) -> bool {
     const END: u64 = 4096;
-    if a == 0 || b == 0 || bytes == 0 {
+    if a == 0 || b == 0 || bytes == 0 || a.checked_add(bytes).is_none() || b.checked_add(bytes).is_none() {
         return false;
     }
     let ends = if bytes <= 2 * END { vec![(0, bytes)] } else { vec![(0, END), (bytes - END, END)] };
     let (mut x, mut y) = (vec![0u8; END as usize * 2], vec![0u8; END as usize * 2]);
-    ends.into_iter().all(|(offset, len)| {
+    let mut any_nonzero = false;
+    let ok = ends.into_iter().all(|(offset, len)| {
+        let (Some(addr_a), Some(addr_b)) = (a.checked_add(offset), b.checked_add(offset)) else {
+            return false;
+        };
         let len = len as usize;
-        read(a + offset, &mut x[..len]) && read(b + offset, &mut y[..len]) && x[..len] == y[..len]
-    })
+        if !read(addr_a, &mut x[..len]) || !read(addr_b, &mut y[..len]) || x[..len] != y[..len] {
+            return false;
+        }
+        if x[..len].iter().any(|&byte| byte != 0) {
+            any_nonzero = true;
+        }
+        true
+    });
+    ok && any_nonzero
 }
 
 /// Slots that showed a texture and were written with a view of another,
@@ -14169,6 +14210,56 @@ mod bake_flip_tests {
         assert!(!super::same_ends(0, base(1), len, read));
         // Under 8 KiB: compared whole.
         assert!(super::same_ends(base(0), base(1), 6000, read));
+        // Overflow and all-zero spans are rejected.
+        assert!(!super::same_ends(u64::MAX - 100, base(1), 4096, read));
+        let zeros = vec![0u8; 64 * 1024];
+        let zread = |_at: u64, out: &mut [u8]| {
+            out.copy_from_slice(&zeros[..out.len()]);
+            true
+        };
+        assert!(!super::same_ends(base(0), base(1), len, zread));
+        assert!(!super::same_ends_non_zero(base(0), base(1), len, zread));
+        // Coarse-mip 3-window check rejects differing middle window even when ends match.
+        let mut mid_diff = memory.clone();
+        mid_diff[32 * 1024] ^= 0xff;
+        let all2 = [memory.as_slice(), mid_diff.as_slice()];
+        let read2 = |at: u64, out: &mut [u8]| {
+            let Some(bytes) = all2.get(((at >> 32) as usize).wrapping_sub(1)) else {
+                return false;
+            };
+            let offset = (at & 0xffff_ffff) as usize;
+            match bytes.get(offset..offset + out.len()) {
+                Some(src) => {
+                    out.copy_from_slice(src);
+                    true
+                }
+                None => false,
+            }
+        };
+        assert!(super::same_ends_non_zero(base(0), base(0), len, read2));
+        assert!(!super::same_ends_non_zero(base(0), base(1), len, read2));
+    }
+
+    #[test]
+    fn lost_valid_slot_keeps_soon_priority_across_rewrites_and_remaps() {
+        let mut q = TextureQueue::with_marks_and_index(Default::default(), true);
+        // Normal fresh slots written earlier.
+        for i in 10..20u32 {
+            q.written_returning(i, 1, 0, false, false);
+        }
+        // Slot 5 lost a valid view (`soon = true`).
+        q.written_returning(5, 2, 0, false, true);
+        // Rewritten again while still missing (`shown == 0`, so `soon = false`): keeps priority.
+        q.written_returning(5, 3, 0, false, false);
+        // Remap retry (`changed`) while still missing: keeps priority.
+        q.changed(5, 4, 4);
+        let order = q.due(4, 5);
+        assert_eq!(order[0].0, 5);
+        // Once published (`done`), priority is cleared.
+        q.done(5, order[0].1);
+        q.written_returning(5, 5, 0, false, false);
+        q.written_returning(99, 6, 0, false, false);
+        assert_eq!(q.due(6, 5)[0].0, 99);
     }
 }
 

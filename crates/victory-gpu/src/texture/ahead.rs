@@ -197,6 +197,7 @@ pub(crate) struct Job {
     staging: Arc<Staging>,
     resource: usize,
     stream_write: std::sync::atomic::AtomicU64,
+    complete_mask: std::sync::atomic::AtomicU32,
     recorded: std::sync::atomic::AtomicBool,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
@@ -353,6 +354,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         staging,
         resource: resource as usize,
         stream_write: std::sync::atomic::AtomicU64::new(0),
+        complete_mask: std::sync::atomic::AtomicU32::new(0),
         recorded: std::sync::atomic::AtomicBool::new(false),
         copy,
         asked: std::time::Instant::now(),
@@ -401,10 +403,12 @@ pub(crate) fn drain() -> usize {
 }
 
 /// A list is about to record an upload into `copy`: one on its way here runs
-/// first, and no other is taken after it.
-pub(crate) fn listed(copy: &HostTexture) {
+/// first, and no other is taken after it. Returns `false` if the copy-queue
+/// upload is still in flight after waiting so the caller defers instead of
+/// racing the copy queue on the same texture.
+pub(crate) fn listed(copy: &HostTexture) -> bool {
     if copy.ahead.compare_exchange(NONE, LISTED, AcqRel, Acquire) != Err(PENDING) {
-        return;
+        return true;
     }
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -412,6 +416,7 @@ pub(crate) fn listed(copy: &HostTexture) {
     while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
+    !way.iter().any(|(serial, _)| *serial == copy.serial)
 }
 
 /// The copy queue and its threads, made on first use.
@@ -553,10 +558,13 @@ impl Worker {
             uploads.retain(|(job, cpu)| {
                 (!super::keep_gpu_written() || !super::host_wrote(job.resource))
                     && !job.staging.streaming_raced(cpu.stream_write.load(Relaxed))
+                    && (!job.staging.clamp_mips || cpu.complete_mask.load(Acquire) != 0)
             });
             for (job, cpu) in &uploads {
+                let mask = cpu.complete_mask.load(Acquire);
                 job.stream_write.store(cpu.stream_write.load(Relaxed), Relaxed);
-                job.record(&self.list, cpu);
+                job.complete_mask.store(mask, Release);
+                job.record(&self.list, cpu, mask);
                 job.recorded.store(true, Release);
             }
             self.list.Close()?;
@@ -599,9 +607,14 @@ impl Worker {
 impl Job {
     /// # Safety
     /// `list` is an open copy list, and the job lives until it has run.
-    unsafe fn record(&self, list: &ID3D12GraphicsCommandList, cpu: &super::CpuStaging) {
+    unsafe fn record(&self, list: &ID3D12GraphicsCommandList, cpu: &super::CpuStaging, complete_mask: u32) {
         let (s, texture) = (&self.staging, &self.copy.texture);
+        let held = s.clamp_mips.then_some(complete_mask);
         for (i, footprint) in s.footprints.iter().enumerate() {
+            let mip = s.part(i).0;
+            if !super::should_copy_subresource(held, None, mip) {
+                continue;
+            }
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -641,12 +654,15 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
         );
         if ready {
             flipped = true;
-            if publish {
+            let mask = job.complete_mask.load(Acquire);
+            if staging.clamp_mips && mask != 0 {
+                staging.publish_complete_mask(&job.copy, mask, true);
+            }
+            if crate::descriptor::host::show_uploaded() {
+                let _ = job.copy.uploaded_in.compare_exchange(u64::MAX, 0, AcqRel, Acquire);
+            }
+            if publish && (!staging.clamp_mips || mask == super::complete_mip_mask(staging.first, staging.mips)) {
                 *staging.holds.lock().unwrap_or_else(|e| e.into_inner()) = last.hash.map(|hash| (staging.first, hash));
-                staging.publish_complete(&job.copy, true);
-                if crate::descriptor::host::show_uploaded() {
-                    let _ = job.copy.uploaded_in.compare_exchange(u64::MAX, 0, AcqRel, Acquire);
-                }
             }
             job.copy.ahead.store(DONE, Release);
         } else {

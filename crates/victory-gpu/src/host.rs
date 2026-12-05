@@ -14885,6 +14885,117 @@ fn zero(to: *mut u8, n: usize) {
     unsafe { to.write_bytes(0, n) };
 }
 
+/// Whether `[offset, offset + len)` has no overlap with any unmapped hole in
+/// `holes` returned by [`copy_mapped_holes`] or [`read_there_holes`].
+pub(crate) fn range_covered(holes: &[(u64, u64)], offset: u64, len: u64) -> bool {
+    let Some(end) = offset.checked_add(len) else {
+        return false;
+    };
+    !holes.iter().any(|&(h_start, h_end)| h_start < end && h_end > offset)
+}
+
+/// Like [`copy_mapped`] for host destinations (`title_dst == false`), returning
+/// every `[offset, offset + n)` byte range that was unreadable and zero-filled.
+/// On the fast path (all pages mapped) this returns an empty `Vec` with zero
+/// heap allocation.
+pub(crate) fn copy_mapped_holes(dst: *mut u8, src: *const u8, len: usize) -> Vec<(u64, u64)> {
+    #[cfg(feature = "diagnostics")]
+    match crate::copystat::mode() {
+        1 => {
+            // SAFETY: timing only: the caller vouches for the source.
+            unsafe { std::ptr::copy(src, dst, len) };
+            return Vec::new();
+        }
+        2 => return if len == 0 { Vec::new() } else { vec![(0, len as u64)] },
+        _ => {}
+    }
+    if len == 0 {
+        return Vec::new();
+    }
+    #[cfg(feature = "diagnostics")]
+    let moved = std::time::Instant::now();
+    let whole = read(src, dst, len);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+    if whole {
+        return Vec::new();
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::Fallbacks, 1);
+    #[cfg(feature = "diagnostics")]
+    let sparse = std::time::Instant::now();
+    let mut holes = Vec::new();
+    if len >= 64 << 10 {
+        read_sparse_holes(src, dst, len, &mut holes);
+    } else {
+        read_pieces_holes(src as usize, src, dst, len, &mut holes);
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+    holes
+}
+
+fn read_sparse_holes(src: *const u8, dst: *mut u8, len: usize, holes: &mut Vec<(u64, u64)>) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
+    };
+    let base_src = src as usize;
+    let mut offset = 0;
+    while offset < len {
+        let at = src.wrapping_add(offset);
+        let to = dst.wrapping_add(offset);
+        let remaining = len - offset;
+        let mut plain = remaining;
+        if let Some(soft) = crate::watch::soft() {
+            let (from_pages, n) = (soft.read)(at as usize, to, remaining);
+            if from_pages && n != 0 {
+                offset += n;
+                continue;
+            }
+            if n != 0 {
+                plain = n;
+            }
+        }
+        // SAFETY: the query inspects an address and fills a local structure.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
+        let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
+            .saturating_sub(at as usize).min(plain);
+        if size != size_of_val(&info) || n == 0 {
+            read_pieces_holes(base_src, at, to, remaining, holes);
+            break;
+        }
+        if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+            // SAFETY: this path is only used with a writable host destination.
+            unsafe { to.write_bytes(0, n) };
+            holes.push((offset as u64, (offset + n) as u64));
+        } else if !read(at, to, n) {
+            read_pieces_holes(base_src, at, to, n, holes);
+        }
+        offset += n;
+    }
+}
+
+fn read_pieces_holes(base_src: usize, src: *const u8, dst: *mut u8, len: usize, holes: &mut Vec<(u64, u64)>) {
+    for_pieces(src as usize, len, 64 << 10, |at, n| {
+        let to = dst.wrapping_add(at - src as usize);
+        if !read(at as *const u8, to, n) {
+            for_pieces(at, n, 4 << 10, |at, n| {
+                let to = dst.wrapping_add(at - src as usize);
+                if !read(at as *const u8, to, n) {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+                    zero(to, n);
+                    let off = (at - base_src) as u64;
+                    holes.push((off, off + n as u64));
+                }
+            });
+        }
+    });
+}
+
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
@@ -14897,9 +15008,16 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// reads). What the runtime's record says is mapped is read in one go each,
 /// and by pieces where that fails; memory it has no record of by pieces.
 pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
+    read_there_holes(src, dst).0
+}
+
+/// Like [`read_there`], also returning every `[offset, offset + n)` byte range
+/// that could not be read and remained zero-filled in `dst`.
+pub(crate) fn read_there_holes(src: *const u8, dst: &mut [u8]) -> (usize, Vec<(u64, u64)>) {
     dst.fill(0);
     let (start, len) = (src as usize, dst.len());
     let mut got = 0;
+    let mut holes = Vec::new();
     let mut read_part = |at: usize, n: usize| {
         let piece = &mut dst[at - start..at - start + n];
         if read_into(at as *const u8, piece) {
@@ -14921,6 +15039,8 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
                     got += n;
                 } else {
                     piece.fill(0);
+                    let off = (from - start) as u64;
+                    holes.push((off, off + n as u64));
                 }
             });
         });
@@ -14939,7 +15059,7 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
     if next - start < len {
         read_part(next, len - (next - start));
     }
-    got
+    (got, holes)
 }
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not

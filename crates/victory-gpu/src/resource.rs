@@ -5791,13 +5791,14 @@ impl HostTexture {
         )
     }
 
-    pub(crate) fn note_complete_mips(&self, start: u64, from: u32, first: u32, mips: u32, ahead_landed: bool) {
-        let mask = |from: u32| (u32::MAX.checked_shl(from).unwrap_or(0))
-            & !u32::MAX.checked_shl(mips).unwrap_or(0);
+    pub(crate) fn note_complete_mips_mask(&self, start: u64, written: u32, complete: u32, ahead_landed: bool) {
+        if written == 0 && complete == 0 {
+            return;
+        }
         let (sent, finished) = crate::host::submissions();
         let after = if ahead_landed { finished } else { sent };
         let changed = self.complete_mips.lock().unwrap_or_else(|e| e.into_inner())
-            .note(after, finished, mask(from), mask(first));
+            .note(after, finished, written, complete);
         if changed {
             if ahead_landed {
                 crate::descriptor::host::levels_changed(start);
@@ -5805,6 +5806,14 @@ impl HostTexture {
                 crate::descriptor::host::levels_changed_after(start);
             }
         }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn note_complete_mips(&self, start: u64, from: u32, first: u32, mips: u32, ahead_landed: bool) {
+        let mask = |from: u32| (u32::MAX.checked_shl(from).unwrap_or(0))
+            & !u32::MAX.checked_shl(mips).unwrap_or(0);
+        self.note_complete_mips_mask(start, mask(from), mask(first), ahead_landed);
     }
 
     /// First level that can safely be exposed, in title mip numbers. If no
@@ -9499,6 +9508,12 @@ float4 lit() : SV_Target { return 1.0; }
         // Shrinking back to mips 2..5 immediately narrows visible mask.
         assert!(cm.note(15, 12, 0b11111, 0b11100));
         assert_eq!(cm.visible, 0b11100);
+        // Writing only a coarser subset (written == complete == 0b11000) keeps
+        // already-landed finer mips intact rather than clearing them.
+        assert!(cm.note(16, 16, 0b11110, 0b11110));
+        assert_eq!(cm.visible, 0b11110);
+        assert!(!cm.note(17, 17, 0b11000, 0b11000));
+        assert_eq!(cm.visible, 0b11110);
     }
 
     /// The texture queue's line: the budget less 768 MiB or 5 %, never under
