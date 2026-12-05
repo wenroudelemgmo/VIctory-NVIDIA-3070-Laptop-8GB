@@ -1,6 +1,6 @@
 # VIctory-NVIDIA-3070-Laptop-8GB
 
-专为 **NVIDIA GeForce RTX 3070 Laptop 8 GB（Ampere SM86 / Windows 10 & Windows 11）** 进行实验性调优的 **VIctory** Direct3D 12 兼容层个人调试分支，当前代码快照为 **V19 FINAL（实机三存档 LLVM PGO + 简体中文 F1 菜单）**。
+专为 **NVIDIA GeForce RTX 3070 Laptop 8 GB（Ampere SM86 / Windows 10 & Windows 11）** 进行实验性调优的 **VIctory** Direct3D 12 兼容层个人调试分支，当前代码快照为 **V20 FINAL（实机四存档 LLVM PGO + 简体中文 F1 菜单）**。
 
 > **免责声明 / Asset Policy**  
 > 本仓库仅包含兼容层源代码、启动脚本与文档，**不包含任何游戏文件、二进制镜像、版权素材、NVIDIA/AMD 专有 DLL 或 Microsoft Agility SDK 文件**。所有提交文件均通过 `cargo xtask policy --staged` 静态资产策略检查。
@@ -11,48 +11,44 @@
 
 对照社区进度追踪站 **[PortWatch VI（https://portwatch-vi.xyz/#top）](https://portwatch-vi.xyz/#top)** 的公开评估标准（`Methodology` 与 `PortWatch Lab` 社区测试规则），**本仓库目前仍处于面向单款 8 GB 笔记本显卡（35W TDP CPU）的实验与排错阶段，尚未达到 “Playing well / Complete” 标准**，请勿将其视为成熟可玩的 PC 移植版本。具体进展与差距如下：
 
-| PortWatch VI 评估维度 | PortWatch VI 公开标准（`portwatch-vi.xyz/#top`） | 本仓库当前实际状态（V19 FINAL） | 结论 |
+| PortWatch VI 评估维度 | PortWatch VI 公开标准（`portwatch-vi.xyz/#top`） | 本仓库当前实际状态（V20 FINAL） | 结论 |
 | --- | --- | --- | --- |
 | **强制分辨率与帧生成禁令** | **`1440p → 4K`**（内部渲染 `2560×1440`、Quality 超分输出 `3840×2160`），**严禁任何帧生成**（DLSS FG / FSR FG / AFMF / Lossless Scaling，插帧比例 `>1%` 直接判无效） | 在 **Xbox Series S 配置 + 原生 1080p（`1920×1080`）** 下调优；高帧率脚本依赖 DLSS + `dlssg-sm86` 插帧（在 PortWatch Lab 规则下不计入原生分） | **未达标** |
-| **帧率门槛与画面计分线** | 无帧生成 **`30 FPS`** 才算达到性能满分线（参考 RTX 4070 / R7 7700X 级平台）；低于 `20 FPS` 时画面还原度得分按 `fps / 20` 线性打折 | **1080p 原生（无 DLSS/无 FG/无 VRS）**在 `0450` 300s 稳态已达 **`26.1 p50 / 27.9 max FPS`**（`38.4 ms`），`0349`/`1449` 达 `21.5–22.9 FPS`，但重负载场景（`2145` `7,271 draws`）仍为 `18.6–19.0 FPS`，受限于 3070 Laptop 8 GB 与 35W CPU 物理瓶颈，仍未稳过原生 30 FPS | **接近但未达标** |
-| **画质与光追（对标 Series X）** | 对标 **Xbox Series X** 11 项清单（含 **Series X 级硬件光追光照**）；关闭光追直接扣减画面分 | 8 GB 显存下关闭硬件光追与 BVH 构建（`VICTORY_HW_RT=0`、`VICTORY_BVH_BUILDER=0`），使用 clean-room Series S/X `NoRt` 表 + 零跳着色器策略（已拒绝破坏 GI 的 ray-binning 跳过），5 存档独立视觉 QA 均通过，室内外光照接近零售水准 | **无硬件光追** |
-| **完整流程与长时稳定性** | `Complete (100%)` 要求：整部游戏可完整通关至演职员表、不低于 `30 FPS`、不崩溃 | 已通过 **7 个剧情存档二次启动回归** 与 **`0450` 300 秒（5 分钟）耐力测试（0 崩溃 / 0 OOM / 0 衰减）**，但尚未覆盖完整主线通关与数小时连续游玩 | **仅覆盖早期剧情** |
+| **帧率门槛与画面计分线** | 无帧生成 **`30 FPS`** 才算达到性能满分线（参考 RTX 4070 / R7 7700X 级平台）；低于 `20 FPS` 时画面还原度得分按 `fps / 20` 线性打折 | **1080p 原生（无 DLSS/无 FG/无 VRS）**在 `0228` 实测达 **`25.1–26.7 FPS`**（305s 长测稳态 `22.2 p50 / 24.1 max`）、`2056` 达 **`25.2 p50 / 26.6 max`**、`0450` 达 **`24.0 p50`**、`1449` 达 **`21.9–23.9 FPS`**、显存压低至 **`4.66–4.98 GiB`**（较 V19 省 ~`1.6 GiB`），但最重海滩（`2145` `7,377 draws`）仍为 `18.4–19.6 FPS`，受限于 3070 Laptop 8 GB 与 35W CPU 物理瓶颈，仍未稳过原生 30 FPS | **接近但未达标** |
+| **画质与光追（对标 Series X）** | 对标 **Xbox Series X** 11 项清单（含 **Series X 级硬件光追光照**）；关闭光追直接扣减画面分 | 8 GB 显存下关闭硬件光追与 BVH 构建（`VICTORY_HW_RT=0`、`VICTORY_BVH_BUILDER=0`），使用 `SHADER_OPT=8191` + `NEUTRAL_ALPHA=0`（根除毛发/胡须/植被白卡闪烁）+ 零跳着色器策略，**6 存档独立最终视觉 QA 全部通过（148 张 PNG，0 P0）** | **无硬件光追** |
+| **完整流程与长时稳定性** | `Complete (100%)` 要求：整部游戏可完整通关至演职员表、不低于 `30 FPS`、不崩溃 | 已通过 **9 个剧情存档二次启动回归（`2,593` 条管线 0 失败）** 与 **`0228` 305 秒（5+ 分钟）耐力测试（显存 `+10 MiB` 平坦曲线、0 崩溃 / 0 OOM / 0 衰减）**，但尚未覆盖完整主线通关与数小时连续游玩 | **仅覆盖早期剧情** |
 | **独立社区验证门槛** | 需同一光追模式下 **`>= 25` 名独立测试者**、`>= 3` 种不同 GPU 型号与公开证据 | 仅在**单台本地开发机**（i7-11700T 35W + RTX 3070 Laptop 8 GB + Win10 19045）实测验证 | **单机自测** |
 
 ---
 
-## V18 → V19 FINAL 核心工程进展（核心代码 `39c3ff0ee`，三存档实机 LLVM PGO）
+## V19 → V20 FINAL 核心工程进展（核心代码 `bbc3cdfe2`，四存档实机 LLVM PGO）
 
-在 **V18 FINAL（`3cb5248e2`）** 基础上，历经 **`V19-A → V19-A2 → V19-B → V19-B2 → V19-C (PGO) → V19-D / V19 FINAL (PGO)`** 六轮迭代、严格二次启动对照与独立 5 存档视觉质检，落地四大核心突破：
+在 **V19 FINAL（`39c3ff0ee`）** 基础上，历经 **`V20-A2 → V20-B → V20-C` + 四存档实机 LLVM PGO** 四轮迭代、全部补丁先代码审计再经 **1,341 项 RTX 3070 D3D12 硬件单测** 与 **6 存档独立视觉 QA** 验证，落地四大核心升级：
 
-1. **根治 Low 帧卡顿、贴图错位与“越玩越卡”衰减（`V19-A / V19-A2`）**：
-   - 将线性扫描 `RetirementQueue` 重构为 `O(1)` 分桶 `BTreeMap`（彻底消除 `13.6 ms` bury 锁停顿），配合批量 `release_dynamic_batch` 与 `88%/93%` 8 GB 显存池修剪、lazy depth twins 与 `VICTORY_CARD_CPU_FILE=1`（`CARD_LAZY_STAGING=0`）。
-   - 锁定 **`VICTORY_KEEP_SHOWN=checked`**（根除 `1206` 夜间室内错误图集/贴图错位）、`VICTORY_AMBIENT_FLOOR=0.6,0.25,8.0`、`NAN_SCRUB` 与 `OPT_INTERP_LIVE`。
-2. **彻底修复 Windows 10 待机缓存引发的命令分配器抖动（`V19-B / V19-B2`）**：
-   - 移植 `AddressHash` `FastMap`、读锁优先 `shadow::loose_in + MAKING`、`StateHold`、`VICTORY_DYNAMIC_CHUNK=256`、`VICTORY_PRELUDE_SHARED=1`、`VICTORY_KEEP_HOST_BUFFERS=1`、`VICTORY_FORWARD_PLACED=1`、`PooledBarriers` 及 `VICTORY_EXIT_AFTER_WORLD_S` PGO 退出钩子。
-   - 定位并修复 Windows 10 物理可用内存跌破 3 GiB 时 `residency::pressured()` 永久锁死导致 **每秒新建/销毁 415 个 D3D12 命令分配器** 且静默关闭 `KEEP_HOST_BUFFERS` 的严重问题：改用 `critical_commit()` 门控后分配器波动降至 **`0.0 made / 0.0 let go`**，`PREP` 直降 **`-3.8 ms`**；同时 A/B 实测证明 Ampere 必须保持 **`VICTORY_PARTS_ONE_CALL=0`**（避免全局 `SYNC_ALL` 屏障清空 L2 带来的 `+2.05 ms` GPU 倒退）。
-3. **零画质损失着色器、提交等待与 Write-Watch 加速（`V19-C / V19-D`）**：
-   - 移植 `MiniVI e8ed1c064`（将 `Quiet` 严格限定于 carded 缓冲并传递 GPU 变更字节，避免非 carded 同步遗漏）与 `2150e8ab5` 1024 项 2 路组相联 TLS `MirrorCache`。
-   - 移植 **`Darner 229c01475`** 带 lane proof 的同半波 LDS 批处理（`lds_batch.rs`，`VICTORY_LDS_BATCH=1`，保留原组屏障与缓存指纹）、**`Darner 12285298f / 3c8469ce6`** 依赖作用域堆与纹理上传提交等待、**`Hybrid 33560aa02`** 无分配 `PageEpochs::any_matching` 遍历与 **`Lap a7ee2d9b9`** 1/16 采样计时；同温控同负载（`~4,500 draws/帧`）下比 `V19-C PGO` 实测再快 **`+1.00 FPS / -1.9 ms`**（GPU `-1.15 ms`），`host.rs` 精简至 `871 KiB`。
-4. **实机 3D 三存档 LLVM PGO 构建与诚实视觉把关（`V19 FINAL`）**：
-   - 在 `0450`（白天户外）、`2145`（海滩水体植被）、`1449`（室内高 draw 厨房）采集 `~36 MB` 实时 3D 剖面数据，使用 `rustc 1.98.1` 同源 `llvm-profdata` 合并并以 ThinLTO + `codegen-units=1` 编译最终 `release-v19\victory.exe`（`19.44 MB`，`.rdata D3D12SDKVersion=618`）。
-   - **独立 5 存档视觉 QA（`V19D-diag` 173–212 帧/档）**：`V19 FINAL`（`UAV_FOLD=1`、`LDS_BATCH=1`、零额外着色器跳过）**5/5 全部通过**（`0450`/`1449`/`2346`/`2145` PASS，`1206` 稳态与 V19-A2 像素级一致）；同时实测 **`cb6adcc6da2613ff,66d8f8f6a74feddb`（`RayBinning`）跳过** 会导致全场景 GI 暗部死黑塌陷（`2145` 青墙亮度降 `-60%`），已**坚决剔除**。
+1. **贴图队列饥饿治理与 8 GB 显存直降 ~1.6 GiB（`V20-A2`，`7a5180173`）**：
+   - 修复全部 10 项硬件 D3D12 单元测试，根治长时游玩贴图队列饥饿（`fresh_cursor`、放宽角色贴图 `baking` 与 `catchup_active`、`VICTORY_TEXSPK_PASS_MS=24`、`VICTORY_HEAP_TEXTURES_PIECE_MS=12`、`VICTORY_POOL_SMALL=auto + APART=1`、`OCCLUSION_FAR=1`、`COMING_WAITS=1`）。全 9 存档稳态显存从 V19 的 `6.3–6.45 GiB` 降至 **`4.66–4.98 GiB`**（`block_growth_refusals=0`、`no_room=0`、`first_refused=0`）。
+2. **GPU 着色器编译器大升级与毛发/植被白卡根治（`V20-B`，`faa054908`）**：
+   - 移植 `SimplifyCFG` + 守卫合并、`InstCombine` + known-bits + 浮点 Select/PHI 网、原生 FP16 链、`VICTORY_MOVREL_WATERFALL=1`、`slot_word`/CBV `mark_pure`、宽平坦加载、Typed/Structured SRV CSE 与 `Effect::Lanes` SIMT 正确性守卫（`VICTORY_SHADER_OPT=8191`）；搭配 `standin_component_mapping` 与 **`VICTORY_NEUTRAL_ALPHA=0`** 彻底消除 `1206` 发际线/胡须与户外植被的 1 帧白卡闪烁。
+3. **CPU 提交瓶颈削减、Shape 泄漏根治与异步 DSP 音频池（`V20-C`，`bbc3cdfe2`）**：
+   - 统一 `canonicalize_placed_words` 规范化 placed-view Shape（消除 `VIEWS.shapes` 16.7 倍泄漏与读写锁争用，并在硬件测试中拦截修复了 `Spills::decode` 切片越界）；以精确名称 `NameGate` 替代 64 分段 PSO 锁；跳过无等待 GPU join 排空使 `ExecuteCommandLists/帧` 在 `2145` 上直降 **`-55%`（`73.6 → 33.1`）**、`0228` 降 **`-30%`（`42.4 → 29.9`）**，并将 `late_most` 提至 `512`（`0.0 settles/帧`）；加入描述符元数据内存影子、无锁 `RESTING` 位图、作用域 `copy_barrier()` 与 2 线程异步 DSP 卷积池（保留 `ramp()` 平滑增益与 Gate 2 P1 防重叠等待）。
+4. **四存档实机 LLVM PGO 构建与 6 存档独立视觉 QA（`V20 FINAL`）**：
+   - 采集 `0228 / 0450 / 2145 / 1449` 共 4 份独立真机 3D `.profraw`（`~48.4 MB`），合并并以 ThinLTO + CGU=1 编译 `release-v20\victory.exe`（`19.66 MB`，`.rdata D3D12SDKVersion=618`）；**`Play-GTA6-V20.cmd` 实测 `0228` 原生 1080p 达 `26.7 FPS`（`37.4 ms`）**，305s 长测显存 `4,711 → 4,721 MiB` 零衰减，**6 存档（`0228/0450/1449/2346/1206/2145`）独立视觉 QA（148 张 PNG）全部通过（0 P0）**。
 
 ---
 
-## 一键启动脚本说明（`scripts/rtx3070-v19/`，同步保存至 `A:\GTA TOOL\`）
+## 一键启动脚本说明（`scripts/rtx3070-v20/`，同步保存至 `A:\GTA TOOL\`）
 
-脚本统一调用 [`Play-GTA6-V19.ps1`](scripts/rtx3070-v19/Play-GTA6-V19.ps1)，双击对应 `.cmd` 即可启动（游戏目录严格只读，所有缓存/存档/日志均保存在 `A:\GTA TOOL\VIctory-runtime\`）：
+脚本统一调用 [`Play-GTA6-V20.ps1`](scripts/rtx3070-v20/Play-GTA6-V20.ps1)，双击对应 `.cmd` 即可启动（游戏目录严格只读，所有缓存/存档/日志均保存在 `A:\GTA TOOL\VIctory-runtime\`）：
 
-| 启动文件 | Profile | 渲染与帧生成配置 | 8 GB 显存策略 | 适用场景 |
+| 启动文件 | Profile | 渲染与帧生成配置 | 8 GB 显存与核心策略 | 适用场景 |
 | --- | --- | --- | --- | --- |
-| [`Play-GTA6-V19.cmd`](scripts/rtx3070-v19/Play-GTA6-V19.cmd) | `Native1080p` | Series S、原生 1080p、**DLSS 关 / 帧生成 关 / VRS 关** | `ROOM=92%` / `KeepFree=512MB` / `KEEP_SHOWN=checked` | **默认推荐（最高画质）**：零超分零插帧，`0450` 300s 稳态 `26.1 p50 / 27.9 max FPS` |
-| [`Play-GTA6-V19-NativeFast.cmd`](scripts/rtx3070-v19/Play-GTA6-V19-NativeFast.cmd) | `Native1080pFast` | Series S、原生 1080p、**DLSS 关 / 帧生成 关 / VRS 柔和** | `ROOM=92%` / `KeepFree=512MB` / `TEX_PARK=0` | 原生 1080p 额外小幅提速 |
-| [`Play-GTA6-V19-QualityFG2X.cmd`](scripts/rtx3070-v19/Play-GTA6-V19-QualityFG2X.cmd) | `QualityFG2X` | Series S、**DLSS 质量（`1280×720`）+ SM86 FG 2X** | `ROOM=92%` / `FGReserve=450MB` / `PRESENT_SENT=1` | 高流畅剧情游玩（实测 `22/22 FG status 0x0`，约 `44–56+` 显示 FPS） |
-| [`Play-GTA6-V19-FG2X.cmd`](scripts/rtx3070-v19/Play-GTA6-V19-FG2X.cmd) | `SmoothFG2X` | Series S、**DLSS 平衡（`1096×616`）+ SM86 FG 2X** | `ROOM=92%` / `FGReserve=450MB` / `PRESENT_SENT=1` | 画质与流畅度均衡 |
-| [`Play-GTA6-V19-Performance.cmd`](scripts/rtx3070-v19/Play-GTA6-V19-Performance.cmd) | `Performance` | Series S、**DLSS 性能（`952×536` 云层修复）+ SM86 FG 2X** | `ROOM=92%` / `FGReserve=450MB` / `FFX_ALIGN=8` | 最高帧率档位 |
-| [`Play-GTA6-V19-FG3X.cmd`](scripts/rtx3070-v19/Play-GTA6-V19-FG3X.cmd) | `FG3X` | Series S、**DLSS 平衡（`1096×616`）+ SM86 FG 3X** | `ROOM=92%` / `FGReserve=512MB` / `PRESENT_SENT=1` | 高倍插帧模式 |
-| [`Play-GTA6-V19-SafeV18.cmd`](scripts/rtx3070-v19/Play-GTA6-V19-SafeV18.cmd) | `SafeV18` | 一键回退至 **V18 FINAL** 独立稳定版本 | `release-v18` + `cache-v18-final` | 独立二进制与缓存一键安全回退 |
+| [`Play-GTA6-V20.cmd`](scripts/rtx3070-v20/Play-GTA6-V20.cmd) | `Native1080p` | Series S、原生 1080p、**DLSS 关 / 帧生成 关 / VRS 关** | `SHADER_OPT=8191` / `NEUTRAL_ALPHA=0` / `DSP_ASYNC=2t` / `KEEP_SHOWN=checked` | **默认推荐（主机级原生画质）**：`0228` 实测 `25.1–26.7 FPS`，VRAM `~4.7 GiB` |
+| [`Play-GTA6-V20-NativeFast.cmd`](scripts/rtx3070-v20/Play-GTA6-V20-NativeFast.cmd) | `Native1080pFast` | Series S、原生 1080p、**DLSS 关 / 帧生成 关 / VRS 柔和** | `ROOM=92%` / `KeepFree=512MB` / `TEX_PARK=0` | 原生 1080p 额外小幅提速 |
+| [`Play-GTA6-V20-QualityFG2X.cmd`](scripts/rtx3070-v20/Play-GTA6-V20-QualityFG2X.cmd) | `QualityFG2X` | Series S、**DLSS 质量（`1280×720`）+ SM86 FG 2X** | `ROOM=92%` / `FGReserve=450MB` / `PRESENT_SENT=1` | 高流畅剧情游玩（实测 `24/24 FG status 0x0`，约 `46–56+` 显示 FPS，退出自动复位 `Enabled=0`） |
+| [`Play-GTA6-V20-FG2X.cmd`](scripts/rtx3070-v20/Play-GTA6-V20-FG2X.cmd) | `SmoothFG2X` | Series S、**DLSS 平衡（`1096×616`）+ SM86 FG 2X** | `ROOM=92%` / `FGReserve=450MB` / `PRESENT_SENT=1` | 画质与流畅度均衡 |
+| [`Play-GTA6-V20-Performance.cmd`](scripts/rtx3070-v20/Play-GTA6-V20-Performance.cmd) | `Performance` | Series S、**DLSS 性能（`952×536` 云层修复）+ SM86 FG 2X** | `ROOM=92%` / `FGReserve=450MB` / `FFX_ALIGN=8` | 最高帧率档位 |
+| [`Play-GTA6-V20-FG3X.cmd`](scripts/rtx3070-v20/Play-GTA6-V20-FG3X.cmd) | `FG3X` | Series S、**DLSS 平衡（`1096×616`）+ SM86 FG 3X** | `ROOM=92%` / `FGReserve=512MB` / `PRESENT_SENT=1` | 高倍插帧模式 |
+| [`Play-GTA6-V20-SafeV19.cmd`](scripts/rtx3070-v20/Play-GTA6-V20-SafeV19.cmd) | `SafeV19` | 一键回退至 **V19 FINAL** 独立稳定版本 | `release-v19` + `cache-v19-final` | 独立二进制与缓存一键安全回退 |
 
 ---
 
@@ -74,8 +70,12 @@
 | **V19 FINAL（7 档矩阵）** | `v19-rtx3070-release` | **`1449` 室内厨房** | **`21.50 p50`（峰 `21.80`）** | `46.5` / `31.1` / `5.3` | `6,313 MiB` | **视觉 QA PASS**（与 V19-A2 亮度差 `<1.1 L`，无频闪） |
 | **V19 FINAL（7 档矩阵）** | `v19-rtx3070-release` | **`0648` / `1206` / `2346` / `2145`** | **`19.90` / `19.70` / `19.35`（峰 `20.9`） / `18.60`（`7,271 draws`）** | `50.3–53.8` / `CB 6.0–7.0`（较 V18 减半） | `6,320–6,453 MiB` | **`2346`/`2145` PASS，`1206` 根治错误图集**，`0` 崩溃 / `0` OOM |
 | **V19 FINAL `QualityFG2X`** | `v19-rtx3070-release` | **`0450`（`1280×720` + SM86 FG 2X）** | **基础 `21.9`（`4,448 draws`，显示 ~`44–50+ FPS`）** | `0.65 ms` DLSS / `0.08 ms` 呈现前等待 | `FGReserve=450` / **`past_budget=0`** | **`22/22 FG status 0x0`**，`555` 次 DLSS `0` 失败，退出自动复位 `Enabled=0` |
+| **V20 FINAL（`Play-GTA6-V20`）** | `v20-rtx3070-release` | **`0228` 最新沙龙（冒烟 / 305s 耐力）** | **`26.7` 冒烟（`25.1 p50 / 26.1 max`）/ 305s 热机 `22.2 p50 / 24.1 max`** | **`37.4–39.8 ms` / `PREP 22.6–23.9` / `CB 4.3`** | **`4,663–4,847 MiB`（较 V19 省 `1.65 GiB`，`FREE_BLK 227 MB`）** | **6/6 独立视觉 QA 全部通过**，`0228` 零缺陷 PASS，305s 显存仅漂移 `+10 MiB`，`0.0` 分配器/秒 |
+| **V20 FINAL（9 档矩阵）** | `v20-rtx3070-release` | **`2056` / `0450` / `1449` / `0349`** | **`24.6–25.2` / `24.0` / `21.9`（`V20-C` `23.9`）/ `20.8–22.1`** | `39.6–48.0 ms` / `ExecuteCommandLists` **`-30%~-55%`** | **`4,540–4,978 MiB`**（较 V19 省 `1.35–1.65 GiB`） | `0450`/`1449` 独立 QA 通过，**`0` 崩溃 / `0` OOM / `0` `no_room` / `0` 管线失败** |
+| **V20 FINAL（9 档矩阵）** | `v20-rtx3070-release` | **`0648` / `1206` / `2346` / `2145`** | **`20.1` / `19.3` / `18.0`（峰 `19.6`） / `18.4`（`V20-C` `19.3 p50 / 21.3 max`）** | `49.9–55.6 ms` / `PREP 34.9` (`-1.2 ms` PGO) | **`4,793–4,968 MiB`**（较 V19 省 `1.43–1.65 GiB`） | **`1206` 根除发际线/胡须白卡闪烁**，`2346`/`2145` 稳态零缺陷 PASS |
+| **V20 FINAL `QualityFG2X`** | `v20-rtx3070-release` | **`0228`（`1280×720` + SM86 FG 2X）** | **基础 `22.8`（`3,384 draws`，显示 ~`46–48 FPS`）** | `0.74 ms` DLSS / `0.07 ms` 呈现前等待 | `FGReserve=450` / **`past_budget=0`** | **`24/24 FG status 0x0`**，`213` 次 DLSS `0` 失败，`0.0` 分配器/秒，自动复位 `Enabled=0` |
 
-> 完整 V9 → V18 → V19 FINAL 演进对比、逐版本 SHA-256 与回退指令请参阅 [`scripts/rtx3070-v19/VERSION-HISTORY.md`](scripts/rtx3070-v19/VERSION-HISTORY.md)。
+> 完整 V9 → V19 → V20 FINAL 演进对比、逐版本 SHA-256 与回退指令请参阅 [`scripts/rtx3070-v20/VERSION-HISTORY.md`](scripts/rtx3070-v20/VERSION-HISTORY.md)。
 
 ---
 
