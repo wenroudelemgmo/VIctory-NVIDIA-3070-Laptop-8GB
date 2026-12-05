@@ -4592,7 +4592,10 @@ fn compact_draining(all: &std::collections::BTreeSet<usize>, memory: Option<[u64
             .saturating_add(targets_room_kept(memory));
         demand >= pool_gate_ceiling(budget).saturating_sub(64 << 20)
     });
-    let pressure = pressured && crate::pool::texture_room() >= COMPACT_HOLES;
+    // One returned block can unblock a committed fallback even late in a
+    // session, when reusable holes in both classes total less than 256 MiB.
+    let hole_floor = if crate::pool::reuse_holes() { 64 << 20 } else { COMPACT_HOLES };
+    let pressure = pressured && crate::pool::texture_room() >= hole_floor;
     if !pressure && !crate::pool::has_drains() {
         return Vec::new();
     }
@@ -4634,6 +4637,22 @@ fn compact_draining(all: &std::collections::BTreeSet<usize>, memory: Option<[u64
         {
             continue;
         }
+        if crate::pool::reuse_holes() && crate::host::references(&copy.texture) == 1 {
+            // No descriptor or recorded list reads this copy. Requeueing its
+            // address would immediately consume a destination hole for an
+            // idle resource, even when its title pages have been unmapped.
+            bytes += copy.bytes;
+            crate::texture::unstage(at as This);
+            r.host.wanted.store(u32::MAX, Relaxed);
+            r.host.used.store(0, Relaxed);
+            if let Some((old, _)) = made.take() {
+                r.host.gone.store(true, Relaxed);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(old.bytes, Relaxed);
+                crate::host::retire(old);
+            }
+            continue;
+        }
         let Some(len) = footprint(&r.desc).map(|f| f.size as usize) else { continue };
         // The old copy may still be visible. Only move copies that can be
         // rebuilt completely from the title's currently mapped bytes.
@@ -4648,7 +4667,8 @@ fn compact_draining(all: &std::collections::BTreeSet<usize>, memory: Option<[u64
         if let Some(old) = made.take() {
             REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push_back((crate::host::moment(), old));
         }
-        relocated.push((r.data() as usize, len));
+        let start = r.data() as usize;
+        relocated.push((start, if crate::pool::reuse_holes() { 1 } else { len }));
     }
     if !relocated.is_empty() {
         COMPACTED[0].fetch_add(1, Relaxed);

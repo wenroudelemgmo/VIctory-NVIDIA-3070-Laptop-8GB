@@ -1045,13 +1045,38 @@ pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: std::sync::RwLock<Option<std::collections::HashSet<usize>>> = std::sync::RwLock::new(None);
+// Value: the resource was itself the destination, not a view seeded from it.
+static HOST_WRITTEN: std::sync::RwLock<Option<HashMap<usize, bool>>> = std::sync::RwLock::new(None);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
+    note_host_write(resource, true);
+}
+
+pub(crate) fn host_written_replica(resource: This) {
+    note_host_write(resource, !crate::toggled!("VICTORY_TEXTURE_WRITER_SOURCE"));
+}
+
+fn first_authoritative_write(writes: &mut HashMap<usize, bool>, resource: usize, authoritative: bool) -> bool {
+    let was = writes.entry(resource).or_insert(false);
+    authoritative && !std::mem::replace(was, true)
+}
+
+#[cfg(test)]
+#[test]
+fn v20_texture_replicas_cannot_displace_the_gpu_writer() {
+    let mut writes = HashMap::new();
+    assert!(first_authoritative_write(&mut writes, 1, true));
+    assert!(!first_authoritative_write(&mut writes, 2, false));
+    assert!(writes.contains_key(&2), "the replica is also protected from CPU uploads");
+    assert!(!first_authoritative_write(&mut writes, 1, true));
+    assert!(first_authoritative_write(&mut writes, 2, true), "a later actual copy can make it the writer");
+}
+
+fn note_host_write(resource: This, authoritative: bool) {
     let new = {
         let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
+        first_authoritative_write(set.get_or_insert_with(Default::default), resource as usize, authoritative)
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
@@ -1115,7 +1140,7 @@ pub(crate) fn host_written_block_like(address: u64, desc: &[u32; 14]) -> Option<
 /// reach). Later copies into `source` reach it too (`crate::resource::placed_twins`).
 pub(crate) fn seed_later(view: This, source: This) {
     SEEDS.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(view as usize, source as usize);
-    host_written(view);
+    host_written_replica(view);
     tracing::info!(view = ?view, source = ?source, "a view over a texture the host copied into takes its levels from it");
 }
 
@@ -1260,7 +1285,7 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_some_and(|set| set.contains(&resource))
+        .is_some_and(|set| set.contains_key(&resource))
 }
 
 /// The title's textures in use (staging created, not yet released), indexed
@@ -1479,7 +1504,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
+        .is_some_and(|set| set.contains_key(&(resource as usize)));
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
     if host_written {
@@ -1739,7 +1764,7 @@ pub(crate) struct PreludeUpload {
 
 /// Whether a host copy or resolve has written the title's texture `resource`.
 fn is_host_written(resource: usize) -> bool {
-    HOST_WRITTEN.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
+    HOST_WRITTEN.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains_key(&resource))
 }
 
 /// `VICTORY_PRELUDE_RECHECK=0`: a prelude upload is not checked again at

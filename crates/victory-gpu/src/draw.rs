@@ -1502,6 +1502,16 @@ const GROW_PER_PASS: u64 = 64 << 20;
 /// the card short of room (`grow_small`).
 const GROW_KEEP_FREE: u64 = 512 << 20;
 
+fn texture_queue_can_grow(memory: Option<[u64; 4]>) -> bool {
+    !crate::pool::reuse_holes() || !crate::pool::gate_on()
+        || crate::pool::growth_headroom(memory).is_none_or(|bytes| bytes >= (64 << 10))
+}
+
+fn retry_texture_holes() -> bool {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    !crate::pool::reuse_holes() || sweep_due(&NEXT, crate::host::now_ms(), 250)
+}
+
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
@@ -4701,6 +4711,7 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        let mut can_grow = texture_queue_can_grow(memory);
         let park = crate::pool::park_on();
         if !room || raw_local.is_some_and(|(budget, used)| budget != 0 && used >= budget / 100 * 88) {
             request_idle_reclaim();
@@ -4747,15 +4758,15 @@ impl State {
             // due now (`full_card_pass`).
             let reuse = fill_free_pieces() && raw_local.is_some_and(|(budget, used)| used < budget)
                 && crate::pool::texture_room() >= (64 << 10);
-            if room || reuse {
+            if room && can_grow || reuse && retry_texture_holes() {
                 host.texture_slots_room(frame);
             }
-            if room {
+            if room && can_grow {
                 // And the textures made small for want of room get their
                 // levels, a part each pass (their copies are made at the
                 // next pass; the queue asks for room every 32 MiB).
                 crate::resource::grow_small(GROW_PER_PASS);
-            } else if let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0) {
+            } else if can_grow && let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0) {
                 // No room on the card, but blocks of the texture pool that
                 // are already the card's stand partly free (run lt6: 1.5 GB
                 // of 4.5 GB, for minutes): copies grown there take no more
@@ -5088,7 +5099,9 @@ impl State {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::AWAY);
                     // Streamed out: what the slot showed is let go.
-                    rest(0, || host.texture_slot_gone(index));
+                    if let (Some(handle), Some(key)) = (heap.handle(index), held_key) {
+                        rest(0, || host.texture_slot_gone(index, handle, key, address, len));
+                    }
                     tells.tell(index, write, Told::Later(frame, most));
                     continue;
                 }
@@ -5148,7 +5161,7 @@ impl State {
             let mut only_free = relocating.then(crate::pool::only_free_pieces);
             // The park tries card holes without growth first, then places a
             // whole copy in L0. The ordinary small-mip path remains opt-out.
-            if !room && is_texture && !park {
+            if (!room || !can_grow) && is_texture && !park {
                 let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 let has_its_texture = relocating || reupload_when_full() && made;
                 if !has_its_texture {
@@ -5219,7 +5232,9 @@ impl State {
                         };
                     if small {
                         small_made += 1;
-                        if small_fits_free {
+                        if !can_grow && raw_local.is_some_and(|(budget, used)| used < budget) {
+                            only_free = Some(crate::pool::existing_pieces());
+                        } else if small_fits_free {
                             only_free = Some(crate::pool::only_free_pieces());
                         }
                     } else if !first_upload && !fits {
@@ -5561,6 +5576,7 @@ impl State {
                     let (current, raw) = video_memory();
                     (current, raw, crate::resource::room(current))
                 });
+                can_grow = texture_queue_can_grow(memory);
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);

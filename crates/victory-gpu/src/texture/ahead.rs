@@ -631,21 +631,28 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
             && (!super::keep_gpu_written() || !super::host_wrote(job.resource))
             && !job.staging.streaming_raced(job.stream_write.load(Relaxed));
         job.recorded.store(ready, Release);
+        // A table draw can take over this staging after the wait times out.
+        // Serialize with refresh and keep its newer CPU bytes and GPU stamp.
+        let staging = &job.staging;
+        let last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+        let publish = settle_ahead_flags(
+            &staging.uploaded, &staging.dirty, ready,
+            staging.once.load(Relaxed) || !crate::toggled!("VICTORY_AHEAD_KEEP_REFRESH"),
+        );
         if ready {
             flipped = true;
-            job.staging.uploaded.store(true, Relaxed);
-            job.staging.dirty.store(false, Relaxed);
-            job.staging.note_held();
-            job.staging.publish_complete(&job.copy, true);
-            job.copy.ahead.store(DONE, Release);
-            if crate::descriptor::host::show_uploaded() {
-                job.copy.uploaded_in.store(0, std::sync::atomic::Ordering::Release);
+            if publish {
+                *staging.holds.lock().unwrap_or_else(|e| e.into_inner()) = last.hash.map(|hash| (staging.first, hash));
+                staging.publish_complete(&job.copy, true);
+                if crate::descriptor::host::show_uploaded() {
+                    let _ = job.copy.uploaded_in.compare_exchange(u64::MAX, 0, AcqRel, Acquire);
+                }
             }
+            job.copy.ahead.store(DONE, Release);
         } else {
-            job.staging.uploaded.store(false, Relaxed);
-            job.staging.dirty.store(true, Relaxed);
             // Fall back to the direct queue and keep the waiting descriptor.
             job.copy.ahead.store(LISTED, Release);
+            drop(last);
             crate::descriptor::host::retry_upload(job.staging.memory as u64);
             *job.then.lock().unwrap_or_else(|e| e.into_inner()) = Then::Failed;
         }
@@ -692,6 +699,14 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
     }
 }
 
+fn settle_ahead_flags(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::atomic::AtomicBool, ready: bool, owns_staging: bool) -> bool {
+    if owns_staging {
+        uploaded.store(ready, Relaxed);
+        dirty.store(!ready, Relaxed);
+    }
+    owns_staging && ready
+}
+
 /// Whether `resource`'s host copy was filled here: no list still brings what
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {
@@ -711,6 +726,21 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v20_texture_ahead_completion_preserves_the_list_refresh() {
+        use std::sync::atomic::AtomicBool;
+        let uploaded = AtomicBool::new(true);
+        let dirty = AtomicBool::new(true);
+        for ready in [true, false] {
+            assert!(!settle_ahead_flags(&uploaded, &dirty, ready, false));
+            assert!(uploaded.load(Relaxed) && dirty.load(Relaxed));
+        }
+        assert!(settle_ahead_flags(&uploaded, &dirty, true, true));
+        assert!(uploaded.load(Relaxed) && !dirty.load(Relaxed));
+        assert!(!settle_ahead_flags(&uploaded, &dirty, false, true));
+        assert!(!uploaded.load(Relaxed) && dirty.load(Relaxed));
+    }
 
     #[test]
     fn a_quiet_card_admits_everything() {

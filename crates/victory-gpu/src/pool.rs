@@ -468,7 +468,8 @@ impl<B: Clone> Pool<B> {
         let size = self.size();
         let max = if ripe.ahead > 0 { size } else { size / 2 };
         // Oversized parked copies can take a dedicated, budgeted L0 block.
-        if len == 0 || len > max && !std::ptr::eq(self.budget, &park::SPARES) {
+        let existing_large = ONLY_FREE.get() == 2 && reuse_holes() && len <= size;
+        if len == 0 || len > max && !existing_large && !std::ptr::eq(self.budget, &park::SPARES) {
             return None;
         }
         self.rested(now);
@@ -518,7 +519,7 @@ impl<B: Clone> Pool<B> {
         }
         // Required allocations may reuse a quarantined hole before asking
         // DXGI for another block. Compaction and hole-only uploads leave it alone.
-        if found.is_none() && !only_free() {
+        if found.is_none() && !only_free() && (!reuse_holes() || REQUIRED_TEXTURE.get()) {
             found = order.iter().find_map(|&i| {
                 let block = self.blocks[i].as_mut()?;
                 if block.draining_since.is_none() || (!ripe.is(block) && ripe.ahead == 0) {
@@ -1794,6 +1795,19 @@ pub(crate) fn gate_on() -> bool {
     crate::toggled!("VICTORY_POOL_GATE")
 }
 
+pub(crate) fn reuse_holes() -> bool {
+    crate::toggled!("VICTORY_POOL_REUSE_HOLES")
+}
+
+/// The ordinary queue can reuse resident heaps even when a single new
+/// allocation would violate the allocator's line. Use the same reserves here.
+pub(crate) fn growth_headroom(memory: Option<[u64; 4]>) -> Option<u64> {
+    let [budget, used, ..] = memory?;
+    Some(crate::resource::local_growth_ceiling(budget).saturating_sub(used)
+        .saturating_sub(crate::shadow::card_room_kept())
+        .saturating_sub(crate::resource::targets_room_kept(memory)))
+}
+
 pub(crate) fn local_growth(bytes: u64, committed: bool) -> Option<LocalGrowth> {
     if !gate_on() {
         return Some(LocalGrowth(None));
@@ -1824,11 +1838,22 @@ fn log_local_growth() {
     let Some([[raw_budget, used, ..], _]) = host.video_memory_groups() else { return };
     let budget = crate::host::effective_video_budget(raw_budget);
     let [blocks_returned, returned_bytes] = LOCAL_RETURNED.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let class = |pool: &'static Mutex<Pool<ID3D12Heap>>| {
+        let pool = lock(pool);
+        let resident = pool.blocks.iter().flatten().map(|block| block.size).sum::<u64>();
+        (resident >> 20, pool.free_bytes)
+    };
+    let (normal, normal_free) = class(&TEXTURES);
+    let (small, small_free) = class(&SMALL);
     tracing::info!(
         dxgi_local_usage_mib = used >> 20,
         dxgi_local_budget_mib = raw_budget >> 20,
         growth_ceiling_mib = crate::resource::pool_gate_ceiling(budget) >> 20,
-        pool_free_mib = texture_room() >> 20,
+        pool_free_mib = (normal_free + small_free) >> 20,
+        normal_pool_mib = normal,
+        normal_free_mib = normal_free >> 20,
+        small_pool_mib = small,
+        small_free_mib = small_free >> 20,
         block_growth_refusals = GROWTH_REFUSED[0].load(Ordering::Relaxed),
         committed_growth_refusals = GROWTH_REFUSED[1].load(Ordering::Relaxed),
         required_committed = GROWTH_REQUIRED.load(Ordering::Relaxed),
@@ -1951,20 +1976,33 @@ pub(crate) fn request(
     let (_, info) = texture_allocation(device, desc, pooled)?;
     let bytes = info.SizeInBytes;
     let align = info.Alignment.max(1);
-    let can_place = pooled && bytes <= texture_block();
-    let fits = can_place && {
-        let (pool, _) = pool_for(align, small_apart());
-        let mut pool = lock(pool);
-        pool.rested(now());
-        fitting_piece(&pool, bytes, align, Ripe::now())
-    };
-    let growth = if can_place && !fits && info.Alignment < u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
+    let block = texture_block();
+    let (pool, separate_small) = pool_for(align, small_apart());
+    let fits = pooled && fitting_existing(pool, bytes, align, block);
+    let growth = if pooled && !fits && info.Alignment < u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
         let (_, committed) = texture_allocation(device, desc, false)?;
-        texture_block().min(committed.SizeInBytes)
+        if reuse_holes() && separate_small
+            && fitting_existing(&TEXTURES, committed.SizeInBytes, committed.Alignment.max(1), block)
+        {
+            return Some(TextureRequest { bytes: committed.SizeInBytes, growth: 0, fits: true });
+        }
+        let max = if ahead() > 0 { block } else { block / 2 };
+        if bytes <= max { block.min(committed.SizeInBytes) } else { committed.SizeInBytes }
     } else {
         bytes
     };
     Some(TextureRequest { bytes, growth, fits })
+}
+
+fn fitting_existing(pool: &'static Mutex<Pool<ID3D12Heap>>, len: u64, align: u64, block: u64) -> bool {
+    let ripe = Ripe::now();
+    let max = if reuse_holes() || ripe.ahead > 0 { block } else { block / 2 };
+    if len > max {
+        return false;
+    }
+    let mut pool = lock(pool);
+    pool.rested(now());
+    fitting_piece(&pool, len, align, ripe)
 }
 
 fn fitting_piece<B: Clone>(pool: &Pool<B>, len: u64, align: u64, ripe: Ripe) -> bool {
@@ -2005,11 +2043,12 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    let (len, align) = (info.SizeInBytes, info.Alignment.max(1));
+    let (mut len, align) = (info.SizeInBytes, info.Alignment.max(1));
     if !crate::resource::texture_budget_allows_allocation(len) {
         return Pooled::StaticLimit;
     }
-    let (card, is_small) = pool_for(align, small_apart());
+    let (mut card, is_small) = pool_for(align, small_apart());
+    let mut d = d;
     let block = texture_block();
     {
         let mut p = lock(card);
@@ -2018,13 +2057,23 @@ pub(crate) unsafe fn texture(
         }
     }
     let parking = park_on();
-    let local = take_from_with_growth(card, len, align, Ripe::now, || {
+    let mut local = take_from_with_growth(card, len, align, Ripe::now, || {
         if parking {
             park::grow(device, block, false)
         } else {
             texture_heap(device, block, false, false)
         }
     });
+    // APART still keeps the two hardware placement classes separate. When
+    // the small pool has no piece, ask for the ordinary D3D12 layout and
+    // spend already-resident normal space, with no growth or drain cancel.
+    if local.is_none() && is_small && ONLY_FREE.get() == 2 && reuse_holes()
+        && let Some((ordinary, info)) = texture_allocation(device, d, false)
+        && crate::resource::texture_budget_allows_allocation(info.SizeInBytes)
+        && let Some(piece) = take_from_with_growth(&TEXTURES, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || BlockGrowth::Deferred)
+    {
+        (card, d, len, local) = (&TEXTURES, ordinary, info.SizeInBytes, Some(piece));
+    }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (pool, (piece, heap, again), parked) = match local {
         Some(piece) => (card, piece, false),
@@ -2240,6 +2289,32 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v20_texture_uses_a_large_resident_piece_without_block_growth() {
+        let size = 16 << 20;
+        let mut pool = Pool::new(1);
+        pool.block = size;
+        pool.add((), size, 0);
+        let len = 12 << 20;
+        assert!(fitting_piece(&pool, len, 64 << 10, Ripe::ALL));
+        assert!(pool.cut(len, 64 << 10, 0, Ripe::ALL).is_none());
+        let _resident = existing_pieces();
+        assert_eq!(pool.cut(len, 64 << 10, 0, Ripe::ALL), Some(Some((0, 0))));
+        assert!(!fitting_piece(&pool, len, 64 << 10, Ripe::ALL));
+    }
+
+    #[test]
+    fn v20_texture_ordinary_streaming_leaves_a_draining_block_to_retire() {
+        let mut pool = Pool::new(0);
+        let size = 16 << 20;
+        pool.block = size;
+        pool.add((), size, 0);
+        pool.blocks[0].as_mut().unwrap().draining_since = Some(1);
+        assert_eq!(pool.cut(64 << 10, 64 << 10, 1, Ripe::ALL), Some(None));
+        assert!(!fitting_piece(&pool, 64 << 10, 64 << 10, Ripe::ALL));
+        assert!(required_texture(|| pool.cut(64 << 10, 64 << 10, 1, Ripe::ALL)).flatten().is_some());
+    }
 
     #[test]
     fn pool_small_auto_and_matching_alignment() {

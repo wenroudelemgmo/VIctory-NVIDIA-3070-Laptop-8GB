@@ -2488,6 +2488,10 @@ pub(crate) struct TextureQueue {
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
     held: std::collections::BTreeMap<u32, u64>,
+    /// Slots carrying [`FLAG_SOON`] so paginated `due_buckets` passes still
+    /// surface recently rewritten/shown slots immediately without scanning
+    /// thousands of older due entries first.
+    soon: FastMap<u32, ()>,
     due_cursor: (u64, usize),
     due_cursor_frame: u64,
     fresh_cursor: (u64, usize),
@@ -2531,11 +2535,16 @@ impl TextureQueue {
         }
     }
 
-    /// Slot `index` holds fresh `entry` (`flags == 0`) now.
+    /// Slot `index` holds a fresh entry, optionally marked for an early look.
     fn put(&mut self, index: u32, entry: Entry) {
         debug_assert_eq!(entry.index, index);
-        debug_assert_eq!(entry.flags, 0);
+        debug_assert_eq!(entry.flags & !FLAG_SOON, 0);
         self.marks.set(index, entry.write);
+        if entry.flags & FLAG_SOON != 0 {
+            self.soon.insert(index, ());
+        } else {
+            self.soon.remove(&index);
+        }
         if let Some(buckets) = &mut self.due_buckets {
             let old_flags = buckets.put(index, entry);
             if old_flags & FLAG_CHECKED != 0 {
@@ -2587,6 +2596,9 @@ impl TextureQueue {
         if removed.flags & FLAG_MAPPED != 0 {
             self.mapped.remove(&index);
         }
+        if removed.flags & FLAG_SOON != 0 {
+            self.soon.remove(&index);
+        }
         self.marks.set(index, 0);
         true
     }
@@ -2596,17 +2608,18 @@ impl TextureQueue {
     /// the host slot from a view the queue may hold already, which then
     /// stays as it is.
     fn written(&mut self, index: u32, frame: u64, due: u64, seen: bool) {
-        let _ = self.written_returning(index, frame, due, seen);
+        let _ = self.written_returning(index, frame, due, seen, false);
     }
 
-    fn written_returning(&mut self, index: u32, frame: u64, due: u64, seen: bool) -> Option<u64> {
+    fn written_returning(&mut self, index: u32, frame: u64, due: u64, seen: bool, soon: bool) -> Option<u64> {
         if seen && self.contains(index) {
             return None;
         }
         self.writes += 1;
         let write = self.writes;
         self.marks.note_write(write);
-        self.put(index, Entry { due, written: frame, write, index, looks: 0, flags: 0 });
+        let flags = if soon { FLAG_SOON } else { 0 };
+        self.put(index, Entry { due, written: frame, write, index, looks: 0, flags });
         Some(write)
     }
 
@@ -2713,7 +2726,41 @@ impl TextureQueue {
         if max == 0 {
             return census;
         }
-        let mut pick = |e: &Entry| {
+        const SOON_MAX: usize = 16;
+        let soon_limit = SOON_MAX.min(max);
+        if !self.soon.is_empty() && soon_limit > 0 {
+            let mut urgent: Vec<(u32, u64, u64)> = Vec::new();
+            for &index in self.soon.keys() {
+                if let Some(e) = self.entry(index)
+                    && e.due <= frame
+                    && e.flags & (FLAG_SOON | FLAG_CHECKED) == FLAG_SOON
+                {
+                    urgent.push((e.index, e.write, e.written));
+                }
+            }
+            if urgent.len() > soon_limit {
+                urgent.select_nth_unstable_by_key(soon_limit, |e| std::cmp::Reverse(e.1));
+                urgent.truncate(soon_limit);
+            }
+            for (index, write, written) in urgent {
+                census[1] += 1;
+                census[4] = census[4].max(frame.saturating_sub(written));
+                due.soon.push((index, write));
+            }
+        }
+        let mut woken = due.soon.len();
+        let mut pick = |e: &Entry| -> bool {
+            if e.flags & (FLAG_SOON | FLAG_CHECKED) == FLAG_SOON {
+                if due.soon.iter().any(|&(idx, _)| idx == e.index) {
+                    return false;
+                }
+                if due.soon.len() < SOON_MAX {
+                    census[1] += 1;
+                    census[4] = census[4].max(frame.saturating_sub(e.written));
+                    due.soon.push((e.index, e.write));
+                    return true;
+                }
+            }
             census[1] += 1;
             if e.flags & FLAG_CHECKED == 0 {
                 census[4] = census[4].max(frame.saturating_sub(e.written));
@@ -2728,29 +2775,32 @@ impl TextureQueue {
                 }
                 due.again.push((e.index, e.write, pos));
             }
+            true
         };
-        let mut woken = 0;
         let mut next_held = None;
-        for (&index, &write) in self.held.range(self.held_cursor..).take(max.div_ceil(8)) {
+        for (&index, &write) in self.held.range(self.held_cursor..).take(max.saturating_sub(woken).div_ceil(8)) {
             next_held = index.checked_add(1);
             if let Some(e) = self.entry(index)
                 && e.write == write && e.due > frame && sampled_wake(index)
+                && pick(e)
             {
-                pick(e);
                 woken += 1;
             }
         }
-        let remaining = max - woken;
+        let remaining = max.saturating_sub(woken);
         if let Some(buckets) = &self.due_buckets {
-            if max >= (1 << 16) || buckets.len <= remaining {
+            if remaining == 0 {
+                // Already filled the pass budget with urgent / woken slots.
+            } else if max >= (1 << 16) || buckets.len <= remaining {
                 let mut left = remaining;
                 for (_, entries) in buckets.by_due.range(..=frame) {
                     for e in entries {
                         if left == 0 {
                             break;
                         }
-                        pick(e);
-                        left -= 1;
+                        if pick(e) {
+                            left -= 1;
+                        }
                     }
                     if left == 0 {
                         break;
@@ -2773,8 +2823,7 @@ impl TextureQueue {
                     'rechecks: for (&at, entries) in buckets.by_due.range(r_from..=frame) {
                         let begin = if at == r_from { r_off.min(entries.len()) } else { 0 };
                         for (idx, e) in entries[begin..].iter().enumerate() {
-                            if e.flags & FLAG_CHECKED != 0 {
-                                pick(e);
+                            if e.flags & FLAG_CHECKED != 0 && pick(e) {
                                 recheck_taken += 1;
                                 recheck_left -= 1;
                                 if recheck_left == 0 {
@@ -2803,8 +2852,7 @@ impl TextureQueue {
                     'fresh: for (&at, entries) in buckets.by_due.range(f_from..=frame) {
                         let begin = if at == f_from { f_off.min(entries.len()) } else { 0 };
                         for (idx, e) in entries[begin..].iter().enumerate() {
-                            if e.flags & FLAG_CHECKED == 0 {
-                                pick(e);
+                            if e.flags & FLAG_CHECKED == 0 && pick(e) {
                                 fresh_left -= 1;
                                 if fresh_left == 0 {
                                     let end = begin + idx + 1;
@@ -2822,8 +2870,7 @@ impl TextureQueue {
                 if fresh_left > 0 && f_from > 0 {
                     'fresh_wrap: for (&at, entries) in buckets.by_due.range(..f_from) {
                         for (idx, e) in entries.iter().enumerate() {
-                            if e.flags & FLAG_CHECKED == 0 {
-                                pick(e);
+                            if e.flags & FLAG_CHECKED == 0 && pick(e) {
                                 fresh_left -= 1;
                                 if fresh_left == 0 {
                                     let end = idx + 1;
@@ -2840,7 +2887,7 @@ impl TextureQueue {
                 }
                 self.fresh_cursor = fresh_next;
             }
-        } else {
+        } else if remaining > 0 {
             let (from, mut offset) = self.due_cursor;
             if from > frame {
                 offset = 0;
@@ -2942,6 +2989,7 @@ pub(crate) enum Told {
 /// `(slot, write)` of the others, and the side table of [`Checked`] records.
 #[derive(Default)]
 struct Due {
+    soon: Vec<(u32, u64)>,
     again: Vec<(u32, u64, u32)>,
     fresh: Vec<(u32, u64)>,
     checked: Vec<Checked>,
@@ -2953,6 +3001,7 @@ const _: () = assert!(std::mem::size_of::<(u32, u64)>() == 16);
 impl Due {
     fn with_capacity(again: usize, fresh: usize, checked: usize) -> Self {
         Due {
+            soon: Vec::new(),
             again: Vec::with_capacity(again),
             fresh: Vec::with_capacity(fresh),
             checked: Vec::with_capacity(checked),
@@ -2979,10 +3028,13 @@ impl Due {
         if max == 0 {
             return (Vec::new(), Vec::new());
         }
-        let Due { mut again, mut fresh, checked } = self;
-        let cap = (again.len() + fresh.len()).min(max);
+        let Due { mut soon, mut again, mut fresh, checked } = self;
+        let cap = (soon.len() + again.len() + fresh.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
+        soon.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+        order.extend(soon.into_iter().take(max));
+        known.resize(order.len(), None);
 
         // Missing or un-uploaded textures that shaders sampled recently go
         // first so speculative fingerprint rechecks (`FLAG_CHECKED`) never
@@ -3004,10 +3056,11 @@ impl Due {
                 true
             }
         });
-        if !hot.is_empty() {
-            if hot.len() > max {
-                hot.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
-                hot.truncate(max);
+        let left = max - order.len();
+        if left > 0 && !hot.is_empty() {
+            if hot.len() > left {
+                hot.select_nth_unstable_by_key(left, |e| std::cmp::Reverse(e.1));
+                hot.truncate(left);
             }
             hot.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
             order.extend(hot);
@@ -3112,14 +3165,17 @@ impl TextureQueue {
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
         let mut clear_checked = false;
-        self.update_same(index, write, |e| {
+        if self.update_same(index, write, |e| {
+            e.flags &= !FLAG_SOON;
             if e.flags & FLAG_CHECKED != 0 {
                 e.flags &= !FLAG_CHECKED;
                 clear_checked = true;
             }
             e.due = frame + (1u64 << e.looks.min(16)).min(most.max(1));
             e.looks = e.looks.saturating_add(1);
-        });
+        }) {
+            self.soon.remove(&index);
+        }
         if clear_checked {
             self.checked.remove(&index);
         }
@@ -3136,7 +3192,11 @@ impl TextureQueue {
     /// to date, and the ones whose memory went, which is what lets host
     /// copies go and makes room.)
     fn hold(&mut self, index: u32, write: u64, due: u64) {
-        if self.update_same(index, write, |e| e.due = e.due.max(due)) {
+        if self.update_same(index, write, |e| {
+            e.due = e.due.max(due);
+            e.flags &= !FLAG_SOON;
+        }) {
+            self.soon.remove(&index);
             self.held.insert(index, write);
             self.marks.set_held(true);
         }
@@ -3174,8 +3234,10 @@ impl TextureQueue {
             }
             e.due = due;
             e.looks = 0;
+            e.flags &= !FLAG_SOON;
             e.flags |= FLAG_MAPPED;
         }) {
+            self.soon.remove(&index);
             self.mapped.insert(index, mapped.max(1));
         }
         if clear_checked {
@@ -3194,6 +3256,7 @@ impl TextureQueue {
         if self.update_same(index, write, |e| {
             e.due = due;
             e.looks = 1;
+            e.flags &= !FLAG_SOON;
             if e.flags & FLAG_MAPPED != 0 {
                 e.flags &= !FLAG_MAPPED;
                 clear_mapped = true;
@@ -3205,6 +3268,7 @@ impl TextureQueue {
                 clear_checked = true;
             }
         }) {
+            self.soon.remove(&index);
             if clear_mapped {
                 self.mapped.remove(&index);
             }
@@ -3239,7 +3303,9 @@ impl TextureQueue {
     fn changed_soon(&mut self, index: u32, frame: u64, due: u64) {
         self.changed(index, frame, due);
         let write = self.writes;
-        self.update_same(index, write, |e| e.flags |= FLAG_SOON);
+        if self.update_same(index, write, |e| e.flags |= FLAG_SOON) {
+            self.soon.insert(index, ());
+        }
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -3312,7 +3378,7 @@ impl TextureQueue {
 /// `WRITE` lock acquisitions across bulk descriptor mirroring loops.
 #[derive(Clone, Copy, Debug)]
 enum QueueOp {
-    Write { index: u32, state: u32, frame: u64, due: u64, seen: bool },
+    Write { index: u32, state: u32, frame: u64, due: u64, seen: bool, soon: bool },
     /// Conditional removal guarded by the `write` number and per-slot `state`
     /// observed under the slot's [`Made`] lock so a concurrent newer write is
     /// never clobbered.
@@ -3409,11 +3475,11 @@ impl QueueBatch {
         for op in self.ops.drain(..) {
             let atom = slot_state.get(op.index() as usize);
             match op {
-                QueueOp::Write { index, state, frame, due, seen } => {
+                QueueOp::Write { index, state, frame, due, seen, soon } => {
                     if atom.is_some_and(|a| a.load(Acquire) != state) {
                         continue;
                     }
-                    if let Some(write) = textures.written_returning(index, frame, due, seen)
+                    if let Some(write) = textures.written_returning(index, frame, due, seen, soon)
                         && atom.is_some()
                     {
                         applied[count] = Some(Applied::Write { index, state, write });
@@ -5099,7 +5165,14 @@ impl HostHeap {
             if self.texture_slot_relocated(slot) && replacement_unlanded(&view).is_some() {
                 continue;
             }
-            if let Some(kept) = make_in(&view, self.at(slot), None, self.sampler) {
+            let preserve = crate::toggled!("VICTORY_TEXTURE_KEEP_COMPLETE_MIPS")
+                && matches!(&view, View::Placed(false, resource, _) if resource[0] != 1);
+            let made = if preserve {
+                make_twinned(&view, self.at(slot), None, true)
+            } else {
+                make_in(&view, self.at(slot), None, self.sampler)
+            };
+            if let Some(kept) = made {
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -5119,7 +5192,7 @@ impl HostHeap {
     /// books, posters and sleeves for 0.3 to 2 s). Only when it is still
     /// away `AWAY_MS` after it was first found away
     /// (`VICTORY_TEXTURE_AWAY_MS`; 0: at once, as before).
-    pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
+    pub(crate) fn texture_slot_gone(&self, index: u32, handle: u64, observed: u64, address: u64, len: u64) -> bool {
         const AWAY_MS: u64 = 3000;
         static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let wait = *WAIT.get_or_init(|| {
@@ -5129,6 +5202,10 @@ impl HostHeap {
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return false;
         };
+        let checked = crate::toggled!("VICTORY_TEXTURE_GONE_CHECKED");
+        if checked && !away_matches(key, observed, record_key(handle)) {
+            return false;
+        }
         let now = crate::host::now_ms();
         {
             let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
@@ -5145,6 +5222,13 @@ impl HostHeap {
                     return false;
                 }
             }
+        }
+        // The first probe was for a past record/mapping. Validate again
+        // only at removal, while another mirror cannot replace this slot.
+        if checked && (crate::texture::mapped_bytes(address as *const u8, len as usize) != 0
+            || !away_matches(key, observed, record_key(handle)))
+        {
+            return false;
         }
         if gone_neutral_on() {
             self.unmake_neutral(index);
@@ -5500,7 +5584,14 @@ impl HostHeap {
                 }
                 continue;
             }
-            if let Some(kept) = make_in(&view, self.at(f.index), None, self.sampler) {
+            let preserve = shown != 0 && crate::toggled!("VICTORY_TEXTURE_KEEP_COMPLETE_MIPS")
+                && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| same_placed_texture(&old, &view));
+            let made = if preserve {
+                make_twinned(&view, self.at(f.index), None, true)
+            } else {
+                make_in(&view, self.at(f.index), None, self.sampler)
+            };
+            if let Some(kept) = made {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -5917,6 +6008,11 @@ impl HostHeap {
             not_taken(super::queue_site::WRITE);
             return;
         }
+        // V20 disables sampled-slot feedback. A slot that was already
+        // showing something or used through a table can still get a few
+        // uploads ahead of the recheck backlog when its record changes.
+        let soon = keeps && !seen && crate::toggled!("VICTORY_TEXTURE_REWRITE_PRIORITY")
+            && (lately || self.made.get(index).is_some_and(|key| key != 0));
         if let Some(batch) = batch {
             if keeps {
                 let due = if lately && !seen {
@@ -5925,7 +6021,7 @@ impl HostHeap {
                 } else {
                     0
                 };
-                batch.push(self, QueueOp::Write { index, state, frame, due, seen });
+                batch.push(self, QueueOp::Write { index, state, frame, due, seen, soon });
                 return;
             }
             // Capture the write number under the slot's `Made` lock so a
@@ -5950,7 +6046,7 @@ impl HostHeap {
             } else {
                 0
             };
-            textures.written(index, frame, due, seen);
+            let _ = textures.written_returning(index, frame, due, seen, soon);
         } else {
             textures.remove(index);
         }
@@ -8433,8 +8529,9 @@ fn constant_twinned(
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
+#[cfg(test)]
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
-    make_twinned(view, at, None)
+    make_twinned(view, at, None, false)
 }
 
 /// [`make_twinned`] into a slot of a sampler heap (`sampler_heap`) or a view
@@ -8457,16 +8554,17 @@ fn make_in(
         }
         return None;
     }
-    make_twinned(view, at, twin)
+    make_twinned(view, at, twin, false)
 }
 
-/// [`make`]; `twin`: where the raw twin of a buffer view goes
-/// ([`raw_twins`]; a constant buffer's is the same view again, other views
-/// have none).
+/// Makes the host descriptor for `view` at `at`; `twin`: where the raw twin of
+/// a buffer view goes ([`raw_twins`]; a constant buffer's is the same view
+/// again, other views have none).
 fn make_twinned(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    preserve_complete: bool,
 ) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
@@ -8597,7 +8695,7 @@ fn make_twinned(
                     let levels = u32::from(unsafe { texture.GetDesc() }.MipLevels);
                     let first = copy.first_complete_mip(copy.base + levels).saturating_sub(copy.base);
                     if first >= levels {
-                        return Some(neutral_for(view, at));
+                        return if preserve_complete { None } else { Some(neutral_for(view, at)) };
                     }
                     clamp_partial_mips(desc, first, levels);
                 }
@@ -8692,7 +8790,7 @@ fn make_twinned(
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make_twinned(&view, at, None, preserve_complete);
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -9000,8 +9098,13 @@ fn kept_meanwhile(old: &View, new: &View) -> bool {
             CHECKED[usize::from(!same)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             same
         }
+        Kin::Sized if keep_checked() && crate::toggled!("VICTORY_TEXTURE_REWRITE_CHECKED") => false,
         kin => kin.kept(keep_shown()),
     }
+}
+
+fn away_matches(shown: u64, observed: u64, current: u64) -> bool {
+    shown != 0 && shown == observed && observed == current
 }
 
 /// Whether the memories of two placed texture views of one description begin
@@ -9011,6 +9114,9 @@ fn moved_whole(old: &View, new: &View) -> bool {
     let (View::Placed(false, resource, from), View::Placed(false, _, to)) = (old, new) else {
         return false;
     };
+    if crate::toggled!("VICTORY_TEXTURE_REWRITE_CHECKED") && !mip_view_compatible(from, to) {
+        return false;
+    }
     let at = |d: &[u32]| u64::from(d[10]) | u64::from(d[11]) << 32;
     let Some(bytes) = crate::resource::placed_bytes(resource) else {
         return false;
@@ -9361,8 +9467,22 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
             // part of what a texture is: `crate::resource::texture_at`.)
             let same = |from: usize, to: usize| resource[from..to] == other[from..to];
             resource[0] != 1 && resource[0] == other[0] && same(2, 13) && desc[10..12] == other_desc[10..12]
+                && (!crate::toggled!("VICTORY_TEXTURE_REWRITE_CHECKED") || mip_view_compatible(desc, other_desc))
         }
         _ => false,
+    }
+}
+
+/// A sharper view may retain a landed view of the same resource. The
+/// component mapping, plane and array slices still have to agree.
+fn mip_view_compatible(a: &[u32], b: &[u32]) -> bool {
+    if a[..3] != b[..3] || (a[10] | a[11]) == 0 {
+        return false;
+    }
+    match a[1] {
+        4 => a[6] == b[6],           // Texture2D plane
+        5 => a[6..9] == b[6..9],     // Texture2DArray slices and plane
+        _ => a[..10] == b[..10],
     }
 }
 
@@ -10000,6 +10120,73 @@ mod tests {
         let View::Placed(_, resource, desc) = low.clone() else { unreachable!() };
         assert!(!same_placed_texture(&low, &View::Placed(true, resource, desc)));
         assert!(!same_placed_texture(&low, &View::Shader(0, None)));
+    }
+
+    #[test]
+    fn v20_texture_coarse_view_must_match_typed_plane_and_slice() {
+        let mut coarse = [0u32; 16];
+        (coarse[0], coarse[1], coarse[2], coarse[4], coarse[5], coarse[7], coarse[10]) = (98, 5, 5768, 2, 4, 2, 0x1_0000);
+        let mut sharp = coarse;
+        (sharp[4], sharp[5]) = (0, 6);
+        assert!(mip_view_compatible(&coarse, &sharp));
+        for field in [0, 1, 2, 6, 7, 8] {
+            let mut other = sharp;
+            other[field] += 1;
+            assert!(!mip_view_compatible(&coarse, &other), "field {field}");
+        }
+        let mut no_address = sharp;
+        no_address[10] = 0;
+        assert!(!mip_view_compatible(&no_address, &no_address));
+    }
+
+    #[test]
+    fn v20_texture_unmapped_probe_requires_the_record_it_observed() {
+        assert!(away_matches(10, 10, 10));
+        assert!(!away_matches(12, 10, 12));
+        assert!(!away_matches(10, 10, 12));
+        assert!(!away_matches(0, 0, 0));
+    }
+
+    #[test]
+    fn v20_texture_prioritises_rewrites_but_clears_priority_on_unmapped_retry() {
+        let mut queue = TextureQueue::default();
+        queue.written(0, 1, 1, false);
+        queue.written(1, 1, 1, false);
+        queue.recheck(1, 2, 1, (0x1_0000, 65536), 31, 1, 1);
+        let write = queue.written_returning(2, 1, 1, false, true).unwrap();
+        let mut due = Due::default();
+        queue.bounded_due(1, 16, &mut due, |_| false);
+        assert_eq!(due.ordered_with(16, |_| false).0.first(), Some(&(2, write)));
+        queue.later(2, write, 1, 4);
+        let mut due = Due::default();
+        queue.bounded_due(2, 16, &mut due, |_| false);
+        assert!(due.soon.is_empty());
+    }
+
+    #[test]
+    fn v20_texture_prioritises_rewrites_in_paginated_due_buckets() {
+        let mut queue = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::default()), true);
+        for slot in 0..200u32 {
+            queue.written(slot, 1, u64::from(slot % 5), false);
+        }
+        // Advance pagination cursors past bucket 0 before the urgent rewrite arrives.
+        let mut warm = Due::default();
+        queue.bounded_due(10, 16, &mut warm, |_| false);
+
+        let w_now = queue.written_returning(500, 10, 10, false, true).unwrap();
+        let w_zero = queue.written_returning(501, 10, 0, false, true).unwrap();
+        let mut due = Due::default();
+        queue.bounded_due(10, 16, &mut due, |_| false);
+        let (order, _) = due.ordered_with(16, |_| false);
+        assert_eq!(order[0], (501, w_zero));
+        assert_eq!(order[1], (500, w_now));
+        let unique: std::collections::HashSet<u32> = order.iter().map(|&(idx, _)| idx).collect();
+        assert_eq!(unique.len(), order.len(), "no duplicate slots when urgent entries also sit in due buckets");
+        assert_eq!(order.len(), 16);
+
+        queue.done(500, w_now);
+        queue.later(501, w_zero, 10, 4);
+        assert!(queue.soon.is_empty());
     }
 
     #[test]
@@ -12000,8 +12187,8 @@ void main() {
         for op in [
             QueueOp::RemoveIf { index: 2, state: 0, write: w2_old, frame: 12 },
             QueueOp::RemoveIf { index: 3, state: 0, write: w3_cur, frame: 12 },
-            QueueOp::Write { index: 4, state: 1, frame: 12, due: 0, seen: true },
-            QueueOp::Write { index: 6, state: 1, frame: 12, due: 15, seen: false },
+            QueueOp::Write { index: 4, state: 1, frame: 12, due: 0, seen: true, soon: false },
+            QueueOp::Write { index: 6, state: 1, frame: 12, due: 15, seen: false, soon: false },
         ] {
             batch.seen_bits |= 1u64 << (op.index() & 63);
             batch.ops.push(op);
@@ -12209,7 +12396,7 @@ void main() {
                     let mut b_flat = QueueBatch::default();
                     let mut b_idx = QueueBatch::default();
                     let op = if next() % 2 == 0 {
-                        QueueOp::Write { index: slot, state: 0, frame, due: frame + (next() % 5), seen: next() % 2 == 0 }
+                        QueueOp::Write { index: slot, state: 0, frame, due: frame + (next() % 5), seen: next() % 2 == 0, soon: false }
                     } else {
                         QueueOp::RemoveIf { index: slot, state: 0, write: use_write, frame }
                     };
