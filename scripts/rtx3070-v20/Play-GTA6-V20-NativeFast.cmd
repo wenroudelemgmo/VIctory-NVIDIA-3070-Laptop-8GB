@@ -1,7 +1,7 @@
 @echo off
 setlocal
 chcp 65001 >nul
-title GTA VI - VIctory V20 FINAL (Native 1080p Fast, VRS Soft)
+title GTA VI - VIctory V20.1 FINAL (Native 1080p Fast, VRS Soft)
 
 set "PWSH=pwsh.exe"
 where pwsh.exe >nul 2>&1
@@ -16,8 +16,8 @@ if errorlevel 1 (
 )
 
 echo ========================================================================
-echo   GTA VI ^(VIctory V20 FINAL PGO^) - Native 1080p Fast ^(No-DLSS / VRS Soft^)
-echo   Core bbc3cdfe2 ^(v20-rtx3070-release^) ^| SHADER_OPT=8191 ^| NEUTRAL_ALPHA=0
+echo   GTA VI ^(VIctory V20.1 FINAL PGO^) - Native 1080p Fast ^(No-DLSS / VRS Soft^)
+echo   Core 6d71146fc ^(v20.1-rtx3070-release^) ^| SHADER_OPT=8191 ^| NEUTRAL_ALPHA=0
 echo ========================================================================
 "%PWSH%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0Play-GTA6-V20.ps1" -Profile Native1080pFast %*
 if errorlevel 1 (
