@@ -2726,7 +2726,7 @@ impl TextureQueue {
         if max == 0 {
             return census;
         }
-        const SOON_MAX: usize = 128;
+        const SOON_MAX: usize = 32;
         let soon_limit = SOON_MAX.min(max);
         if !self.soon.is_empty() && soon_limit > 0 {
             let mut urgent: Vec<(u32, u64, u64)> = Vec::new();
@@ -5971,6 +5971,18 @@ impl HostHeap {
         texture: bool,
         seen: bool,
         frame: u64,
+        batch: Option<&mut QueueBatch>,
+    ) {
+        self.queue_texture_priority(index, texture, seen, frame, false, batch);
+    }
+
+    fn queue_texture_priority(
+        &self,
+        index: u32,
+        texture: bool,
+        seen: bool,
+        frame: u64,
+        urgent_rewrite: bool,
         mut batch: Option<&mut QueueBatch>,
     ) {
         // If `batch` already buffers an earlier op for `index`, flush first so
@@ -6011,12 +6023,13 @@ impl HostHeap {
             not_taken(super::queue_site::WRITE);
             return;
         }
-        // V20 disables sampled-slot feedback. A non-tabled bindless slot that
-        // was already showing a texture gets FIFO priority when rewritten so
-        // character/world stream upgrades cannot starve behind background writes.
-        // Exclude `lately` table slots so 100k+ draw-table writes never flood `soon`.
-        let soon = keeps && !seen && !lately && crate::toggled!("VICTORY_TEXTURE_REWRITE_PRIORITY")
-            && self.made.get(index).is_some_and(|key| key != 0);
+        // V20 disables sampled-slot feedback. Only a non-tabled bindless slot
+        // that was already showing a texture AND could not keep its visible
+        // view (wiped to a clay/waiting stand-in) gets FIFO priority; already-
+        // visible `kept == true` rewrites stay in the normal queue so they do
+        // not flood `soon` with `unchanged()` hashes ahead of missing textures.
+        let soon = keeps && !seen && !lately && urgent_rewrite
+            && crate::toggled!("VICTORY_TEXTURE_REWRITE_PRIORITY");
         if let Some(batch) = batch {
             if keeps {
                 let due = if lately && !seen {
@@ -6129,6 +6142,18 @@ impl HostHeap {
         view: Option<&View>,
         seen: bool,
         frame: u64,
+        batch: Option<&mut QueueBatch>,
+    ) -> Vec<(u32, u64)> {
+        self.note_buffer_at_priority(index, view, seen, frame, false, batch)
+    }
+
+    fn note_buffer_at_priority(
+        &self,
+        index: u32,
+        view: Option<&View>,
+        seen: bool,
+        frame: u64,
+        urgent_rewrite: bool,
         mut batch: Option<&mut QueueBatch>,
     ) -> Vec<(u32, u64)> {
         if self.sampler {
@@ -6154,7 +6179,7 @@ impl HostHeap {
             }
             _ => false,
         };
-        self.queue_texture_inner(index, texture, seen, frame, batch.as_deref_mut());
+        self.queue_texture_priority(index, texture, seen, frame, urgent_rewrite, batch.as_deref_mut());
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
@@ -7209,19 +7234,11 @@ impl HostHeap {
                 self.stamp_tabled_atomic(index, is_texture_view(&view), frame);
                 already_tabled = true;
             }
-            // Views of other textures in the memory this one describes
-            // are stale: their host slots read nothing from here on, and
-            // let go of the host copies they held.
-            // (When this slot's lock is let go: a lock at a time.)
-            let stale = self.note_buffer_at(index, Some(&view), for_draw, frame, batch);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
             // here when a draw reads the slot through a table.
             let waiting = if for_draw { None } else { view.waiting_texture() };
-            if let Some(texture) = waiting {
-                super::wait_for(texture, handle);
-            }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
@@ -7230,30 +7247,41 @@ impl HostHeap {
             // one and uploads what it shows. Made null here, the texture
             // read as nothing for as long as it waited in the queue, every
             // time it got sharper.
+            let mut kept_old = false;
             if later
                 && stand_early()
                 && keep_views()
+                && shown != 0
                 && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
             {
                 let kin = kin(&old, &view);
                 if kin == Kin::Same {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    drop(held);
-                    self.unmake_stale(index, stale);
-                    return Some((view, already_tabled));
-                }
-                // And of another texture that can stand for it
-                // ([`keep_shown`]): black, then grey for a frame or two is
-                // what popped.
-                if is_texture_view(&old) {
+                    kept_old = true;
+                } else if is_texture_view(&old) {
+                    // And of another texture that can stand for it
+                    // ([`keep_shown`]): black, then grey for a frame or two is
+                    // what popped.
                     let kept = kept_meanwhile(&old, &view);
                     rewritten(kin, kept);
-                    if kept {
-                        drop(held);
-                        self.unmake_stale(index, stale);
-                        return Some((view, already_tabled));
-                    }
+                    kept_old = kept;
                 }
+            }
+            // Only slots that lost their visible view (`!kept_old`) take urgent
+            // `FLAG_SOON` priority; kept views stay in the regular queue.
+            let urgent_rewrite = shown != 0 && !for_draw && is_texture_view(&view) && !kept_old;
+            // Views of other textures in the memory this one describes
+            // are stale: their host slots read nothing from here on, and
+            // let go of the host copies they held.
+            // (When this slot's lock is let go: a lock at a time.)
+            let stale = self.note_buffer_at_priority(index, Some(&view), for_draw, frame, urgent_rewrite, batch);
+            if let Some(texture) = waiting {
+                super::wait_for(texture, handle);
+            }
+            if kept_old {
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some((view, already_tabled));
             }
             if !later
                 && !self.sampler
