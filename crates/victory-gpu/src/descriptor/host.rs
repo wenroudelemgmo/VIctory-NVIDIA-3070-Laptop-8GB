@@ -2786,8 +2786,8 @@ impl TextureQueue {
         if max == 0 {
             return census;
         }
-        const SOON_MAX: usize = 64;
-        const MOVED_MAX: usize = 24;
+        const SOON_MAX: usize = 16;
+        const MOVED_MAX: usize = 8;
         let soon_limit = SOON_MAX.min(max);
         if !self.soon.is_empty() && soon_limit > 0 {
             let mut urgent: Vec<(u32, u64, u64)> = Vec::new();
@@ -6915,7 +6915,7 @@ impl HostHeap {
         if !self.has_leased_slots.load(Ordering::Acquire) {
             return;
         }
-        const BLOCKED_LEASE_MAX_FRAMES: u64 = 8;
+        const BLOCKED_LEASE_MAX_FRAMES: u64 = 16;
         const IDLE_LEASE_MAX_FRAMES: u64 = 60;
         let frame = crate::frame::current();
         let candidates: Vec<(u32, u64)> = {
